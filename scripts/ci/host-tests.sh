@@ -225,6 +225,7 @@ python3 tests/test_air_uses.py
 python3 tests/test_air_places.py
 python3 tests/test_air_sets.py
 python3 tests/test_air_reader.py #5
+python3 tests/test_air_results.py
 python3 tests/test_host_tests.py
 python3 tests/test_shub_slot.py
 python3 tests/test_narrow_varyings.py

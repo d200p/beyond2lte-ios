@@ -235,6 +235,12 @@ EOF
       echo "air-check: $name: $(grep '^; EXPECTS' "$ll")"
       xcrun clang -x ir -c -emit-llvm -Wno-everything -target arm64-apple-macos13 "$ll" -o "$build/$name.bc" &&
         "$build/host/$air" --eval "$build/$name.bc" 2>&1 | head -40 || echo "air-check: $name: NOT DONE"
+      # Round 177: run with its memory (nir_run.h), against what a processor computes from the same module (tests/test_air_results.py).
+      want=$(sed -n 's/^; \(RESULT .*\)/\1/p' "$ll")
+      if [[ -n "$want" ]]; then
+        got=$("$build/host/$air" --run "$build/$name.bc" 2>&1 | tail -1)
+        if [[ "$got" == "$want" ]]; then echo "air-check: $name: RIGHT"; else echo "air-check: $name: WRONG: $got"; fi
+      fi
     done
     # Round 159: a function that the pipeline links to a shader (tests/air/linked).
     echo "air-check: linked: $(grep '^; EXPECTS' "$repo/tests/air/linked/calls.ll")"

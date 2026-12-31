@@ -34,6 +34,7 @@
 #include "nir_builder.h"
 #include "nir_air.h"
 #include "air_module.h"
+#include "nir_run.h"
 #include "util/ralloc.h"
 
 /* --library: translate an air.visible library function inside a generated
@@ -637,7 +638,7 @@ report_one(const struct module_ref *mod)
 int
 main(int argc, char **argv)
 {
-   enum { TRANSLATE, LL, LIST, REPORT, EVAL, INTERFACE } mode = TRANSLATE;
+   enum { TRANSLATE, LL, LIST, REPORT, EVAL, RUN, INTERFACE } mode = TRANSLATE;
    int i = 1;
    const char *stitch_text = NULL;
    const char *link_text[ARRAY_SIZE(linked)];
@@ -685,12 +686,14 @@ main(int argc, char **argv)
       mode = REPORT, i++;
    else if (i < argc && !strcmp(argv[i], "--eval"))
       mode = EVAL, i++;
+   else if (i < argc && !strcmp(argv[i], "--run"))
+      mode = RUN, i++;
    else if (i < argc && !strcmp(argv[i], "--interface"))
       mode = INTERFACE, i++;
    if (i >= argc) {
       fprintf(stderr,
               "usage: air2nir [--library] [--stitch GRAPH] [--link NAME=FILE[:FUNCTION]] "
-              "[--ll | --list | --report | --eval | --interface] "
+              "[--ll | --list | --report | --eval | --run | --interface] "
               "FILE [FUNCTION]\n"
               "       GRAPH is \"f(in0); g(n0)\": one node per `;', arguments inN, nN, "
               "texN, sampN, bufN\n");
@@ -817,6 +820,11 @@ main(int argc, char **argv)
       if (!nir) {
          fprintf(stderr, "air2nir: %s: %s\n", mods[k].name, err);
          status = 1;
+         continue;
+      }
+      if (mode == RUN) {
+         static struct nir_run run;
+         status |= !nir_run_and_say(nir, &run, 8);
          continue;
       }
       nir_print_shader(nir, stdout);

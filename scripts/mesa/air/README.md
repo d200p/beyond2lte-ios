@@ -61,3 +61,8 @@ made in a commit of its own so the difference from upstream stays readable:
   sets inside sets; members get their binding when a load reads them, and
   `air_resource.argbuf_path` says at which byte of which set each one is.
   `air_module_argument_buffer` describes a set without translating the shader.
+- Round 177: `air_locals.c` and `air_choice.c` (HakiOS's, with what is written in
+  their heads), and with them `air_to_nir()` is the loop that translates a module
+  again and `air_translate_module()` what it was. `ret_numbers()`: what a function
+  returns, nested or an array. `resolve_pointer_phi()`: edges that go back. `nir_run.h`,
+  `air2nir --run`: a shader run with its memory.

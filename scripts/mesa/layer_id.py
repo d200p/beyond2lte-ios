@@ -17,6 +17,8 @@ import sys
 # of b2l-target/, what is not about a shader: the screen, OpenGL ES, tools and checks (and this)
 APART = {'b2l_mesa.c', 'b2l_eagl.c', 'b2l_memset.c', 'b2l_mtl_sweep.c', 'b2l_pass_check.c', 'b2l_pass_clock.h', 'gen-gli-dispatch.py',
          'take_passes.py', 'meson.build'}
+# of air/, the tool for a computer
+TOOL = {'air2nir.c', 'nir_run.h'}
 SAYS = re.compile(r'\bb2l_drm_(?:note|detail)\s*\(')
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*|\s+|[A-Za-z_0-9]+|.', re.S)
 
@@ -41,7 +43,7 @@ def code(text):
 
 def files(root):
     layer = root / 'scripts/mesa'
-    found = [p for p in (layer / 'air').iterdir() if p.suffix in ('.c', '.h', '.build')]
+    found = [p for p in (layer / 'air').iterdir() if p.suffix in ('.c', '.h', '.build') and p.name not in TOOL]
     found += [p for p in (layer / 'b2l-target').iterdir() if p.suffix in ('.c', '.h') and p.name not in APART]
     return sorted(found, key=lambda p: p.as_posix())
 

@@ -722,7 +722,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
    } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
-              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum")) {
+              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum") ||
+              !strcmp(op, "simd_prefix_inclusive_sum")) {
       /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
        * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
        * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
@@ -759,6 +760,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
                   "shader was compiled for", op);
       r = !strcmp(op, "simd_prefix_exclusive_sum")
              ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
+         : !strcmp(op, "simd_prefix_inclusive_sum")   /* S10 port, round 177: the camera's band detector */
+             ? nir_inclusive_scan(&c->b, a[0], .reduction_op = rop)
              : nir_reduce(&c->b, a[0], .reduction_op = rop);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
       /* Metal's compiler stores the predicates that say whether a dependent
@@ -1861,7 +1864,7 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
             return false;
          off += step;
       }
-      return true;
+      return !c->locals->in_memory || air_local_copy(c, dst->ptr, src->ptr, bytes);
    }
    if (!strncmp(name, "llvm.memset.", 12)) {
       struct air_val *dst = air_get(c, in->operands[1]);
@@ -1967,6 +1970,33 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c,
          is_signed ? (is_max ? nir_imax(&c->b, a, b) : nir_imin(&c->b, a, b))
                    : (is_max ? nir_umax(&c->b, a, b) : nir_umin(&c->b, a, b))));
+      return true;
+   }
+   /* S10 port, round 177: the rest of what LLVM writes for a compare and a select, and for C's fmax. VectorKit's FlyoverTraffic,
+    * Venue3DStroke and VenueWall have llvm.maxnum.f32; the camera's kernels llvm.abs and llvm.usub.sat. NIR's fmax and fmin give
+    * the operand that is a number, as maxnum and minnum do. */
+   static const struct { const char *name; nir_def *(*make)(nir_builder *, nir_def *, nir_def *); } two[] = {
+      { "llvm.maxnum.", nir_fmax }, { "llvm.minnum.", nir_fmin },
+      { "llvm.usub.sat.", nir_usub_sat }, { "llvm.uadd.sat.", nir_uadd_sat },
+      { "llvm.ssub.sat.", nir_isub_sat }, { "llvm.sadd.sat.", nir_iadd_sat },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(two); i++) {
+      if (strncmp(name, two[i].name, strlen(two[i].name)))
+         continue;
+      if (in->num_operands != 3)
+         return air_error(c, "intrinsic: %s of %u arguments", name, in->num_operands - 1);
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      if (!a || !b)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, two[i].make(&c->b, a, b)));
+      return true;
+   }
+   if (!strncmp(name, "llvm.abs.", 9)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      if (!a)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, nir_iabs(&c->b, a)));
       return true;
    }
    if (!strcmp(name, "llvm.trap"))
@@ -2189,6 +2219,8 @@ static bool
 tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
            enum air_ptr_class want, struct air_ptr *out)
 {
+   if (operand >= in->num_operands)
+      return air_error(c, "intrinsic: argument %u is not there", operand - 1);
    struct air_val *v = air_get(c, in->operands[operand]);
    if (!v)
       return false;
@@ -2196,13 +2228,27 @@ tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
       return air_error(c, "intrinsic: argument %u is not a %s", operand - 1,
                        want == AIR_PTR_TEXTURE ? "texture" : "sampler");
    *out = v->ptr;
+   /* round 177: one chosen from the table by a number that is known is that one (air_choice.c) */
+   if (out->offset && air_in_table(out) && nir_src_is_const(nir_src_for_ssa(out->offset))) {
+      out->binding += nir_src_as_uint(nir_src_for_ssa(out->offset));
+      out->offset = NULL;
+   }
    return true;
+}
+
+/* which image, as nir_image_* take it */
+static nir_def *
+image_index(struct air_ctx *c, const struct air_ptr *tex)
+{
+   return tex->offset ? air_table_index(c, tex) : nir_imm_int(&c->b, tex->binding);
 }
 
 /* a constant i1/i32 argument, which these intrinsics use as flags */
 static bool
 tex_flag(struct air_ctx *c, const struct air_inst *in, unsigned operand, uint64_t *out)
 {
+   if (operand >= in->num_operands)
+      return air_error(c, "intrinsic: argument %u is not there", operand - 1);
    if (!air_const_uint(in->operands[operand], out))
       return air_error(c, "intrinsic: argument %u is not a constant", operand - 1);
    return true;
@@ -2237,7 +2283,7 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
               nir_texop op, nir_def *lod, unsigned comps)
 {
    if (tex->is_image) {
-      nir_def *index = nir_imm_int(&c->b, tex->binding);
+      nir_def *index = image_index(c, tex);
       switch (op) {
       case nir_texop_txs: {
          /* an image size has as many components as the image has dimensions;
@@ -2258,15 +2304,20 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
       }
    }
 
-   nir_tex_instr *q = nir_tex_instr_create(c->nir, lod ? 1 : 0);
+   nir_tex_instr *q = nir_tex_instr_create(c->nir, (lod ? 1 : 0) + (tex->offset ? 1 : 0));
    q->op = op;
    q->sampler_dim = t->dim;
    q->is_array = t->is_array;
    q->dest_type = nir_type_int32;
-   q->texture_index = tex->binding;
+   q->texture_index = tex->offset ? 0 : tex->binding;
    q->sampler_index = 0;
    if (lod)
       q->src[0] = (nir_tex_src){ .src_type = nir_tex_src_lod, .src = nir_src_for_ssa(lod) };
+   if (tex->offset) {
+      q->src[lod ? 1 : 0] = (nir_tex_src){ .src_type = nir_tex_src_texture_offset,
+                                           .src = nir_src_for_ssa(air_table_index(c, tex)) };
+      q->texture_non_uniform = true;
+   }
    /* NIR fixes the size of a query's result itself -- txs is two components
     * for a 2D texture whatever the caller asks one of them for -- so it is
     * asked here and the component picked afterwards.
@@ -2329,6 +2380,8 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
    if (!is_float)
       coord = nir_u2u32(&c->b, coord);
 
+   /* S10 port, round 177: a texel of a cube by number has its side after the place on it, as an array has its layer (VFX's maps of
+    * light: compute_cube_from_equi, generatePrefilteredSpecularMap); the caller has made a 2D array of it (texel_of_cube) */
    if (t->is_array) {
       if (in->num_operands <= *arg) {
          air_error(c, "intrinsic: air.%s without the array index its signature has",
@@ -2523,7 +2576,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * and every call in the corpus passes 1. What else it can be is not known
     * from the data, so anything else is refused rather than assumed.
     */
-   if (t.depth) {
+   /* (round 177: a question has none: what follows the texture there is the level, if anything does. VFX asks a cube's levels and a
+    * map's width.) */
+   if (t.depth && strcmp(t.op, "get")) {
       uint64_t plane;
       if (!tex_flag(c, in, arg, &plane))
          return false;
@@ -2531,6 +2586,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          return air_error(c, "intrinsic: air.%s with aspect %u (only 1 is understood)",
                           n->part[0], (unsigned)plane);
       arg++;
+   }
+
+   /* S10 port, round 177: a cube's six sides, written by texel, are six layers: no cube is meant until it is sampled. A cube bound to
+    * be sampled is read by texel through no instruction of this GPU, so a read is one of the sides of an image. */
+   const bool side = t.dim == GLSL_SAMPLER_DIM_CUBE && !t.is_array && (!strcmp(t.op, "write") || (!strcmp(t.op, "read") && tex.is_image));
+   if (side) {
+      t.dim = GLSL_SAMPLER_DIM_2D;
+      t.is_array = true;
    }
 
    unsigned ncoord = coord_components_of(&t);
@@ -2598,7 +2661,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
-      nir_image_store(&c->b, nir_imm_int(&c->b, tex.binding),
+      nir_image_store(&c->b, image_index(c, &tex),
                       nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
                       nir_imm_int(&c->b, 0),
@@ -2616,7 +2679,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * follows the coordinate, and the level (or sample) comes after it, which is
     * where the branches below read it. Every call in QuartzCore passes
     * zeroinitializer; a non-zero one is added to the texel coordinate. */
-   if (read_handle) {
+   if (read_handle && !side) {
       if (in->num_operands <= arg)
          return air_error(c, "intrinsic: air.%s without the offset its iOS 26 form has",
                           n->part[0]);
@@ -2634,7 +2697,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       uint64_t extra;
       if (!tex_flag(c, in, arg, &extra))
          return false;
-      nir_def *res = nir_image_load(&c->b, 4, dest_bits, nir_imm_int(&c->b, tex.binding),
+      nir_def *res = nir_image_load(&c->b, 4, dest_bits, image_index(c, &tex),
                                     nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                                     nir_imm_int(&c->b, t.is_ms ? extra : 0),
                                     nir_imm_int(&c->b, t.is_ms ? 0 : extra),
@@ -2687,7 +2750,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * exactly six, and the next source anyone adds should not be the one that overflows
     * this silently.
     */
-   nir_tex_src srcs[7];
+   nir_tex_src srcs[9];
    unsigned nsrc = 0;
    srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_coord,
                                  .src = nir_src_for_ssa(coord) };
@@ -2815,6 +2878,32 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       };
    }
 
+   /* S10 port, round 177: a texture or a sampler chosen while the shader runs (air_choice.c). The four pixels that are looked up
+    * together may have chosen different ones, and then each lookup is made alone (chosen_textures(), b2l_mtl.c), where there is
+    * no neighbour to tell how fast the coordinate changes: so that is asked here. */
+   const bool chosen_sampler = have_sampler && samp.offset;
+   if ((tex.offset || chosen_sampler) && c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (op == nir_texop_tex || op == nir_texop_txb)) {
+      nir_def *flat = nir_trim_vector(&c->b, coord, coord->num_components - t.is_array);
+      nir_def *ddx = nir_ddx(&c->b, flat), *ddy = nir_ddy(&c->b, flat);
+      for (unsigned i = 0; i < nsrc; i++) {
+         if (srcs[i].src_type != nir_tex_src_bias)
+            continue;
+         nir_def *wider = nir_fexp2(&c->b, nir_f2f32(&c->b, srcs[i].src.ssa));
+         ddx = nir_fmul(&c->b, ddx, wider);
+         ddy = nir_fmul(&c->b, ddy, wider);
+         srcs[i] = srcs[--nsrc];
+         break;
+      }
+      srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_ddx, .src = nir_src_for_ssa(ddx) };
+      srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_ddy, .src = nir_src_for_ssa(ddy) };
+      op = nir_texop_txd;
+   }
+   if (tex.offset)
+      srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_texture_offset, .src = nir_src_for_ssa(air_table_index(c, &tex)) };
+   if (chosen_sampler)
+      srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_sampler_offset, .src = nir_src_for_ssa(air_table_index(c, &samp)) };
+
    nir_tex_instr *tex_instr = nir_tex_instr_create(c->nir, nsrc);
    tex_instr->op = op;
    tex_instr->sampler_dim = t.dim;
@@ -2830,8 +2919,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    tex_instr->is_new_style_shadow = t.compare;
    tex_instr->dest_type = dest_type;
    tex_instr->coord_components = ncoord;
-   tex_instr->texture_index = tex.binding;
-   tex_instr->sampler_index = have_sampler ? samp.binding : 0;
+   tex_instr->texture_index = tex.offset ? 0 : tex.binding;
+   tex_instr->sampler_index = have_sampler && !samp.offset ? samp.binding : 0;
+   tex_instr->texture_non_uniform = tex.offset != NULL;
+   tex_instr->sampler_non_uniform = chosen_sampler;
    if (op == nir_texop_tg4) {
       uint64_t component;
       if (!tex_flag(c, in, arg, &component))
@@ -2870,6 +2961,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
 bool
 air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
+   /* S10 port, round 177: an argument that is one of two pointers: a call for each, on a way of its own */
+   for (unsigned i = 1; i < in->num_operands && strncmp(name, "llvm.lifetime.", 14); i++) {
+      const struct hash_entry *e = in->operands[i] ? _mesa_hash_table_search(c->values, in->operands[i]) : NULL;
+      const struct air_val *v = e ? e->data : NULL;
+      if (v && v->kind == AIR_VAL_PTR_SELECT)
+         return air_call_sides(c, in, name, i, v);
+   }
    if (!strncmp(name, "llvm.", 5))
       return llvm_op(c, in, name);
 
@@ -2888,6 +2986,12 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, true);
    if (!strcmp(n.part[0], "atomic"))
       return atomic_op(c, in, &n);
+   /* S10 port, round 177: texture.fence(): what this thread wrote is seen by what it reads next */
+   if (!strncmp(n.part[0], "fence_texture_", 14)) {
+      nir_barrier(&c->b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_INVOCATION,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_image);
+      return true;
+   }
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
    if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos"))

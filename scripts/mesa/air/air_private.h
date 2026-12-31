@@ -27,8 +27,8 @@ enum air_ptr_class {
    AIR_PTR_SCRATCH,       /* an alloca, or a program-scope variable */
    AIR_PTR_CONSTANT_DATA, /* a constant global: nir->constant_data */
    AIR_PTR_FUNCTION_CONSTANT, /* a function constant: .binding is its index */
-   AIR_PTR_TEXTURE,       /* a texture handle; offset unused */
-   AIR_PTR_SAMPLER,       /* a sampler handle */
+   AIR_PTR_TEXTURE,       /* a texture handle; offset: how many further on in the table, or NULL (air_choice.c) */
+   AIR_PTR_SAMPLER,       /* a sampler handle; the same */
 
    /* An ARGUMENT BUFFER (`air.indirect_buffer`): .binding is the set's number
     * in air_ctx.argbufs and .offset the byte offset into it. A pointer loaded
@@ -69,7 +69,7 @@ struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
    bool is_image;                    /* a texture the shader writes: an image, not a view */
-   unsigned handles;                 /* S10 port: how many textures or samplers an argument is */
+   unsigned handles;                 /* S10 port: how many textures or samplers an argument is, whose offset is in bytes; 0: one */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
    const struct air_function *function;   /* AIR_PTR_FUNCTION */
@@ -161,6 +161,17 @@ struct air_argbuf {
    struct air_argbuf_member *members;
 };
 
+/* S10 port, round 177: locals that hold pointers, over the attempts at one shader (air_locals.c) */
+struct air_locals {
+   void *mem_ctx;
+   bool in_memory;       /* this attempt keeps them in memory, and not in slots */
+   bool met;             /* there is one */
+   bool crossed;         /* what a slot held was written over by another block, or by a function that was handed it */
+   bool again;           /* something was learned of an address whose pointer is to be asked at run time ... */
+   struct air_learned *learned;   /* ... and all that was (air_locals.c) */
+   unsigned num_learned;
+};
+
 struct air_ctx {
    void *mem_ctx;
    const struct air_module *m;
@@ -209,18 +220,18 @@ struct air_ctx {
    struct hash_table *fns;
    nir_deref_instr *ret_deref;
 
-   /* ... and, for a callee whose return type is a STRUCT, one out-parameter per
-    * member instead of one for the whole value: a NIR function parameter
-    * carries a number, and a struct is a tree of values in this translator and
-    * never a NIR value at all. ret_fields is indexed by the AIR member number
-    * and is NULL for a member that is not a number -- the `[8 x i8]` tail
-    * padding that Metal's own vertex-output structs carry, which takes no
-    * parameter because nothing may read or write it. num_ret_fields is
-    * non-zero only while such a callee is being translated, and that is how
-    * emit_return tells this case from the scalar one.
+   /* ... and, for a callee whose return type is a STRUCT or an array, that type
+    * and one out-parameter per NUMBER in it instead of one for the whole value:
+    * a NIR function parameter carries a number, and a struct is a tree of
+    * values in this translator and never a NIR value at all. ret_fields is in
+    * the order ret_numbers() walks the type; the `[8 x i8]` tail padding that
+    * Metal's own vertex-output structs carry takes no parameter, because
+    * nothing may read or write it. ret_type is set only while such a callee is
+    * being translated, and that is how emit_return tells this case from the
+    * scalar one.
     */
    nir_deref_instr **ret_fields;
-   unsigned num_ret_fields;
+   const struct air_type *ret_type;
 
    /* What each module global resolves to, decided once (plan_globals) and
     * turned into a value in whichever function needs it (materialise_globals).
@@ -283,8 +294,18 @@ struct air_ctx {
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
       uint32_t at;                      /* S10 port: the byte of scratch the local begins at, whose pointers these are */
+      bool is_copy;                     /* made for a function from its caller's slot: what it stores the caller does not see */
+      bool written;
+      nir_block *block;                 /* the only one that wrote it, or NULL: several did (slot_written) */
    } *slots;
    unsigned num_slots;
+
+   /* S10 port, round 177 (air_locals.c): how such locals are kept in this attempt, and, in memory, what is known of the
+    * pointers in them */
+   struct air_locals *locals;
+   struct air_local_pointer *local_pointers;
+   unsigned num_local_pointers;
+   unsigned sides;      /* calls being made once for each of two pointers, one in the other (air_call_sides) */
 
    /* The reserved texture slot the null texture lives in, or -1 before anything
     * has asked for one. Allocated once per shader and shared by every
@@ -336,8 +357,44 @@ bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 /* value bookkeeping */
 struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
+struct air_val *air_val_agg(struct air_ctx *c, unsigned n);
 bool air_copy_handles(struct air_ctx *c, const struct air_val *dst, const struct air_val *src,
                       uint64_t bytes);
+
+/* a pointer chosen while the shader runs (air_choice.c) */
+struct air_val *air_val_ptr_select(struct air_ctx *c, nir_def *cond, struct air_val *a, struct air_val *b);
+bool air_is_pointer(const struct air_val *v);
+/* what earlier translations learned of a place that holds pointers: air_locals.c */
+bool air_learned_numbers(struct air_ctx *c, uint64_t at, const struct air_val *v, nir_def **which, nir_def **offset);
+struct air_val *air_learned_pointer(struct air_ctx *c, uint64_t at, nir_def *which, nir_def *offset);
+unsigned air_learned_places(const struct air_ctx *c, uint64_t at, const struct air_ptr **place);
+bool air_learn_early(struct air_ctx *c, uint64_t at, const struct air_val *v);
+struct air_val *air_retype_pointer(struct air_ctx *c, const struct air_val *v, const struct air_type *pointee);
+bool air_in_table(const struct air_ptr *p);
+nir_def *air_table_index(struct air_ctx *c, const struct air_ptr *p);
+struct air_ptr air_table_place(struct air_ctx *c, struct air_ptr p);
+struct air_val *air_choose_in_table(struct air_ctx *c, nir_def *cond, const struct air_val *a, const struct air_val *b);
+struct air_val *air_choose(struct air_ctx *c, nir_def *cond, struct air_val *a, struct air_val *b);
+struct air_val *air_load_choice(struct air_ctx *c, const struct air_val *v, const struct air_type *t, unsigned align);
+bool air_store_choice(struct air_ctx *c, const struct air_val *v, nir_def *value, unsigned align);
+bool air_call_pointer(struct air_ctx *c, const struct air_inst *in, const struct air_val *v);
+bool air_call_sides(struct air_ctx *c, const struct air_inst *in, const char *name, unsigned operand, const struct air_val *v);
+struct air_val *air_argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align);
+
+/* registers for a value of type `t`, whatever way it comes: a tree of them for a struct */
+struct air_val *air_phi_regs(struct air_ctx *c, const struct air_type *t);
+struct air_val *air_phi_load(struct air_ctx *c, const struct air_val *regs);
+bool air_phi_store(struct air_ctx *c, const struct air_val *regs, const struct air_val *v);
+
+/* a local that holds pointers, in memory (air_locals.c): a value of `type` out of it, into it, and what is known of the pointers
+ * in `bytes` that were copied */
+struct air_val *air_local_load(struct air_ctx *c, struct air_ptr from, const struct air_type *type, unsigned align);
+bool air_local_store(struct air_ctx *c, struct air_ptr to, const struct air_val *v, const struct air_type *type, unsigned align);
+bool air_local_copy(struct air_ctx *c, struct air_ptr to, struct air_ptr from, uint64_t bytes);
+/* one attempt at a module, for air_to_nir() (air_locals.c) */
+nir_shader *air_translate_module(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+                                 const struct air_to_nir_options *options, const nir_shader_compiler_options *nir_options,
+                                 struct air_shader_info *info, const char **error, struct air_locals *locals);
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 

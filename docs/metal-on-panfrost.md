@@ -2390,3 +2390,32 @@ Read whole, with nothing of it seen on the phone yet:
 
 Two trials for later, off: `b2l_tiler_barrier=0` and `b2l_idvs=1` take back what was done at boots 44 and 49 against triangles that got lost, whose
 cause was another one (boot 54).
+
+### Round 177: the wait at the first start, and pointers the translator lost
+
+- **The shader that kept `backboardd` 5.9 seconds** (`fixed_frag_lph_cpf`, Core Animation's general variant, translated again after every
+  build that changes the translator; QuartzCore's clients wait 5 s for `query_displays`). On a computer 78 % of it was two steps of the Bifrost
+  compiler that ask, for every block and every number, who is alive: the allocation of registers (694 ms of 1,242) and the order against
+  pressure (74). They keep lists of the numbers a block names now, not tables of all of them (`patch_bi_ra.py`, `patch_bi_order.py`): 90 and
+  9 ms, 460 in all, and 220 MB less memory at the peak. The code that comes out is the same to the bit, for 1,642 modules in four variants
+  each. `B2L_RA_OLD=1` in a process's environment gives it Mesa's own way back. What is left is the simplification in NIR (130 ms) and the
+  translation (120), with nothing in them that stands out.
+- **A pointer in a local, written where the translator did not look**: by a function that was handed the local, or on one of two ways. It was
+  read as it had been before, without a word. Such a shader is translated a second time with its locals in the shader's memory, where a pointer is
+  two numbers, which buffer (or which texture) and how far in it (`air_locals.c`, after HakiOS). What makes it a third time is said there.
+- **A pointer that goes on through a loop** of more than one block stayed at its first place: the block its edge comes back from was taken for
+  one that never runs. Seen in no shader of iOS so far, only in a test.
+- **What a function returns inside a struct in a struct** was read as nothing, and an array was refused. 26 functions of VFX have it: `particle_*_vert`
+  gets the particle's matrices that way.
+- **A texture, a function or a buffer chosen while the shader runs** (`air_choice.c`): a texture by its number in the table, where Bifrost
+  wants one number for the four pixels, so the choice is unrolled (`chosen_textures()`; `mtl M2: a fragment function chooses its texture while
+  it runs`); for a function or a buffer there is a call for each on a way of its own, four choices deep at most.
+- **Six fragment functions of VFX ended the process**: a colour of two or three halves is filled up to four before the compiler sees it
+  (`whole_half_color()`). A vertex function with more than 32 values for the fragment's did the same; it is refused. So did a question about a
+  depth texture's size, at random: one operand too many was read.
+- Added: texels of a cube written by number, a fence of a texture, `simd_prefix_inclusive_sum`, `llvm.maxnum`, `minnum`, `abs` and the saturated
+  sums, the layer a fragment is of (0: a pass draws one). A refused function is remembered, so an app that asks at every picture does not
+  pay for the translation each time.
+
+`tests/air/*.ll` have a line `; RESULT` now: the words a processor computes from the same module (`tests/test_air_results.py`). The Mesa workflow
+runs our translation with its memory (`air2nir --run`, `nir_run.h`) and says `air-check: NAME: RIGHT` or `WRONG`.

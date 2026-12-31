@@ -27,6 +27,7 @@ these sources by this repository's own workflow.
 | `iokit/Kernel/arm/b2l_surface_ref.h` | scion-kernel, `hakios.sweetsurf_ref.h` (round 174); the fault was found by danstronics/ios27-s9plus-exynos | MIT-0 |
 | `iokit/Kernel/arm/b2l_mali_irq.h` | scion-kernel, `drivers/gpu/mali/hakios.starlte_gpu_irq.h` | MIT-0 |
 | `scripts/mesa/air/` (`as_apple_counts`, `pow`, samplers once, copies' width, counts of bits), `b2l_mtl.c` (`slope_of_the_float`), `userspace/b2l-metal.c` (long names, `__waitUntilScheduledAsync:`) | scion-kernel at d8a3f2b13, `tools/mesa/air`, `pvr-metal/compiler`, `tools/ios27/metal2`: the faults and how they are corrected; written anew here (round 176) | MIT, MIT-0 |
+| `scripts/mesa/air/air_locals.c`, `air_choice.c` | scion-kernel, `tools/mesa/air/air_locals.c` at 0d2854505, `air_choice.c` at ee0035d47; what this tree adds is said in them (round 177) | MIT |
 | `patches/0114-b2l-after-scion.patch`, `B2LPower.cpp`'s `b2l_shutdown_watch`, `B2LHIDSensors.h`'s `copyMatchingEvent`, `b2l_fence_refuses_setting` | Scion-Project/xnu at b20a94a4 and scion-kernel at d8a3f2b13 (round 176): the lines of the patch theirs, the rest their idea | APSL 2.0, MIT-0 |
 | `patches/0117-b2l-consumi.patch`, the hunk in `handlePowerNotification` | malthiscode/ios-b1lte, `kernel/patches/0003-iokit.patch`: how the root domain is made to look again (round 177); `B2LSleep.h` is written here, after reading its `s10_sleep.c` and notes | APSL 2.0 |
 

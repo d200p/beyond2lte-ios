@@ -4020,7 +4020,10 @@ function_share(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const uns
 			break;
 		}
 	}
-	unsigned hits = twin != NULL ? ++dev->translated_hits : 0;
+	/* round 177: a refused one is kept as well. Its key covers its bytes and its constants, so the answer cannot change, and an app
+	 * that asks again at every picture paid for the whole translation each time. */
+	const bool refused = twin != NULL && twin->failed;
+	unsigned hits = twin != NULL && !refused ? ++dev->translated_hits : 0;
 	if (twin != NULL) {
 		dev->translated_saved_ms += twin->translate_ms;
 	}
@@ -4028,6 +4031,12 @@ function_share(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const uns
 	pthread_mutex_unlock(&dev->functions_lock);
 	if (twin == NULL) {
 		return false;
+	}
+	if (refused) {
+		f->failed = true;
+		memcpy(f->error, twin->error, sizeof(f->error));
+		obj_unref(twin);
+		return true;
 	}
 	f->twin = twin;
 	f->nir = twin->nir;
@@ -4389,9 +4398,11 @@ function_translate(struct b2l_mtl_device *dev, struct b2l_mtl_function *f)
 			f->instructions = count_instrs(f->nir);
 		}
 		f->translate_ms = (uint32_t)((now_us() - t0) / 1000);
-		if (f->nir != NULL && keyed) {
+		if (keyed) {
 			function_keep(dev, f, key);
-			function_to_disk(dev, f, key);
+			if (f->nir != NULL) {
+				function_to_disk(dev, f, key);
+			}
 		}
 	}
 	bool ok = f->nir != NULL;
@@ -4824,11 +4835,69 @@ widen_image_store(nir_builder *b, nir_intrinsic_instr *in, void *count)
 	return true;
 }
 
+/*
+ * Round 177: a texture or a sampler chosen while the shader runs (air_choice.c). Mali looks one up for all the threads that go
+ * together, by the number the first of them has; where they may have chosen different ones each number gets its own turn. A number
+ * that is the same for all (out of a constant buffer) stays one lookup. Images are Panfrost's own to split
+ * (bi_lower_divergent_indirects).
+ */
+static void
+chosen_textures(nir_shader *nir)
+{
+	if (!nir_has_non_uniform_access(nir, nir_lower_non_uniform_texture_access)) {
+		return;
+	}
+	nir_opt_non_uniform_access(nir);
+	const nir_lower_non_uniform_access_options turns = { .types = nir_lower_non_uniform_texture_access };
+	const bool any = nir_lower_non_uniform_access(nir, &turns);
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
+		b2l_drm_detail("mtl M2: a %s function chooses its texture while it runs: %s",
+		    nir->info.stage == MESA_SHADER_COMPUTE ? "compute" : nir->info.stage == MESA_SHADER_FRAGMENT ? "fragment" :
+		    "vertex", any ? "each number in a turn of its own" : "the same one for all");
+	}
+}
+
 /* What a Gallium frontend gives the driver: system values lowered, the
  * fragment position at the half pixel, driver locations. */
+/*
+ * Round 177: a colour of two or three half-precision numbers, made four. Panfrost fills up a shorter one with constants, and the
+ * step that joins them knows no 16-bit constant beside a half register (bi_src_color_vec4, bi_make_vec16_to): the compiler stopped
+ * at an instruction that does not exist and took the process with it (VFX's particle_*_deferred, with a half2 for the motion). The
+ * numbers nothing writes are 0, 0, 1, as there; the blending masks them.
+ */
+static bool
+whole_half_color(nir_builder *b, nir_intrinsic_instr *in, UNUSED void *data)
+{
+	if (in->intrinsic != nir_intrinsic_store_deref) {
+		return false;
+	}
+	nir_variable *var = nir_intrinsic_get_var(in, 0);
+	const unsigned n = in->num_components;
+	if (var == NULL || var->data.mode != nir_var_shader_out || in->src[1].ssa->bit_size != 16 || n == 4 || n == 1 ||
+	    var->data.location < FRAG_RESULT_DATA0 || nir_src_as_deref(in->src[0])->type != glsl_f16vec_type(n) ||
+	    nir_intrinsic_write_mask(in) != BITFIELD_MASK(n)) {
+		return false;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	nir_def *color[4];
+	for (unsigned i = 0; i < 4; i++) {
+		color[i] = i < n ? nir_channel(b, in->src[1].ssa, i) : nir_imm_float16(b, i == 3 ? 1.0f : 0.0f);
+	}
+	nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+	var->type = deref->type = glsl_f16vec_type(4);
+	nir_store_deref(b, deref, nir_vec(b, color, 4), 0xf);
+	nir_instr_remove(&in->instr);
+	return true;
+}
+
 static void
 prepare_for_gallium(nir_shader *nir)
 {
+	chosen_textures(nir);
+	if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+		nir_shader_intrinsics_pass(nir, whole_half_color, nir_metadata_control_flow, NULL);
+	}
 	/* round 132: a texture is written from 32-bit registers (widen_image_store) */
 	unsigned stores = 0;
 	nir_shader_intrinsics_pass(nir, widen_image_store, nir_metadata_control_flow, &stores);

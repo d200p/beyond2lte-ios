@@ -16,7 +16,7 @@ AIR = ROOT / 'scripts/mesa/air'
 SRC = (AIR / 'air_module.c').read_text(encoding='utf-8')
 NIR = (AIR / 'air_to_nir.c').read_text(encoding='utf-8')
 LOCAL = NIR[NIR.index('static bool\ntype_has_pointer('):NIR.index('static unsigned\nnew_slot(')]
-assert 'type_has_pointer(in->aux_type, 8) && !local_is_memory(c->fn, &in->base)' in NIR
+assert 'holds_pointer = type_has_pointer(in->aux_type, 8);' in NIR and 'holds_pointer && !c->locals->in_memory && !local_is_memory(c->fn, &in->base)' in NIR
 LL = {'effect': (ROOT / 'tests/air/linked/effect.ll', 1, 2), 'calls': (ROOT / 'tests/air/linked/calls.ll', 0, 0),
       'table_phi': (ROOT / 'tests/air/table_phi.ll', 2, 6), 'copy_tail': (ROOT / 'tests/air/copy_tail.ll', 0, 0),
       'null_buffer': (ROOT / 'tests/air/null_buffer.ll', 0, 0), 'local_loop': (ROOT / 'tests/air/local_loop.ll', 0, 0),
