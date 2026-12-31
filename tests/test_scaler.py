@@ -49,6 +49,7 @@ SRC = r'''
 #include "b2l_scaler.h"
 #define NSEC_PER_MSEC 1000000ull
 #define NSEC_PER_USEC 1000ull
+#undef __unused          /* a Mac has its own */
 #define __unused __attribute__((unused))
 #define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = NULL; } while (0)
 #define bzero(p, n) memset(p, 0, n)

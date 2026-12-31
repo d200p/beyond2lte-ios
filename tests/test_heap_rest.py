@@ -78,6 +78,7 @@ typedef int IOReturn; enum { kIOReturnSuccess = 0, kIOReturnNoMemory = 1, kIORet
 #define B2L_MALI_REQ_KNOWN 0xffu
 #define B2L_JOB_QUEUE 16u
 #define THREAD_UNINT 0
+#undef __unused          /* a Mac has its own */
 #define __unused __attribute__((unused))
 struct IOLock { pthread_mutex_t m; volatile int held; };
 static void IOLockLock(IOLock *l) { pthread_mutex_lock(&l->m); l->held = 1; } static void IOLockUnlock(IOLock *l) { NEED(l->held); l->held = 0; pthread_mutex_unlock(&l->m); }

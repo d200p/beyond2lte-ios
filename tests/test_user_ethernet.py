@@ -36,6 +36,7 @@ static int right(void) { printf("ok\n"); return 0; }
 #define EFAULT 14
 #undef ENOMEM
 #define ENOMEM 12
+#undef __unused          /* a Mac has its own */
 #define __unused __attribute__((unused))
 typedef int errno_t; typedef unsigned long u_long; typedef uint64_t user_addr_t; typedef void *kern_ctl_ref;
 #define USER_ADDR_NULL 0

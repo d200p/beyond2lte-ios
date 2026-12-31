@@ -315,9 +315,9 @@ static struct mac_policy_conf b2l_sandbox_conf = {
 
 /* Round 176 (after Scion's e6e83b66f): a request to a driver's socket that only iOS's own services have a reason to make -- the radio
  * off, another network -- and that no policy hook is asked about. True: whoever makes it is inside the fence, and is refused. */
-bool b2l_fence_refuses(const char *what);
+bool b2l_fence_refuses_setting(const char *what);
 bool
-b2l_fence_refuses(const char *what)
+b2l_fence_refuses_setting(const char *what)
 {
     kauth_cred_t credential = kauth_cred_get_with_ref();
     const enum b2l_fence_kind kind = b2l_fence_kind_of(credential);

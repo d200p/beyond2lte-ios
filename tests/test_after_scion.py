@@ -12,7 +12,7 @@ BOX, HID, WIFI = text('xnu-overlay/bsd/kern/b2l_sandbox.c'), text('xnu-overlay/i
 def cut(s, a, b='\n}\n'): i = s.index(a); return s[i:s.index(b, i) + len(b)]
 late = cut(POWER, 'static void\nshutdown_late_thread(')
 walk = cut(DUMP, '#define B2L_KSTACK_FRAMES', '};\n') + cut(DUMP, 'static void\nb2l_kstack_of(')
-refuse = cut(BOX, 'bool\nb2l_fence_refuses(')
+refuse = cut(BOX, 'bool\nb2l_fence_refuses_setting(')
 ask = cut(HID, 'IOHIDEvent *\nB2LHIDSensor::copyMatchingEvent(').replace('B2LHIDSensor::', '')
 SRC = r'''
 #include <cassert>
@@ -20,6 +20,7 @@ SRC = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#undef __unused          /* a Mac has its own */
 #define __unused __attribute__((unused))
 #define B2L_RECOVERY_MOST_S 45
 #define B2L_RECOVERY_SAVE_S 8
@@ -81,7 +82,7 @@ int main() {
 	for (unsigned i = 0; i < 100; i++) { stack[2 * i] = (uint64_t)&stack[2 * i + 2]; stack[2 * i + 1] = 0x1000; }
 	saved->fp = (uint64_t)&stack[0]; b2l_kstack_of(&t, &k); assert(k.depth == B2L_KSTACK_FRAMES);
 	t.kernel_stack = 0; b2l_kstack_of(&t, &k); assert(k.depth == 0 && k.cont == 0x8000);
-	who = NONE; assert(!b2l_fence_refuses("Wi-Fi") && said == 0); who = APP; assert(b2l_fence_refuses("Wi-Fi") && said == 1); who = WEB; assert(b2l_fence_refuses("Wi-Fi") && refs == 0);
+	who = NONE; assert(!b2l_fence_refuses_setting("Wi-Fi") && said == 0); who = APP; assert(b2l_fence_refuses_setting("Wi-Fi") && said == 1); who = WEB; assert(b2l_fence_refuses_setting("Wi-Fi") && refs == 0);
 	OSNumber twelve; twelve.v = 12; OSNumber other; other.v = 13; OSDictionary d{ &twelve }, e{ &other }, none{ nullptr };
 	assert(copyMatchingEvent(&d) == nullptr); fAnswers = true;
 	assert(copyMatchingEvent(&d) == &last && copyMatchingEvent(nullptr) == &last && copyMatchingEvent(&none) == &last && copyMatchingEvent(&e) == nullptr);
@@ -95,7 +96,7 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run([str(Path(d) / 't')], check=True, timeout=30)
 # only settings, before anything is done with them; the locks of a kernel that is stuck are only tried
 ioctl = cut(WIFI, 'errno_t\nhakios_apple80211_ioctl(')
-assert ioctl.index('if (is_set && b2l_fence_refuses("Wi-Fi")) {\n\t\treturn EPERM;') < ioctl.index('set(request, what')
+assert ioctl.index('if (is_set && b2l_fence_refuses_setting("Wi-Fi")) {\n\t\treturn EPERM;') < ioctl.index('set(request, what')
 look = cut(DUMP, 'void\nb2l_shutdown_look(')
 assert 'lck_mtx_try_lock(&tasks_threads_lock)' in look and 'task_lock_try(task)' in look and 'lck_mtx_lock(' not in look and ' task_lock(' not in look
 halt = cut(POWER, 'b2l_power_halt_restart(unsigned int type)\n{')
