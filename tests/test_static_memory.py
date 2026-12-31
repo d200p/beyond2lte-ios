@@ -25,7 +25,7 @@ assert "    b2l_userspace_before_init();\n    b2l_payload_give_back();\n" in per
 assert "keepsyms" not in read("uefi/XnuLoader/XnuLoader.c") and "if (!keepsyms) {" in added
 # who could still come for them: nothing of the publications is called from anywhere else
 names = set(re.findall(r"b2l_\w+(?=\[\] B2L_PAYLOAD)", read("scripts/build-gpu-library.py") + read("scripts/build-mesa-payload.py")))
-assert len(names) == 12
+assert len(names) == 13
 for path in (ROOT / "xnu-overlay").rglob("*.[ch]*"):
     text = path.read_text(encoding="utf-8", errors="replace")
     if any(re.search(rf"\b{n}\b", text) for n in names):
