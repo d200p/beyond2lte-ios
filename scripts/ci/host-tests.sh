@@ -154,6 +154,7 @@ python3 tests/test_cores.py
 python3 tests/test_idle_down.py
 python3 tests/test_chip_rest.py
 python3 tests/test_sleep.py
+python3 tests/test_static_memory.py
 python3 tests/test_thermistor.py
 python3 tests/test_gpu_bench.py
 python3 tests/test_targets_dropped.py

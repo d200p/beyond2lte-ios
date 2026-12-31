@@ -48,7 +48,7 @@ def main():
         f'#define B2L_MESA_LIBRARY "/usr/local/lib/b2l-mesa-{tag}.dylib"\n'
         f'#define B2L_MESA_STAGING "/usr/local/lib/.b2l-mesa-{tag}"\n'
         f'#define B2L_MESA_BYTES {len(data)}u\n'
-        'static const unsigned char b2l_mesa_compressed[] = {\n' + ',\n'.join(rows) + '\n};\n')
+        'static const unsigned char b2l_mesa_compressed[] B2L_PAYLOAD = {\n' + ',\n'.join(rows) + '\n};\n')
     print(f'Mesa library {len(data)} bytes, {len(packed)} compressed, {tag}, '
           f'sha256 {hashlib.sha256(data).hexdigest()}')
 

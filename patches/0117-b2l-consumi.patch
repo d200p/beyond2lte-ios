@@ -1,8 +1,11 @@
-S10 port, round 177: the phone's sleep (iokit/Kernel/arm/B2LSleep.h, b2l_sleep.h), off by default.
+S10 port, round 177: the phone's sleep (iokit/Kernel/arm/B2LSleep.h, b2l_sleep.h), off by default; and 10.8 MB of the kernel's own memory given back.
 
-The root domain asks the port whether the system may sleep, looks again when the answer changes, and does not make up on waking for a time
-its clocks never lost. And the first processor may come back from a wait without power like the other seven, once it is allowed to
+Sleep. The root domain asks the port whether the system may sleep, looks again when the answer changes, and does not make up on waking for
+a time its clocks never lost. And the first processor may come back from a wait without power like the other seven, once it is allowed to
 (b2l_chip_rest.h). The way the root domain is made to look again is that of malthiscode/ios-b1lte (kernel/patches/0003-iokit.patch, APSL 2.0).
+
+Memory. ml_static_mfree() refuses what lies below the physical aperture, and on this board the whole kernel does: the start's data (0.9 MB),
+the symbols (4.4 MB) and the libraries the kernel writes to the disk (5.5 MB, bsd/kern/b2l_userspace_seed.h) stayed. b2l_static_free=0: as before.
 
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
@@ -54,6 +57,27 @@ its clocks never lost. And the first processor may come back from a wait without
  	/*
  	 * Local (IOPMrootDomain only) eval clamshell command
  	 */
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1727,7 +1727,18 @@
+ 
+ 	cpu_stack_alloc(&BootCpuData);
+ 	arm64_replace_bootstack(&BootCpuData);
++#if defined(B2L)
++	/* S10 port, round 177: ml_static_mfree() refused it. And the kernel's symbols: a panic's addresses are read on the PC. */
++	extern void b2l_static_mfree(vm_offset_t, vm_size_t, const char *);
++	boolean_t keepsyms = FALSE;
++	PE_parse_boot_argn("keepsyms", &keepsyms, sizeof(keepsyms));
++	b2l_static_mfree(segBOOTDATAB, segSizeBOOTDATA, "start-up data");
++	if (!keepsyms) {
++		b2l_static_mfree(segLINKB, segSizeLINK, "symbols");
++	}
++#else
+ 	ml_static_mfree(phystokv(segBOOTDATAB - gVirtBase + gPhysBase), segSizeBOOTDATA);
++#endif
+ 
+ #if __ARM_KERNEL_PROTECT__
+ 	arm_vm_populate_kernel_el0_mappings();
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
 @@ -1337,10 +1337,12 @@
@@ -81,6 +105,66 @@ its clocks never lost. And the first processor may come back from a wait without
  	return b2l_prepare_cpu_start(cpu) && CpuDataEntries[cpu].cpu_data_vaddr->cpu_reset_handler == ml_static_vtop((vm_offset_t)&resume_idle_cpu);
  }
  
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2023,7 +2023,12 @@
+ 	ppnum_t       ppn;
+ 	kern_return_t result = KERN_SUCCESS;
+ 
++#if defined(B2L)
++	/* the kernel's own image, for b2l_static_mfree() below */
++	if (vaddr < physmap_base && (vaddr < gVirtBase || vaddr - gVirtBase >= gPhysSize)) {
++#else
+ 	if (vaddr < physmap_base) {
++#endif
+ 		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
+ 		return KERN_FAILURE;
+ 	}
+@@ -2273,6 +2278,44 @@
+ #endif
+ }
+ 
++#if defined(B2L)
++/*
++ * S10 port, round 177. The physical aperture begins above the kernel here, so ml_static_mfree() refuses every address of the
++ * kernel's own image, and what the start alone needs stayed taken for ever. This gives back whole pages of it that nobody
++ * looks at again. Not for __KLD and __DATA_CONST, nor for __TEXT: their mapping is not one to write through.
++ * b2l_static_free=0: nothing is given back.
++ */
++void
++b2l_static_mfree(vm_offset_t vaddr, vm_size_t size, const char *what)
++{
++	const vm_offset_t start = round_page_64(vaddr), end = trunc_page_64(vaddr + size);
++	uint32_t pages = 0, on = 1;
++
++	PE_parse_boot_argn("b2l_static_free", &on, sizeof(on));
++	if (start >= end || on == 0) {
++		return;
++	}
++	if (start < gVirtBase || end - gVirtBase > gPhysSize ||
++	    ml_static_protect(start, end - start, VM_PROT_WRITE | VM_PROT_READ) != KERN_SUCCESS) {
++		printf("B2L MEMORY: the kernel's %s stay: not mapped for writing\n", what);
++		return;
++	}
++	for (vm_offset_t va = start; va < end; va += PAGE_SIZE) {
++		const ppnum_t ppn = pmap_find_phys(kernel_pmap, va);
++		if (ppn != 0) {
++			vm_page_create_canonical(ppn);
++			pages++;
++		}
++	}
++	vm_page_lockspin_queues();
++	vm_page_wire_count -= pages;
++	vm_page_wire_count_initial -= pages;
++	vm_page_kernelcache_count -= pages;
++	vm_page_unlock_queues();
++	printf("B2L MEMORY: the kernel's %s given back: %u KB\n", what, pages * (uint32_t)(PAGE_SIZE / 1024));
++}
++#endif
++
+ /*
+  * Routine: ml_page_protection_type
+  * Function: Returns the type of page protection that the system supports.
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
 @@ -459,7 +459,10 @@

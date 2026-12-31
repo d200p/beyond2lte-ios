@@ -6,6 +6,9 @@
 #include "b2l_userspace_payload.h"
 /* S10 port: Metal M1, read by B2LMali for its IOAcceleratorES (NULL: no plug-in). */
 const char *b2l_metal_plugin_name(void);
+/* Round 177: where the two headers below put what they carry, so that it can be given back (b2l_payload_give_back). In
+ * __DATA only because __TEXT is mapped in pieces that cannot be written through. */
+#define B2L_PAYLOAD __attribute__((section("__DATA,__b2l_payload")))
 /* Written by prepare-xnu.sh: the library from build-gpu-library.py, or a stub
  * defining B2L_HAS_GPU_UI_PAYLOAD 0. */
 #include "b2l_gpu_payload.h"
@@ -369,3 +372,14 @@ static void b2l_userspace_before_init(void)
 out:printf("B2L APPS: native migration bootstrap publication error=%d\n",error);
 }
 #endif
+/* Round 177: the libraries are on the disk by now, and nobody reads the kernel's copy again: 5.5 MB for the programs, for as long
+ * as the phone is on (osfmk/arm64/machine_routines.c, patch 0115; b2l_static_free=0 leaves it). */
+static void b2l_payload_give_back(void)
+{
+#if B2L_HAS_GPU_UI_PAYLOAD || B2L_HAS_MESA_PAYLOAD
+    extern const unsigned char first[] __asm("section$start$__DATA$__b2l_payload");
+    extern const unsigned char last[] __asm("section$end$__DATA$__b2l_payload");
+    extern void b2l_static_mfree(vm_offset_t,vm_size_t,const char *);
+    b2l_static_mfree((vm_offset_t)first,(vm_size_t)((vm_offset_t)last-(vm_offset_t)first),"copies of the libraries");
+#endif
+}

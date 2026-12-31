@@ -615,3 +615,16 @@ which never went without power until now, may go then too (`patches/0117`, `star
 `cut short`: the monitor gave the processor back at once. The guard's row about how often the chip and the memory went down (`B2L GUARD`) has to grow with it.
 
 On the console: `sleep 60` (the programs, once, a minute at most), `sleep 60 chip`. The cable has to come out for it: within ten minutes the first dark without one begins it.
+
+## Round 177: 10.8 MB that only the start needed
+
+XNU gives back what only its start uses through `ml_static_mfree()`, which refuses addresses below the physical aperture; on this board the whole
+kernel lies there, so nothing ever was. Three pieces go back now (`b2l_static_mfree()`, `patches/0115`, `tests/test_static_memory.py`): the start's
+data and first stacks (0.9 MB), the symbols (4.4 MB: the loader no longer passes `keepsyms=1`; a panic's addresses are read on the PC) and
+the kernel's copies of the libraries it writes to the disk (5.5 MB, in a section of their own, `__DATA,__b2l_payload`), once they are there.
+
+    B2L MEMORY: the kernel's start-up data given back: 880 KB
+    B2L MEMORY: the kernel's symbols given back: 4544 KB
+    B2L MEMORY: the kernel's copies of the libraries given back: 5632 KB
+
+`b2l_static_free=0`: nothing is given back. Somebody who still used one of these pages would show as a panic or odd corruption in the first minutes.
