@@ -8,7 +8,7 @@ round: two properties in `uefi/XnuLoader/DeviceTree.c` and `keyboard_dictation_o
 - MobileGestalt's `HasAppleNeuralEngine` is yes when `AppleNeuralEngineSubtype` is a number above 0, and that is the property
   `ane-type` anywhere in the device tree. This tree has none, so the answer is no, and it is the truth. No other answer of ours (the model
   name, the kernel's drivers) is asked for this. `tests/device_tree_test.c` keeps `ane-type` out.
-- Nearly fifty libraries of iOS ask it, and choose the processor or the GPU by themselves: CoreML, Espresso, Vision, MediaAnalysis. In
+- Over forty libraries of iOS ask it, and choose the processor or the GPU by themselves: CoreML, Espresso, Vision, MediaAnalysis. In
   the logs: `Failed to create ANE context, fall back to MPS context`, `Failed to create MPS context, fall back to CPU context`.
 - To say that there is one would be false, and worse: programs would then wait for a driver that is not there.
 
@@ -35,12 +35,14 @@ writes "off" only where nothing is written. The keyboard's notices stay limited 
 
 Not done: dictation by Apple's servers. It wants Siri's registration of a genuine device, which this port does not touch.
 
-How to try it: Settings > General > Keyboard > Enable Dictation, the phone on Wi-Fi and charging, a while for the model (a big
+How to try it: Settings > General > Keyboard > Enable Dictation, and Italian under Dictation Languages if it is offered (this port wrote
+en_US there when the list was empty), the phone on Wi-Fi and charging, a while for the model (a big
 download). Then the microphone on the keyboard. In iOS's log, of `assistantd`: `Dictation: force offline speech recognition` with the
 language is the good way, `offline speech recognition not available` means that the model is not there. If the model comes and does not
 run, the recognizer's own lines say which network. The line `keyboard: dictation is on, as it was left` is ours, at the next start.
 
-Off: the same switch in Settings. The properties do nothing by themselves but show the switch and let `corespeechd` listen.
+To watch: with the two answers iOS may fetch a speech model by itself, on Wi-Fi, before anybody turns dictation on; and boot 35's round of
+the keyboard (heat, a slow keyboard) if the limit on its notices were not enough. Off: the same switch in Settings. The properties do nothing by themselves but show the switch and let `corespeechd` listen.
 MobileGestalt keeps its answers in a file; the new ones are read when that file is set aside
 (`xnu-overlay/bsd/kern/b2l_persona_seed.c`, a new name of the backup).
 
@@ -48,7 +50,8 @@ MobileGestalt keeps its answers in a file; the new ones are read when that file 
 
 `mediaanalysisd` fails on every picture (90 of 90 in the logs) with `Failed to perform SceneNet analysis`, `ESPRESSO_STATUS_ERROR_IO`:
 the file of weights is not there. In the system's image, of 521 networks 240 come without weights for a processor or a
-GPU (counted by name; the 145 of 433 of `what-remains.md` are those that have a plan): 52 have the network's plan and a program for the A18 Pro's engine (`.H17.espresso.hwx`), 81 only such a program, the rest other mixtures. Among the 52
+GPU (counted by the files' names; `what-remains.md` counted fewer kinds of name, 145 of 433): 52 have the network's plan and a program for
+the A18 Pro's engine (`.H17.espresso.hwx`), 81 only such a program, the rest other mixtures. Among the 52
 is SceneNet 5.13, on which scenes, people and safety stand; its small classifiers have their weights and nothing to feed them.
 Reading text in pictures fails for the same reason (6 of 17 networks).
 
