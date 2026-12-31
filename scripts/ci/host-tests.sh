@@ -179,6 +179,7 @@ python3 tests/test_vtenc.py
 python3 tests/test_vtenc_car.py
 python3 tests/test_vtenc_hw.py
 python3 tests/test_hid_report.py
+python3 tests/test_hid_gamepad.py
 python3 tests/test_swift_clock.py
 python3 tests/test_fix_jcvt.py
 python3 tests/test_fix_coreimage.py

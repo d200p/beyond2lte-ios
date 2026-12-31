@@ -42,10 +42,18 @@
  * services that say HIDServiceSupport and opens those. So the device made here
  * is itself the event service (the minimal IOHIDEventService of B2LHID.cpp),
  * with the properties it was made with, and b2l_hid_report.h does the driver's
- * work. A consequence: the kernel never asks the device for a report or sets
- * one, so the queue stays empty, and methods 3 and 5 have nothing to do. A
- * process that opens the device itself as an IOHIDDevice (IOHIDManager) does
- * not find one.
+ * work. A consequence: the kernel never asks such a device for a report or
+ * sets one. A process that opens the device itself as an IOHIDDevice
+ * (IOHIDManager) does not find one.
+ *
+ * Game pads are the exception (round 177, B2LHIDDevice.h): they are shown as an
+ * iPhone shows them, because iOS's own plug-ins for pads read and write their
+ * reports. Only for them the queue is used: a question is 24 bytes (0 the
+ * pad's report is wanted, 1 here is one for it; the report's type; its id over
+ * 8 bits of flags; its length; a number of 8 bytes that names the question)
+ * and then the report itself. The answer comes by method 3: the result, the
+ * question's number, and the report that was wanted. Reports that do not fit
+ * the queue are not sent, so method 5 still has nothing to do.
  *
  * In the car (boot 152, round 145): the touch screen and the buttons were made
  * and announced, then AirPlaySender set "restricted mode" on them, there was
@@ -63,6 +71,7 @@
 #include <IOKit/IOSharedDataQueue.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/OSAtomic.h>
+#include <kern/thread_call.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -478,14 +487,78 @@ B2LHIDUserService::letGo(void)
 	IOLockUnlock(fLock);
 }
 
+/* The game pads, which are devices of another kind. */
+#include "B2LHIDDevice.h"
+
+/* The device a client made: one of the two kinds. */
+static void
+b2l_hidres_report(IOService *device, uint64_t timestamp, const uint8_t *bytes, size_t length)
+{
+	B2LHIDUserService *service = OSDynamicCast(B2LHIDUserService, device);
+	IOHIDUserDevice *pad = OSDynamicCast(IOHIDUserDevice, device);
+
+	if (service != NULL) {
+		service->report(timestamp, bytes, length);
+	} else if (pad != NULL) {
+		pad->report(timestamp, bytes, length);
+	}
+}
+
+static void
+b2l_hidres_letgo(IOService *device)
+{
+	B2LHIDUserService *service = OSDynamicCast(B2LHIDUserService, device);
+	IOHIDUserDevice *pad = OSDynamicCast(IOHIDUserDevice, device);
+
+	if (service != NULL) {
+		service->letGo();
+	} else if (pad != NULL) {
+		pad->letGo();
+	}
+}
+
+static void
+b2l_hidres_announce(IOService *device)
+{
+	B2LHIDUserService *service = OSDynamicCast(B2LHIDUserService, device);
+	IOHIDUserDevice *pad = OSDynamicCast(IOHIDUserDevice, device);
+
+	if (service != NULL) {
+		service->announce();
+	} else if (pad != NULL) {
+		pad->announce();
+	}
+}
+
+/* A question to the process that made a device: where its answer goes, and until when it is waited for. */
+#define B2L_HIDRES_ASKS         16      /* open at once */
+#define B2L_HIDRES_ASK_HEAD     24u
+#define B2L_HIDRES_ASK_MS       1000u   /* IOHIDFamily's time for an answer */
+#define B2L_HIDRES_ASK_LEAST    50u     /* and its limits for one a program names */
+#define B2L_HIDRES_ASK_MOST     1200000u
+struct b2l_hidres_open {
+	bool used, done, out;
+	uint64_t number, deadline;
+	IOReturn result;
+	uint8_t *bytes;                         /* room for the report that is wanted */
+	uint32_t room, length;
+	IOHIDLibUserClient *reader;             /* who asked without waiting, held; NULL: a thread waits here */
+	OSAsyncReference64 reference;
+};
+
 /* The connection of the process that makes one device. */
 class IOHIDResourceDeviceUserClient : public IOUserClient2022 {
 	OSDeclareDefaultStructors(IOHIDResourceDeviceUserClient);
 private:
 	static const IOExternalMethodDispatch2022 sMethods[kB2LHIDResMethods];
 	IOLock *fLock;
-	B2LHIDUserService *fDevice;
+	IOService *fDevice;             /* a B2LHIDUserService, or for a game pad an IOHIDUserDevice */
 	IOSharedDataQueue *fQueue;
+	struct b2l_hidres_open fOpen[B2L_HIDRES_ASKS];
+	uint64_t fNumber;
+	thread_call_t fTimer;           /* ends the questions nobody answers */
+	bool fEnding;
+	bool fCar;                      /* airplayd: what it makes are a car's screen, knob and buttons, never game pads */
 	mach_port_t fPort;
 	bool fWait;                     /* the device is announced by method 4, not when it is made */
 	uint64_t fAnswers, fTokens, fSets;
@@ -495,6 +568,10 @@ private:
 	IOReturn endDevice(void);
 	IOReturn handleReport(IOExternalMethodArguments *arguments);
 	bool queueLocked(void);
+	void armLocked(void);
+	void endAsks(void);
+	void finish(struct b2l_hidres_open *open);
+	static void late(thread_call_param_t self, thread_call_param_t unused);
 	static IOReturn _create(IOHIDResourceDeviceUserClient *target, void *reference, IOExternalMethodArguments *arguments);
 	static IOReturn _terminate(IOHIDResourceDeviceUserClient *target, void *reference, IOExternalMethodArguments *arguments);
 	static IOReturn _report(IOHIDResourceDeviceUserClient *target, void *reference, IOExternalMethodArguments *arguments);
@@ -513,6 +590,7 @@ public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+	IOReturn ask(struct b2l_pad_question *question);
 };
 OSDefineMetaClassAndStructors(IOHIDResourceDeviceUserClient, IOUserClient2022);
 
@@ -537,6 +615,7 @@ IOHIDResourceDeviceUserClient::initWithTask(task_t owningTask, void *securityID,
 	}
 	fWho[0] = 0;
 	proc_selfname(fWho, sizeof(fWho));
+	fCar = strcmp(fWho, "airplayd") == 0;
 	entitlement = copyClientEntitlement(owningTask, B2L_HIDRES_ENTITLEMENT);
 	entitled = entitlement == kOSBooleanTrue;
 	OSSafeReleaseNULL(entitlement);
@@ -556,7 +635,8 @@ bool
 IOHIDResourceDeviceUserClient::start(IOService *provider)
 {
 	fLock = IOLockAlloc();
-	if (fLock == NULL || !IOUserClient2022::start(provider)) {
+	fTimer = thread_call_allocate(&IOHIDResourceDeviceUserClient::late, this);
+	if (fLock == NULL || fTimer == NULL || !IOUserClient2022::start(provider)) {
 		return false;
 	}
 	/* What XNU asks of every client of this kind, with IOHIDFamily's answers. */
@@ -570,9 +650,10 @@ IOHIDResourceDeviceUserClient::start(IOService *provider)
 void
 IOHIDResourceDeviceUserClient::stop(IOService *provider)
 {
-	B2LHIDUserService *device = NULL;
+	IOService *device = NULL;
 
 	if (fLock != NULL) {
+		endAsks();
 		IOLockLock(fLock);
 		device = fDevice;
 		fDevice = NULL;
@@ -592,6 +673,10 @@ IOHIDResourceDeviceUserClient::free(void)
 {
 	OSSafeReleaseNULL(fDevice);
 	OSSafeReleaseNULL(fQueue);
+	if (fTimer != NULL) {
+		thread_call_free(fTimer);       /* not pending: a pending one holds this object */
+		fTimer = NULL;
+	}
 	if (fLock != NULL) {
 		IOLockFree(fLock);
 		fLock = NULL;
@@ -603,7 +688,7 @@ IOHIDResourceDeviceUserClient::free(void)
 IOReturn
 IOHIDResourceDeviceUserClient::clientClose(void)
 {
-	B2LHIDUserService *device;
+	IOService *device;
 
 	IOLockLock(fLock);
 	device = fDevice;
@@ -612,7 +697,8 @@ IOHIDResourceDeviceUserClient::clientClose(void)
 	}
 	IOLockUnlock(fLock);
 	if (device != NULL) {
-		device->letGo();
+		b2l_hidres_letgo(device);
+		endAsks();
 		IOLog("B2L HID RES: %s closed: device 0x%llx ends\n", fWho, device->getRegistryEntryID());
 		device->release();
 	}
@@ -644,7 +730,7 @@ IOHIDResourceDeviceUserClient::setProperties(OSObject *properties)
 {
 	OSDictionary *wanted = OSDynamicCast(OSDictionary, properties);
 	OSCollectionIterator *keys;
-	B2LHIDUserService *device;
+	IOService *device;
 	OSSymbol *key;
 
 	if (isInactive()) {
@@ -735,7 +821,9 @@ IOHIDResourceDeviceUserClient::create(IOExternalMethodArguments *arguments)
 {
 	IOMemoryDescriptor *mapped = arguments->structureInputDescriptor;
 	const uint64_t length = mapped != NULL ? mapped->getLength() : arguments->structureInputSize;
-	B2LHIDUserService *device = NULL;
+	B2LHIDUserService *service = NULL;
+	IOHIDUserDevice *pad = NULL;
+	IOService *device = NULL;
 	OSDictionary *properties = NULL;
 	OSObject *object = NULL;
 	IOReturn result = kIOReturnInternalError;
@@ -777,9 +865,10 @@ IOHIDResourceDeviceUserClient::create(IOExternalMethodArguments *arguments)
 		if (fDevice != NULL) {
 			result = kIOReturnInternalError;
 			why = "this connection has its device";
-		} else if ((device = OSTypeAlloc(B2LHIDUserService)) == NULL) {
+		} else if ((device = pad = fCar ? NULL : b2l_pad_make(properties)) == NULL &&
+		    (device = service = OSTypeAlloc(B2LHIDUserService)) == NULL) {
 			result = kIOReturnNoMemory;
-		} else if (!device->initWithProperties(properties)) {
+		} else if (service != NULL && !service->initWithProperties(properties)) {
 			result = kIOReturnInternalError;
 			why = "no report descriptor";
 		} else if (!device->attach(this)) {
@@ -799,10 +888,14 @@ IOHIDResourceDeviceUserClient::create(IOExternalMethodArguments *arguments)
 	}
 	if (result == kIOReturnSuccess) {
 		if (OSIncrementAtomic(&gB2LHIDResMade) < 40) {
-			device->describe(fWho);
+			if (pad != NULL) {
+				pad->describe(fWho);
+			} else {
+				service->describe(fWho);
+			}
 		}
 		if (!fWait) {
-			device->announce();
+			b2l_hidres_announce(device);
 		}
 	} else {
 		IOLog("B2L HID RES: %s: no device made (0x%x) %s\n", fWho, (unsigned)result, why);
@@ -816,14 +909,14 @@ IOHIDResourceDeviceUserClient::create(IOExternalMethodArguments *arguments)
 IOReturn
 IOHIDResourceDeviceUserClient::endDevice(void)
 {
-	B2LHIDUserService *device;
+	IOService *device;
 
 	IOLockLock(fLock);
 	device = fDevice;
 	fDevice = NULL;
 	IOLockUnlock(fLock);
 	if (device != NULL) {
-		device->letGo();
+		b2l_hidres_letgo(device);
 		IOLog("B2L HID RES: %s ends device 0x%llx\n", fWho, device->getRegistryEntryID());
 		device->terminate();
 		device->release();
@@ -837,7 +930,7 @@ IOHIDResourceDeviceUserClient::handleReport(IOExternalMethodArguments *arguments
 	IOMemoryDescriptor *mapped = arguments->structureInputDescriptor;
 	const uint64_t length = mapped != NULL ? mapped->getLength() : arguments->structureInputSize;
 	const uint64_t timestamp = arguments->scalarInput[0] != 0 ? arguments->scalarInput[0] : mach_absolute_time();
-	B2LHIDUserService *device;
+	IOService *device;
 	IOReturn result = kIOReturnSuccess;
 
 	IOLockLock(fLock);
@@ -851,7 +944,7 @@ IOHIDResourceDeviceUserClient::handleReport(IOExternalMethodArguments *arguments
 	}
 	if (mapped == NULL) {
 		if (arguments->structureInput != NULL || length == 0) {
-			device->report(timestamp, (const uint8_t *)arguments->structureInput, (size_t)length);
+			b2l_hidres_report(device, timestamp, (const uint8_t *)arguments->structureInput, (size_t)length);
 		} else {
 			result = kIOReturnBadArgument;
 		}
@@ -868,7 +961,7 @@ IOHIDResourceDeviceUserClient::handleReport(IOExternalMethodArguments *arguments
 				mapped->complete();
 			}
 			if (result == kIOReturnSuccess) {
-				device->report(timestamp, bytes, (size_t)length);
+				b2l_hidres_report(device, timestamp, bytes, (size_t)length);
 			}
 			IOFreeData(bytes, (vm_size_t)length);
 		}
@@ -910,22 +1003,263 @@ IOHIDResourceDeviceUserClient::_report(IOHIDResourceDeviceUserClient *target, vo
 	return target->handleReport(arguments);
 }
 
-/* The answer to a question the kernel put on the queue. This kernel puts none; the first ones are said in the log. */
+/* The timer looks after the first question whose time ends; only those nobody waits for need it. */
+void
+IOHIDResourceDeviceUserClient::armLocked(void)
+{
+	uint64_t first = UINT64_MAX;
+
+	for (unsigned i = 0; i < B2L_HIDRES_ASKS; i++) {
+		if (fOpen[i].used && fOpen[i].reader != NULL && fOpen[i].deadline < first) {
+			first = fOpen[i].deadline;
+		}
+	}
+	if (first != UINT64_MAX) {
+		retain();                       /* a pending call holds this object, once */
+		if (thread_call_enter_delayed(fTimer, first)) {
+			release();              /* it was pending already */
+		}
+	}
+}
+
+/* An answer, or the lack of one, to a program that did not wait. Without the lock: it sends a message and maps memory. */
+void
+IOHIDResourceDeviceUserClient::finish(struct b2l_hidres_open *open)
+{
+	open->reader->answered(open->reference, open->result, open->out, open->bytes, open->length);
+	open->reader->release();
+	if (open->bytes != NULL) {
+		IOFreeData(open->bytes, open->room);
+	}
+}
+
+void
+IOHIDResourceDeviceUserClient::late(thread_call_param_t self, thread_call_param_t unused __unused)
+{
+	IOHIDResourceDeviceUserClient *me = (IOHIDResourceDeviceUserClient *)self;
+
+	for (unsigned i = 0; i < B2L_HIDRES_ASKS; i++) {
+		struct b2l_hidres_open over;
+
+		IOLockLock(me->fLock);
+		over = me->fOpen[i];
+		if (!over.used || over.reader == NULL || over.deadline > mach_absolute_time()) {
+			IOLockUnlock(me->fLock);
+			continue;
+		}
+		me->fOpen[i].used = false;
+		IOLockUnlock(me->fLock);
+		over.result = kIOReturnTimeout;
+		over.length = 0;
+		me->finish(&over);
+	}
+	IOLockLock(me->fLock);
+	if (!me->fEnding) {
+		me->armLocked();
+	}
+	IOLockUnlock(me->fLock);
+	me->release();
+}
+
+/* Nobody is left to answer: whoever waits goes on, whoever does not wait is told. */
+void
+IOHIDResourceDeviceUserClient::endAsks(void)
+{
+	bool pending;
+
+	IOLockLock(fLock);
+	fEnding = true;
+	for (unsigned i = 0; i < B2L_HIDRES_ASKS; i++) {
+		if (fOpen[i].used && fOpen[i].reader == NULL) {
+			IOLockWakeup(fLock, &fOpen[i], false);
+		}
+	}
+	pending = thread_call_cancel(fTimer);
+	IOLockUnlock(fLock);
+	for (unsigned i = 0; i < B2L_HIDRES_ASKS; i++) {
+		struct b2l_hidres_open over;
+
+		IOLockLock(fLock);
+		over = fOpen[i];
+		if (!over.used || over.reader == NULL) {
+			IOLockUnlock(fLock);
+			continue;
+		}
+		fOpen[i].used = false;
+		IOLockUnlock(fLock);
+		over.result = kIOReturnAborted;
+		over.length = 0;
+		finish(&over);
+	}
+	if (pending) {
+		release();
+	}
+}
+
+/* The kernel asks the process that made the device, for a game pad's plug-in: waits for the answer, or lets it come later. */
+IOReturn
+IOHIDResourceDeviceUserClient::ask(struct b2l_pad_question *question)
+{
+	const uint32_t carried = question->out ? question->length : 0;
+	const uint32_t size = (B2L_HIDRES_ASK_HEAD + carried + 3) & ~3u;
+	struct b2l_hidres_open *open = NULL;
+	uint32_t head[4], timeout = B2L_HIDRES_ASK_MS;
+	IOReturn result = kIOReturnSuccess;
+	uint8_t *message, *room = NULL;
+	uint64_t number;
+
+	message = (uint8_t *)IOMallocZeroData(size);
+	if (message == NULL) {
+		return kIOReturnNoMemory;
+	}
+	if (question->reader != NULL && !question->out) {
+		room = (uint8_t *)IOMallocZeroData(question->length);
+		if (room == NULL) {
+			IOFreeData(message, size);
+			return kIOReturnNoMemory;
+		}
+	}
+	if (question->timeout >= B2L_HIDRES_ASK_LEAST && question->timeout <= B2L_HIDRES_ASK_MOST) {
+		timeout = question->timeout;
+	}
+	head[0] = question->out ? 1 : 0;
+	head[1] = question->type;
+	head[2] = question->id << 8;
+	head[3] = question->length;
+	bcopy(head, message, sizeof(head));
+	if (carried != 0) {
+		bcopy(question->bytes, message + B2L_HIDRES_ASK_HEAD, carried);
+	}
+
+	IOLockLock(fLock);
+	for (unsigned i = 0; i < B2L_HIDRES_ASKS && open == NULL; i++) {
+		if (!fOpen[i].used) {
+			open = &fOpen[i];
+		}
+	}
+	if (fEnding || fDevice == NULL || fQueue == NULL || fPort == MACH_PORT_NULL) {
+		result = kIOReturnOffline;              /* the process does not listen (yet) */
+	} else if (open == NULL) {
+		result = kIOReturnBusy;
+	} else {
+		bzero(open, sizeof(*open));
+		number = ++fNumber;
+		bcopy(&number, message + sizeof(head), sizeof(number));
+		open->number = number;
+		open->out = question->out;
+		clock_interval_to_deadline(timeout, kMillisecondScale, &open->deadline);
+		open->bytes = question->reader != NULL ? room : question->bytes;
+		open->room = question->out ? 0 : question->length;
+		if (!fQueue->enqueue(message, size)) {
+			result = kIOReturnNoSpace;
+		} else {
+			open->used = true;
+		}
+	}
+	if (result == kIOReturnSuccess && question->reader != NULL) {
+		open->reader = question->reader;
+		open->reader->retain();
+		bcopy(question->reference, open->reference, sizeof(open->reference));
+		room = NULL;                            /* the question's now */
+		armLocked();
+	} else if (result == kIOReturnSuccess) {
+		while (!open->done && !fEnding) {
+			const int woke = IOLockSleepDeadline(fLock, open, open->deadline, THREAD_ABORTSAFE);
+
+			if (open->done || woke == THREAD_AWAKENED) {
+				continue;
+			}
+			open->result = woke == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
+			break;
+		}
+		result = open->done || !fEnding ? open->result : kIOReturnAborted;
+		question->length = open->done && !question->out ? open->length : 0;
+		open->used = false;
+	}
+	IOLockUnlock(fLock);
+	IOFreeData(message, size);
+	if (room != NULL) {
+		IOFreeData(room, question->length);
+	}
+	return result;
+}
+
+static IOReturn
+b2l_hidres_ask(IOService *owner, struct b2l_pad_question *question)
+{
+	IOHIDResourceDeviceUserClient *client = OSDynamicCast(IOHIDResourceDeviceUserClient, owner);
+
+	return client != NULL ? client->ask(question) : kIOReturnOffline;
+}
+
+/* The answer to a question on the queue: the result, the question's number, and the report if one was wanted. */
 IOReturn
 IOHIDResourceDeviceUserClient::_answer(IOHIDResourceDeviceUserClient *target, void *reference __unused,
-    IOExternalMethodArguments *arguments __unused)
+    IOExternalMethodArguments *arguments)
 {
-	if (target->fAnswers++ < 4) {
-		IOLog("B2L HID RES: %s answers a question nobody asked (method 3)\n", target->fWho);
+	IOMemoryDescriptor *mapped = arguments->structureInputDescriptor;
+	const uint64_t length = mapped != NULL ? mapped->getLength() : arguments->structureInputSize;
+	struct b2l_hidres_open over = {};
+	IOReturn result = kIOReturnNotFound;
+	uint8_t *copy = NULL;
+
+	if (mapped != NULL && length != 0 && length <= B2L_PAD_REPORT_MAX) {    /* read before the lock: it may wait for a page */
+		copy = (uint8_t *)IOMallocData((vm_size_t)length);
+		if (copy == NULL) {
+			return kIOReturnNoMemory;
+		}
+		result = mapped->prepare();
+		if (result == kIOReturnSuccess) {
+			result = mapped->readBytes(0, copy, (IOByteCount)length) == length ? kIOReturnNotFound : kIOReturnVMError;
+			mapped->complete();
+		}
+		if (result != kIOReturnNotFound) {
+			IOFreeData(copy, (vm_size_t)length);
+			return result;
+		}
 	}
-	return kIOReturnSuccess;
+	IOLockLock(target->fLock);
+	for (unsigned i = 0; i < B2L_HIDRES_ASKS; i++) {
+		struct b2l_hidres_open *open = &target->fOpen[i];
+		const uint8_t *from = copy != NULL ? copy : (const uint8_t *)arguments->structureInput;
+
+		if (!open->used || open->done || open->number != arguments->scalarInput[1]) {
+			continue;
+		}
+		open->result = (IOReturn)arguments->scalarInput[0];
+		result = kIOReturnSuccess;
+		if (!open->out && length > open->room) {
+			open->result = result = kIOReturnOverrun;       /* longer than what was asked for */
+		} else if (!open->out && length != 0 && from != NULL) {
+			bcopy(from, open->bytes, (size_t)length);
+			open->length = (uint32_t)length;
+		}
+		open->done = true;
+		if (open->reader != NULL) {
+			over = *open;
+			open->used = false;
+		} else {
+			IOLockWakeup(target->fLock, open, true);
+		}
+		break;
+	}
+	IOLockUnlock(target->fLock);
+	if (copy != NULL) {
+		IOFreeData(copy, (vm_size_t)length);
+	}
+	if (over.used) {
+		target->finish(&over);
+	} else if (result == kIOReturnNotFound && target->fAnswers++ < 4) {
+		IOLog("B2L HID RES: %s answers a question nobody asked, or whose time was over (method 3)\n", target->fWho);
+	}
+	return result;
 }
 
 IOReturn
 IOHIDResourceDeviceUserClient::_register(IOHIDResourceDeviceUserClient *target, void *reference __unused,
     IOExternalMethodArguments *arguments __unused)
 {
-	B2LHIDUserService *device;
+	IOService *device;
 
 	IOLockLock(target->fLock);
 	device = target->fDevice;
@@ -936,7 +1270,7 @@ IOHIDResourceDeviceUserClient::_register(IOHIDResourceDeviceUserClient *target, 
 	if (device == NULL) {
 		return kIOReturnOffline;
 	}
-	device->announce();
+	b2l_hidres_announce(device);
 	device->release();
 	return kIOReturnSuccess;
 }

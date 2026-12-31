@@ -509,11 +509,11 @@ assert "#include <IOKit/IOKitKeys.h>" in res      # where those four are (build 
 # The properties end in a zero byte before they are parsed, the sizes are bounded, and a device that ends lets go first.
 create = res.split("IOHIDResourceDeviceUserClient::create(IOExternalMethodArguments *arguments)")[1].split("\nIOReturn\n")[0]
 assert create.index("length > B2L_HIDRES_PROPERTIES_MAX") < create.index("IOMallocData") < create.index("strnlen(text, (size_t)length) >= length") < create.index("OSUnserializeXML(text, (size_t)length)")
-assert create.index("b2l_hidres_refused(properties)") < create.index("OSTypeAlloc(B2LHIDUserService)")
+assert create.index("b2l_hidres_refused(properties)") < create.index("b2l_pad_make(properties)") < create.index("OSTypeAlloc(B2LHIDUserService)")
 assert "length > B2L_HIDRES_REPORT_MAX" in res
 for end in ("IOHIDResourceDeviceUserClient::clientClose(void)", "IOHIDResourceDeviceUserClient::endDevice(void)"):
     body = res.split(end)[1].split("\n}\n")[0]
-    assert body.index("device->letGo();") < body.index("erminate();"), end
+    assert body.index("b2l_hidres_letgo(device);") < body.index("erminate();"), end
 # Values of properties and contents of reports never reach the log: only names, sizes and counts.
 assert "getCStringNoCopy()" in res and "OSString, " not in res and "bytes[0]" not in res
 # It is part of the kernel only through B2LHID.cpp, and a boot argument leaves it out.
