@@ -550,3 +550,68 @@ What it does not do: the faster ways (9 V and more), which want Samsung's words 
     B2L PAD: gone
 
 `b2l_pad=2`: the receiver is not spoken to, 525 mA at most, the temperatures all the same. `b2l_pad=0`: as it was before this round.
+## Round 177: what still looked, looks no more
+
+With the display off and no cable the phone drew 324 mW, the processors busy 1.2 % of the time. Part of what woke them was the port's own:
+the keys, the headphones' socket and the touch chip looked at 33 times a second, the sensor hub four times a second. All have a line that
+says it. Now they are believed.
+
+- **Keys, socket, touch chip** (`b2l_input_rest.h`, `B2LInput.cpp`, `B2LWakePins.h`): in the dark, with no key down and nothing under way, the
+  pins are opened (either way they move) and the thread sleeps; whatever moves shuts its own pin and calls it, and it looks as before. It looks
+  every 2 s all the same: a pin that has moved three times without its interrupt ends this until the next start. In the log: `B2L INPUT: the
+  pins' interrupts: ...`, then once `asleep until a key, the jack or the touch chip says so`. `b2l_input_irq=0`: 33 times a second as before.
+- **Sensor hub** (`b2l_shub.c`): its thread waits for the hub's line, or for somebody who calls (an interval changed, the display on). Steps are
+  counted by the hub, which tells when there are some. `b2l_shub_irq=0`: as before. The line's own row is `B2L POWER: wake pin gpa1-7: it tells
+  by its interrupt`.
+
+`b2l_wake_pins=0` turns every such pin off, the radios' too.
+
+## Round 177: the phone's sleep (off: `b2l_sleep=1`, `b2l_sleep=2`, or the console's `sleep`)
+
+An iPhone in a pocket is asleep as a whole: the programs stopped, the processors off, woken by a key, the radio, or a clock that powerd has set
+for the next alarm or upkeep. Here the root domain was told never to (`sleep-disabled` in the device tree), so a hundred daemons went on all
+night. ios-b1lte did all of it on this same phone (`Documentation/OPEN_QUESTIONS-sleep.md` there): it works, back in 77 ms, but each sleep
+writes 168 to 273 MB first (its processors lose power, so the disk's data must be safe), the sensor hub was mute afterwards, and what it saves was never measured.
+
+**What is done here** stops one step earlier. The root domain goes its normal way: it tells the programs, stops them, and calls the platform's
+`sleepKernel()`. That one waits instead of switching the processors off (`B2LSleep.h`). The kernel's own threads go on: they feed the chip's
+watchdog, answer the network, keep its keys, read the battery. Nothing is lost, so nothing is written, and nothing has to be set up again. The
+processors go without power between two wakes as they already do, only that now there is hardly anything left to wake them.
+
+When it may (`b2l_sleep.h`, `tests/test_sleep.py`): display off for a minute, no cable (nor one of which nothing is known), no Bluetooth link, no car's
+screen drawn in the last five minutes, nothing played or recorded, no camera, more than 5 % of battery, five minutes after the start. After a sleep
+shorter than ten minutes the next one waits twice as long, up to a quarter of an hour. iOS's own reasons to stay awake count as on an iPhone.
+
+For how long: until 2 s before the first of the times powerd has set (alarms and timers, upkeep, mail), an hour at most, a quarter of an hour
+if it set none. What ends it: a key or two taps, the socket, a cable, somebody who calls over Bluetooth, and a frame from the network that is for a program
+(data or the beginning or end of a connection, or UDP, to this phone; not what is for everybody, not what the kernel answers alone).
+
+    B2L SLEEP: in the dark the programs are stopped when iOS asks for it          (or: off)
+    B2L SLEEP: the 3. of them: 1740 s of 3600, ended by: a key, or two taps; the whole phone 210 mW on average over 87 readings
+    B2L SLEEP: not begun: iOS wants to be awake in a moment
+
+**What it cannot do.** The clocks do not stop, unlike on an iPhone: for a program the time has passed in one step. One that watches others by that
+clock could think them stuck. Neither raising the phone nor a step wakes it; the hub counts the steps meanwhile.
+
+**The way back.** The root domain's watchdog is stopped during the wait, as for a real sleep. The chip's (30 s) is not: a kernel that stands still is started again.
+
+### `b2l_sleep=2`: and the chip around the processors
+
+At night the processors' supplies draw some 5 mW of the 324; 200 to 250 hang on supplies without a meter: the memory, the interconnect, the
+PLLs. The power firmware's own counters say why: "the chip went down 0 times, the memory 0". Two hold the memory up: the processors, and the audio block.
+
+Facts, from the published kernel and the phone's device tree. When the last processor goes, it may ask for the whole chip with it (SICD): the
+interconnect stops and the memory refreshes itself, the units keep their settings. The tree allows it if all are without power for 10 ms, the
+last one is not a big one, and the big ones' shared part is off, which takes another word at the last big one's CPU_OFF. Before: which pins and
+units may wake it; after: those words taken back. `b2l_chip_rest.h` has the sequence, `tests/test_chip_rest.py` its model.
+
+In force only during a sleep, and only if the disk's link, the Wi-Fi chip and the Bluetooth chip are asleep at that very moment. The first processor,
+which never went without power until now, may go then too (`patches/0117`, `start.s`). The audio block's hold on the memory is given back first
+(ABOX, offset 0x10, bit 0) and taken again before a program runs. **Never tried on the phone.** The first time has a mark on the disk around it
+(`/usr/local/lib/.b2l-chip-rest`): after two that never came back the same build leaves it out.
+
+    B2L SLEEP: the chip rested 412 times, 1630.2 s in all (3 cut short); not: 90 times something ran, 41 a timer was near
+
+`cut short`: the monitor gave the processor back at once. The guard's row about how often the chip and the memory went down (`B2L GUARD`) has to grow with it.
+
+On the console: `sleep 60` (the programs, once, a minute at most), `sleep 60 chip`. The cable has to come out for it: within ten minutes the first dark without one begins it.

@@ -2,7 +2,8 @@
  * Exynos 9820 eight-CPU A55/A75/M4 trial through the stock SMC conduit.
  * Firmware targets0..5 and0x100/0x101. No suspend or DVFS policy. Round 149: the four
  * larger ones go off and come back while the phone runs (b2l_cores.h). Round 151: all but the first go without power whenever
- * they wait for long enough (b2l_idle_down.h).
+ * they wait for long enough (b2l_idle_down.h). Round 177: in the phone's sleep (B2LSleep.h) the first one too, and the chip around
+ * them with the last (b2l_chip_rest.h).
  */
 #include <pexpert/arm64/board_config.h>
 #if defined(B2L)
@@ -22,6 +23,7 @@ extern "C" int get_preemption_level(void);
 #include "b2l_cpu_topology.h"
 #include "b2l_cores.h"
 #include "b2l_idle_down.h"
+#include "b2l_chip_rest.h"
 #include <arm64/b2l_cpu_affinity.h>
 
 extern "C" void b2l_secondary_entry(void);
@@ -121,19 +123,47 @@ static void coresWrite(void *, uint32_t at, uint32_t value)
 }
 static const struct b2l_cores_io cores_io = { nullptr, coresRead, coresWrite };
 
-/* Interrupts are off at both callers: on a processor that goes, and on one that is not taking any yet. */
-static void coresTell(unsigned id, bool going)
+static struct b2l_idle_cpu idle_cpus[B2L_IDLE_CPUS];
+static struct b2l_chip chip;                    /* round 177; under cores_lock */
+static uint32_t cores_ask[MAX_CPUS];            /* what each is to ask the monitor for; its own */
+static bool cores_stayed[MAX_CPUS];             /* the monitor returned to it */
+static bool cores_big_off;                      /* the big ones' shared part went with the last of them */
+static volatile uint32_t *cores_big_clocks;     /* a word of that part, lost with its power */
+extern "C" uint32_t b2l_wake_pins_open(void);   /* B2LWakePins.h: those that somebody waits for */
+extern "C" bool b2l_ufs_transport_asleep(void); /* the three that go to the memory by themselves: at rest */
+extern "C" bool b2l_wifi_chip_asleep(void);
+extern "C" bool b2l_bt_asleep(void);
+
+/* Interrupts are off at both callers: on a processor that goes, and on one that is not taking any yet. `off': not for a wait. */
+static void coresTell(unsigned id, bool going, bool off)
 {
     while (__atomic_exchange_n(&cores_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
-    if (going) b2l_core_going(&cores_io, id); else b2l_core_back(&cores_io, id);
+    __asm__ volatile("isb");
+    const uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+    if (going) {
+        b2l_core_going(&cores_io, id);
+        const bool quiet = chip.armed && b2l_ufs_transport_asleep() && b2l_wifi_chip_asleep() && b2l_bt_asleep();
+        cores_ask[id] = b2l_chip_going(&cores_io, &chip, id, off, now, off ? UINT64_MAX : idle_cpus[id].alarm,
+            B2L_CHIP_LEAST_US * (B2L_IDLE_HZ / 1000000), quiet ? b2l_wake_pins_open() : 0, quiet);
+        if (cores_ask[id] == B2L_ASK_CLUSTER && id >= 6) cores_big_off = true;
+        cores_stayed[id] = false;
+    } else {
+        if (cores_big_off && id >= 6) {         /* as the stock kernel does on the first one back */
+            *cores_big_clocks = 0xffffffffu;
+            cores_big_off = false;
+        }
+        b2l_chip_back(&cores_io, &chip, id, cores_stayed[id], now);
+        b2l_core_back(&cores_io, id);
+    }
     __atomic_store_n(&cores_lock, 0, __ATOMIC_RELEASE);
 }
+static void idleTell(unsigned id, bool going) { coresTell(id, going, false); }
 
 /* The monitor's CPU_OFF; the number is the stock device tree's (/psci), the argument what the stock kernel gives. */
-static int32_t b2l_cpu_off(void)
+static int32_t b2l_cpu_off(uint32_t what)
 {
     register uint64_t x0 __asm__("x0") = 0x84000002ULL;
-    register uint64_t x1 __asm__("x1") = 0x10000ULL;
+    register uint64_t x1 __asm__("x1") = what;
     register uint64_t x2 __asm__("x2") = 0;
     register uint64_t x3 __asm__("x3") = 0;
     __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
@@ -243,7 +273,6 @@ extern "C" bool b2l_idle_ready(unsigned cpu);           /* osfmk/arm64/cpu.c: it
 extern "C" void b2l_idle_clean(void);                   /* the same: this processor's words, out to the memory */
 extern "C" bool b2l_gic_back(void);                     /* pexpert/arm/pe_fiq.c: true, it had lost this processor's part */
 extern "C" kern_return_t b2l_spi_attach_to(unsigned intid, int (*handler)(void *, unsigned), void *context, unsigned cpu);
-static struct b2l_idle_cpu idle_cpus[B2L_IDLE_CPUS];
 static vm_offset_t idle_mct;
 static uint64_t idle_ticked[B2L_IDLE_CPUS];             /* when its timer's interrupt was last taken */
 static_assert(B2L_IDLE_CPUS == MAX_CPUS && B2L_IDLE_HZ == B2L_COUNTER_HZ, "b2l_idle_down.h");
@@ -275,17 +304,19 @@ static void idleMctWrite(uint32_t at, uint32_t value)
 static int32_t idleAway(void)
 {
     b2l_idle_clean();
+    const unsigned id = (unsigned)cpu_number();
     register uint64_t x0 __asm__("x0") = 0xc4000001ULL;
-    register uint64_t x1 __asm__("x1") = 0x10000ULL;
+    register uint64_t x1 __asm__("x1") = cores_ask[id];     /* 0x10000, or the chip with it (b2l_chip_rest.h) */
     register uint64_t x2 __asm__("x2") = secondary_pa;
     register uint64_t x3 __asm__("x3") = 0;
     __asm__ volatile("dsb sy\n\tsmc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
         "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
         "x14", "x15", "x16", "x17", "cc", "memory");
+    cores_stayed[id] = true;
     return (int32_t)x0;
 }
 static const struct b2l_idle_ops idle_ops = { idleNow, idleAlarm, idleSetAlarm, idleWait, idlePending, idleMctRead, idleMctWrite,
-    coresTell, idleAway };
+    idleTell, idleAway };
 
 /* From cpu_idle(), in place of its wait. */
 extern "C" void b2l_idle_wait(void)
@@ -440,6 +471,63 @@ extern "C" bool b2l_idle_snapshot(unsigned id, uint64_t out[4])
     return true;
 }
 
+/*
+ * Round 177: the chip with its processors, for as long as the phone sleeps (B2LSleep.h; from that thread alone). The four larger ones
+ * come up once more and go again, now with their shared parts, and the first one may go too. False: it is not to be had, and all
+ * is as it was. Whoever calls has a mark on the disk around it the first time: nothing here says whether the chip will come back.
+ */
+extern "C" bool b2l_chip_rest(bool on)
+{
+    static bool first_works;
+    if (!on) {
+        idle_cpus[0].allowed = 0;
+        const boolean_t were = ml_set_interrupts_enabled(FALSE);
+        while (__atomic_exchange_n(&cores_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+        chip.armed = false;
+        __atomic_store_n(&cores_lock, 0, __ATOMIC_RELEASE);
+        ml_set_interrupts_enabled(were);
+        return true;
+    }
+    const char *no = nullptr;
+    if (!__atomic_load_n(&cores_allowed, __ATOMIC_ACQUIRE) || idle_mct == 0 || !idle_cpus[1].allowed || !idle_cpus[2].allowed || !idle_cpus[3].allowed)
+        no = "the processors do not all go without power";
+    else if (!b2l_idle_ready(0)) no = "the first processor's way back is not there";
+    else if (!first_works && !(first_works = idleTimerWorks(0))) no = "the first processor's timer does not work";
+    if (no == nullptr && cores_big_clocks == nullptr) cores_big_clocks = (volatile uint32_t *)(ml_io_map(0x1d100000, 0x4000) + 0x104);
+    if (no == nullptr) {
+        b2l_cores_want(false);
+        if (!coresAre(0, 3000)) no = "the four larger ones do not come up";
+    }
+    if (no == nullptr) {
+        chip.times = chip.cut_short = chip.busy = chip.soon = 0;
+        chip.ticks = 0;
+        __atomic_store_n(&chip.armed, true, __ATOMIC_RELEASE);
+        b2l_cores_want(true);
+        if (!coresAre(B2L_CORES_ALL & ~B2L_CORES_DARK, 3000)) no = "the four larger ones do not go";
+    }
+    for (unsigned ms = 0; no == nullptr && (coresRead(nullptr, B2L_CORES_PMU + B2L_CLUSTER_BIG_STATE) & 1u); ms++) {
+        if (ms >= 50) no = "the big ones' shared part keeps its power";
+        IOSleep(1);
+    }
+    if (no != nullptr) {
+        (void)b2l_chip_rest(false);
+        b2l_diag_record("B2L SLEEP: the chip stays awake: %s\n", no);
+        return false;
+    }
+    idle_cpus[0].allowed = 1;
+    return true;
+}
+
+/* Of the last of them: how often it went, how often the monitor cut it short, ms in all; how often not: something ran, a timer was too near. */
+extern "C" void b2l_chip_rested(uint32_t out[5])
+{
+    out[0] = chip.times;
+    out[1] = chip.cut_short;
+    out[2] = (uint32_t)(chip.ticks / (B2L_IDLE_HZ / 1000));
+    out[3] = chip.busy;
+    out[4] = chip.soon;
+}
+
 static void xcall_proof(void *arg)
 {
     /* XNU uses a non-NULL parameter as the xcall publication sentinel. */
@@ -550,7 +638,7 @@ void B2LCPU::initCPU(bool boot)
     if(b2l_cpu_from_identity(raw,midr)!=(int)id || !b2l_cpu_midr_matches(id,midr))
         panic("B2L CPU: identity mismatch CPU%u MPIDR=0x%llx MIDR=0x%llx",id,raw,midr);
     if (!boot) {
-        coresTell(id, false);
+        coresTell(id, false, true);
         ml_broadcast_cpu_event(CPU_BOOTED, id);
         b2l_send_self_ipi();
         setCPUState(kIOCPUStateRunning);
@@ -762,10 +850,10 @@ void B2LCPU::quiesceCPU(void)
     ml_broadcast_cpu_event(CPU_DOWN, id);
     setCPUState(kIOCPUStateUninitalized);
     __atomic_store_n(&cpuInitialized, 0, __ATOMIC_RELEASE);
-    coresTell(id, true);
+    coresTell(id, true, true);
     __atomic_fetch_or(&cores_gone, 1u << id, __ATOMIC_ACQ_REL);
     b2l_cpu_sleep_path();                       /* whoever waits for this one to be gone goes on */
-    const int32_t result = b2l_cpu_off();
+    const int32_t result = b2l_cpu_off(cores_ask[id]);
     panic("B2L CPU: the monitor does not take CPU%u's power (%d)", id, result);
 }
 void B2LCPU::haltCPU(void) { panic("B2L CPU: halt is not implemented"); }

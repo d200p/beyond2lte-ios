@@ -1,0 +1,97 @@
+S10 port, round 177: the phone's sleep (iokit/Kernel/arm/B2LSleep.h, b2l_sleep.h), off by default.
+
+The root domain asks the port whether the system may sleep, looks again when the answer changes, and does not make up on waking for a time
+its clocks never lost. And the first processor may come back from a wait without power like the other seven, once it is allowed to
+(b2l_chip_rest.h). The way the root domain is made to look again is that of malthiscode/ios-b1lte (kernel/patches/0003-iokit.patch, APSL 2.0).
+
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,12 @@
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* S10 port, round 177 (iokit/Kernel/arm/B2LSleep.h): when the system may sleep, in spite of the flag above */
++extern "C" bool         b2l_sleep_may(void);
++#else
++#define b2l_sleep_may() false
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -3237,7 +3243,9 @@
+ 		gSleepOrShutdownPending = 0;
+ 
+ 		// trip the reset of the calendar clock
++#if !defined(ARM64_BOARD_CONFIG_B2L)    /* its clocks never stopped: there is no time to make up for */
+ 		clock_wakeup_calendar();
++#endif
+ 		clock_get_calendar_microtime(&secs, &microsecs);
+ 		gIOLastWakeTime.tv_sec  = secs;
+ 		gIOLastWakeTime.tv_usec = microsecs;
+@@ -7809,7 +7817,7 @@
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		if (gSleepDisabledFlag && !b2l_sleep_may()) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
+@@ -8819,6 +8827,15 @@
+ 
+ 	ASSERT_GATED();
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* b2l_sleep_may() says something else than before: the idle timer in full wake, the decision in dark wake (as malthiscode/ios-b1lte) */
++	if (msg == 0) {
++		evaluatePolicy( kStimulusAllowSystemSleepChanged );
++		evaluatePolicy( kStimulusDarkWakeEvaluate );
++		return;
++	}
++#endif
++
+ 	/*
+ 	 * Local (IOPMrootDomain only) eval clamshell command
+ 	 */
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1337,10 +1337,12 @@
+ /* CPU-private reset inputs for the board IOCPU provider. This function only
+  * publishes already-allocated XNU state; it never allocates firmware memory. */
+ extern boot_args const_boot_args;
++/* S10 port, round 177: the first processor may come this way too, from a wait without power (start.s; iokit/Kernel/arm/b2l_chip_rest.h). */
++uint64_t b2l_first_rests;
+ bool
+ b2l_prepare_cpu_start(unsigned cpu)
+ {
+-    if (cpu == 0 || cpu >= MAX_CPUS) return false;
++    if ((cpu == 0 && !b2l_first_rests) || cpu >= MAX_CPUS) return false;
+     cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
+     if (!cdp || !ResetHandlerData.cpu_data_entries || !cdp->cpu_reset_handler)
+         return false;
+@@ -1369,6 +1371,10 @@
+ bool
+ b2l_idle_ready(unsigned cpu)
+ {
++	if (cpu == 0) {
++		b2l_first_rests = 1;
++		CleanPoC_DcacheRegion((vm_offset_t)&b2l_first_rests, sizeof(b2l_first_rests));
++	}
+ 	return b2l_prepare_cpu_start(cpu) && CpuDataEntries[cpu].cpu_data_vaddr->cpu_reset_handler == ml_static_vtop((vm_offset_t)&resume_idle_cpu);
+ }
+ 
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -459,7 +459,10 @@
+     /* Explicit EL1 affinity and MIDR gate, before CPU-data lookup.
+      * ARM and M4 expose different affinity layouts; raw0x100 overlaps. */
+     B2L_CPU_INDEX x1, x17, Lb2l_secondary_bad_affinity
+-    cbz x1, Lb2l_secondary_bad_affinity
++    cbnz x1, Lb2l_part_accepted
++    adrp x17, EXT(b2l_first_rests)@page         /* the first one: only once it may wait without power (cpu.c) */
++    ldr x17, [x17, EXT(b2l_first_rests)@pageoff]
++    cbz x17, Lb2l_secondary_bad_affinity
+ Lb2l_part_accepted:
+     B2L_SMP_STAGE 1
+ 	msr SPSel, #1

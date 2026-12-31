@@ -47,6 +47,10 @@
 
 #include "b2l_awdl.h"
 #include "b2l_net_kinds.h"
+#include "../../iokit/Kernel/arm/b2l_sleep.h"
+
+extern bool b2l_sleeping(void);                 /* iokit/Kernel/arm/B2LSleep.h */
+extern void b2l_sleep_end(const char *why);
 
 extern void B2LNetRegistryStart(const char *name, const uint8_t *address, int wireless);
 extern void B2LNetRegistryVirtual(const char *name, const char *prefix, const char *role, const uint8_t *address, unsigned mtu);
@@ -270,6 +274,9 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 	mbuf_pkthdr_setlen(packet, length);
 	b2l_net_tally(&b2l_net_in, frame, length, 0);
 	b2l_net_kind(&b2l_net_kinds_in, frame, length);
+	if (b2l_sleeping() && b2l_sleep_frame_counts(frame, length)) {  /* round 177 */
+		b2l_sleep_end("the network has something for a program");
+	}
 	/* As Ethernet drivers do before ifnet_input: note the header, then step over it. */
 	header = mbuf_data(packet);
 	mbuf_pkthdr_setrcvif(packet, b2l_net_ifp);

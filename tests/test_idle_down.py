@@ -14,8 +14,8 @@ PATCH = (ROOT / "patches/0102-b2l-wait-without-power.patch").read_text(encoding=
 # The ends of it that no model sees: the boot processor is never allowed, the monitor's call is the stock kernel's, and the
 # kernel's own wait and way back lead here.
 assert "for (unsigned i = 1; i < MAX_CPUS; ++i) {\n        static const uint8_t order[MAX_CPUS] = { 0, 3, 2, 1, 5, 4, 7, 6 };" in DRIVER
-assert DRIVER.count(".allowed = 1") + DRIVER.count("->allowed = 1") == 1
-assert "0xc4000001ULL" in DRIVER and "0x10000ULL;\n    register uint64_t x2 __asm__(\"x2\") = secondary_pa;" in DRIVER
+assert DRIVER.count(".allowed = 1") + DRIVER.count("->allowed = 1") == 2 and DRIVER.count("idle_cpus[0].allowed = 1") == 1     # round 177: test_chip_rest.py
+assert "0xc4000001ULL" in DRIVER and "= cores_ask[id];     /* 0x10000, or the chip with it (b2l_chip_rest.h) */\n    register uint64_t x2 __asm__(\"x2\") = secondary_pa;" in DRIVER
 assert "+\t\tb2l_idle_wait();" in PATCH and "+\tb2l_idle_back();" in PATCH
 assert "280, sources" not in PATCH and "0x280" not in PATCH, "what is pending may be what woke it"
 

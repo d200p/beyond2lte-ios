@@ -163,6 +163,18 @@ b2l_wake_pin_tells(unsigned pin)
 	return p->ready == 1 && __atomic_load_n(&p->came, __ATOMIC_ACQUIRE) != 0;
 }
 
+/* Those whose interrupt would come now: what may end the whole chip's rest (b2l_chip_rest.h). */
+extern "C" uint32_t
+b2l_wake_pins_open(void)
+{
+	uint32_t open = 0;
+
+	for (unsigned bank = 0; b2l_power_gpio != NULL && bank < B2L_WAKE_PINS / 8; bank++) {
+		open |= (~*wakePinWord(B2L_WAKE_MASK, 8 * bank) & 0xffu) << 8 * bank;
+	}
+	return open;
+}
+
 /* It is only looked at, every B2L_WAKE_LOOK_MS at most: whoever can wait in a better way of its own does. */
 extern "C" bool
 b2l_wake_pin_dead(unsigned pin)

@@ -554,6 +554,8 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 	collection->release();
 }
 
+extern "C" void b2l_sleep_end(const char *why);
+
 /*
  * key: 0 power (side button), 1 volume up, 2 volume down, 3 the key below them (Bixby), 4 play/pause (a headset's button: B2LJack.h), 5 home (only
  * from the USB console).
@@ -580,6 +582,9 @@ b2l_hid_key(int key, int down)
 	}
 	if (key == 3 && action == 0) {
 		key = 5;
+	}
+	if (down) {
+		b2l_sleep_end("a key, or two taps");    /* B2LSleep.h, round 177 */
 	}
 	if (gB2LButtons && key >= 0 && key < (int)(sizeof(keys) / sizeof(keys[0]))) {
 		gB2LButtons->key(keys[key].page, keys[key].usage, down != 0);

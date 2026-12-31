@@ -375,6 +375,7 @@ static void add(char *to, const char *what) { while (*to) to++; while ((*to++ = 
 static bool none_held() { return !hw_lock.held && !mic_lock.held && !jack_lock.held; }
 extern "C" bool b2l_try_begin(const char *path) { assert(none_held()); const bool p = strstr(path, "phones"); add(tries, p ? "P" : "J"); return !tries_refused[p]; }
 extern "C" void b2l_try_end(const char *path) { assert(none_held()); add(tries, strstr(path, "phones") ? "p" : "j"); }
+extern "C" void b2l_sleep_end(const char *) {}
 static char keys[256]; extern "C" void b2l_hid_key(int key, int down) { char t[4] = { (char)(down ? '+' : '-'), (char)('0' + key), 0, 0 }; add(keys, t); }
 static int display_off; extern "C" int b2l_fb_display_is_off(void) { return display_off; }
 static const uint8_t *b2l_aud_plan(uint32_t *length) { *length = 0; return nullptr; }        /* (no protection program here) */

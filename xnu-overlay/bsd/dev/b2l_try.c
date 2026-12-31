@@ -89,6 +89,12 @@ b2l_try_refuse(const char *path)
 	(void)mark_write(path, B2L_TRY_REFUSED);
 }
 
+void
+b2l_try_forget(const char *path)
+{
+	(void)mark_write(path, B2L_TRY_AGAIN);
+}
+
 bool
 b2l_try_done(const char *path)
 {

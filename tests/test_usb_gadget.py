@@ -157,8 +157,11 @@ void b2l_hid_touch_shown(int second, int down, int x, int y);
 void b2l_hid_touch_shown(int second, int down, int x, int y) { if (second) { assert(fingers && finger[fingers - 1].down == down && finger[fingers - 1].y == y && finger[fingers - 1].at == now_ns && finger[fingers - 1].x < x);
 	second_last.down = down; second_last.x = x; second_last.y = y; if (!seconds++) second_first = second_last; return; }
 	assert(fingers < 4096); finger[fingers].at = now_ns; finger[fingers].down = down; finger[fingers].x = x; finger[fingers++].y = y; }
+static uint32_t slept;
 void b2l_hid_key(int key, int down);
 void b2l_hid_key(int key, int down) { assert(key_n < 64); keys[key_n].at = now_ns; keys[key_n].key = key; keys[key_n++].down = down; }
+void b2l_sleep_ask(uint32_t seconds, bool chip);
+void b2l_sleep_ask(uint32_t seconds, bool chip) { slept = seconds * 2 + chip; }
 int b2l_fb_display_is_off(void);
 int b2l_fb_display_is_off(void) { return dark; }
 void b2l_fb_answer_finger(int down);
@@ -1016,6 +1019,9 @@ int main(void)
 	same_as_text(taken, taken_n, 0, text_end);
 	assert(taken_n > quiet && n_in == taken_n);
 
+	/* round 177: the sleep that the console asks for, and what it does not take */
+	type("sleep 600 chip\r\n"); assert(slept == 1201); type("sleep 60\r\n"); assert(slept == 120); type("sleep\r\n"); assert(slept == 0);
+	type("sleep 5\r\n"); type("sleep 60 all\r\n"); assert(slept == 0);
 	/* the console */
 	type("help\r\n");
 	type("upt");

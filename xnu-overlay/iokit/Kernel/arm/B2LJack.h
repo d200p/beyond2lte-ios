@@ -36,6 +36,7 @@
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c; never with a lock held */
 extern "C" void b2l_try_end(const char *path);
 extern "C" int b2l_fb_display_is_off(void);
+extern "C" void b2l_sleep_end(const char *why);          /* B2LSleep.h: iOS is told while it is awake */
 extern "C" void b2l_hid_key(int key, int down);         /* hid/B2LHID.cpp: 1 volume up, 2 down, 4 the headset's play/pause */
 
 #define B2L_JACK_MARK           "/usr/local/lib/.b2l-jack"
@@ -670,6 +671,7 @@ static void b2l_jack_tell(struct b2l_jack *j, bool in, bool mic, uint64_t now, c
     j->in = in; j->has_mic = in && mic; j->gen++; j->in_ms = now;
     b2l_diag_record("B2L JACK: %s (%s)\n", !in ? "nothing in it any more" : mic ? "a headset is in" : "headphones are in", by);
     IOLockWakeup(j->lock, &j->gen, false);
+    b2l_sleep_end("the headphones' socket");
 }
 static uint32_t b2l_jack_rest_ms(const struct b2l_jack *j)
 {

@@ -158,6 +158,7 @@
 #define B2L_AUD_ABOX_SFR_PA     0x18c50000ULL
 #define B2L_AUD_AUD_PIN_PA      0x18c60000ULL  /* gpb0 0x00, gpb1 0x20, gpb2 0x40 */
 #define B2L_AUD_PMU_ABOX_PAD    0x1920u    /* ABOX_PAD_NORMAL, mask 0x800 on 9820 */
+#define B2L_AUD_X_SYSPOWER      0x0010u    /* bit 0 asks for the memory; the next word says that it is there */
 #define B2L_AUD_X_QCH_DISABLE   0x0038u    /* bit 3 = BCLK_UAIF1 */
 #define B2L_AUD_X_UAIF1_CTRL0   0x0510u    /* SPK_ENABLE 0, MODE 2 (1 = master) */
 #define B2L_AUD_X_UAIF1_CTRL1   0x0514u
@@ -903,6 +904,31 @@ static void b2l_aud_nap_step(struct b2l_aud_svc *s)
     IOSimpleLockUnlock(s->lock);
     if (off || (gone && napped <= 3)) b2l_diag_record("B2L AUDIO: nothing plays: %s\n", off ? "the ring's reader does not stop, it stays on" :
         "the ring is not read and the speakers' clock is off until the next sound");
+}
+
+/* Round 177, for the phone's sleep (B2LSleep.h).  Nothing is played or recorded: the ring is not read, its clock is off, and WDMA1
+ * (B2LMic.h) does not write. */
+#define B2L_AUD_X_WDMA1         0x3100u
+extern "C" bool b2l_audio_rests(void)
+{
+    const struct b2l_aud_svc *s = &b2l_aud_svc;
+    return !s->running || (s->nap == B2L_AUD_NAP && !(b2l_aud_rd(s->x, B2L_AUD_X_WDMA1) & 1u));
+}
+/* The block's word that it needs the memory: with it the power firmware never lets the memory rest. Taken back only while nothing is
+ * read or recorded, and given again before a program runs.  False: something is, or the block did not say so. */
+extern "C" bool b2l_audio_memory(bool wanted)
+{
+    struct b2l_aud_svc *s = &b2l_aud_svc;
+    if (!s->running) return true;
+    IOSimpleLockLock(s->lock);
+    bool may = wanted || b2l_audio_rests();
+    if (may) b2l_aud_wr(s->x, B2L_AUD_X_SYSPOWER, (b2l_aud_rd(s->x, B2L_AUD_X_SYSPOWER) & ~1u) | (wanted ? 1u : 0u));
+    IOSimpleLockUnlock(s->lock);
+    for (unsigned i = 0; may && (b2l_aud_rd(s->x, B2L_AUD_X_SYSPOWER + 4) & 1u) != (wanted ? 1u : 0u); ++i) {
+        if (i == 100) { b2l_diag_record("B2L AUDIO: the block's word about the memory is not taken (%u)\n", wanted); may = false; }
+        else IODelay(10);
+    }
+    return may;
 }
 
 /* Called from write() on any thread; never waits.  `whole` is what is left of the write these `n` frames begin (it

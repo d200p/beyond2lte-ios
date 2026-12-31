@@ -37,6 +37,7 @@ BEFORE = r'''
 #include "b2l_bt_links.h"
 #include "b2l_bt_lescan.h"
 #include "b2l_bt_rest.h"
+#include "b2l_sleep.h"
 #undef ENOBUFS
 #undef ENOMEM
 #undef EINVAL
@@ -133,6 +134,9 @@ static unsigned display_off, drew, pins;
 extern "C" int b2l_fb_display_is_off(void) { return (int)display_off; }
 extern "C" int b2l_dark_drew_lately(void) { return (int)drew; }
 static void IODelay(unsigned) {}
+static unsigned asleep_, ended_;                /* round 177: the phone's sleep */
+extern "C" bool b2l_sleeping(void) { return asleep_ != 0; }
+extern "C" void b2l_sleep_end(const char *) { ended_ += asleep_; asleep_ = 0; }
 static uint8_t bank[256];
 static void b2l_pins_rmw(volatile uint32_t *reg, uint32_t clear, uint32_t set)
 {
@@ -255,9 +259,15 @@ static void rest_pass(void)
 	case 7: if (ms < 48000) return; assert(sent_len == own_ + 32 && !(pins % 2) && !raised_); {      /* round 171: a device calls */
 		static const uint8_t calls[] = { 4, 0x04, 10, 1, 2, 3, 4, 5, 6, 4, 2, 0x5a, 1 };
 		memcpy(wire + wire_len, calls, sizeof(calls)); wire_len += sizeof(calls); wire_at = wire_len; break; }
-	case 8: if (ms < 48020) return; assert(raised_ == 1 && got_len[1] == heard + 13); heard += 13; break;   /* two looks later it is with iOS */
-	case 9: if (ms < 50000) return; bt_links.link[2].used = 1; break;
-	case 10: if (ms < 50300) return; assert(sent_len == own_ + 64 && pins % 2 && b2l_bt_linked() == 1 && got_len[1] == heard);
+	case 8: if (ms < 48020) return; assert(raised_ == 1 && got_len[1] == heard + 13); heard += 13; asleep_ = 1; {   /* two looks later it is with iOS */
+		static const uint8_t nearby[] = { 4, 0x3e, 4, 2, 1, 2, 3 };     /* round 177: the programs stand still: who is nearby is not kept for them */
+		memcpy(wire + wire_len, nearby, sizeof(nearby)); wire_len += sizeof(nearby); wire_at = wire_len; break; }
+	case 9: if (ms < 48400) return; assert(got_len[1] == heard && fifo_at == wire_at && asleep_ && !ended_); {    /* a call ends it, and is there */
+		static const uint8_t calls[] = { 4, 0x04, 10, 1, 2, 3, 4, 5, 6, 4, 2, 0x5a, 1 };
+		memcpy(wire + wire_len, calls, sizeof(calls)); wire_len += sizeof(calls); wire_at = wire_len; break; }
+	case 10: if (ms < 48800) return; assert(got_len[1] == heard + 13 && !asleep_ && ended_ == 1); heard += 13; break;
+	case 11: if (ms < 50000) return; bt_links.link[2].used = 1; break;
+	case 12: if (ms < 50300) return; assert(sent_len == own_ + 64 && pins % 2 && b2l_bt_linked() == 1 && got_len[1] == heard);
 		assert(waits > 30 && raised_ != 0); puts("ok"); exit(0);
 	}
 	step_++;

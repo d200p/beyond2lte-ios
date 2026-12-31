@@ -56,8 +56,10 @@ public:
 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
 	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
 	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+	void sleepKernel(void) APPLE_KEXT_OVERRIDE;     /* round 177: B2LSleep.h */
 };
 OSDefineMetaClassAndStructors(B2LPlatformExpert, IODTPlatformExpert);
+#include "B2LSleep.h"
 
 /*
  * The calendar at boot from the S2MPS19 PMIC's RTC (b2l_rtc.h, after
@@ -520,9 +522,7 @@ B2LPlatformExpert::start(IOService *provider)
     }
     b2l_usb_name_later(this,wifiPresent?wifi->getBytesNoCopy():nullptr,wifiPresent?wifi->getLength():0);
     if(chosen)chosen->release();
-    uint32_t sleepDisabled=0;
-    if(PE_get_default("sleep-disabled",&sleepDisabled,sizeof(sleepDisabled)) && sleepDisabled)
-        IOLog("B2L PM: system sleep disabled until CPU suspend/resume support is available\n");
+    sleepStart();
 	registerService();
 	IONetworkStack *stack = OSTypeAlloc(IONetworkStack);
 	if (stack != nullptr && stack->init() && stack->attach(this)) {

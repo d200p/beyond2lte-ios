@@ -894,6 +894,13 @@ done:
 	return error;
 }
 
+/* Round 177: from any processor, with interrupts off (the whole chip's rest, b2l_chip_rest.h). */
+bool
+b2l_ufs_transport_asleep(void)
+{
+	return __atomic_load_n(&rest.state, __ATOMIC_SEQ_CST) == B2L_REST_ASLEEP;
+}
+
 /* Since the last time they were read; a sleep under way counts up to now. */
 void
 b2l_ufs_transport_rested(uint64_t out[B2L_UFS_REST_COUNT])

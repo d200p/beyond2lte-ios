@@ -74,6 +74,7 @@ extern void b2l_sha256(const void *, size_t, uint8_t[32]);
 #include "b2l_bt_traffic.h"   /* S10 port, round 128 */
 #include "b2l_bt_lescan.h"    /* S10 port, round 149 */
 #include "b2l_bt_links.h"     /* S10 port, round 136 */
+#include "b2l_sleep.h"        /* S10 port, round 177 */
 #include "b2l_bt_rest.h"      /* S10 port, round 164 */
 
 /* Step 2: patch RAM file. S10 port: the slot below is part of the kernel image; a public build has it empty
@@ -801,6 +802,15 @@ int b2l_fb_display_is_off(void);
 int b2l_dark_drew_lately(void);
 }
 static struct b2l_bt_rest bt_rest;
+/* Round 177: the phone's sleep (B2LSleep.h): what a program must hear now ends it, what will be old by then is not kept for it. */
+extern "C" bool b2l_sleeping(void);
+extern "C" void b2l_sleep_end(const char *why);
+/* And the chip around the processors rests only while this one does: from any processor, with interrupts off. */
+extern "C" bool
+b2l_bt_asleep(void)
+{
+	return __atomic_load_n(&bt_rest.answer, __ATOMIC_ACQUIRE) == B2L_BT_IN_FORCE && !bt_rest.never && !__atomic_load_n(&bt_rest.wake, __ATOMIC_ACQUIRE);
+}
 
 /* How many links there are, of either kind: read by the radio's thread too. */
 int
@@ -970,6 +980,14 @@ B2LBluetooth::h4Serve(void)
 				got--;
 				tail = !whole;
 			}
+			if (whole && b2l_sleeping()) {  /* S10 port, round 177 */
+				const uint32_t length = rx.cap[0] == 4 ? 3u + rx.cap[2] : 1u;
+				if (b2l_sleep_bt_counts(rx.cap, length)) {
+					b2l_sleep_end("somebody calls over Bluetooth");
+				} else if (b2l_sleep_bt_stale(rx.cap, length)) {
+					got = start;
+				}
+			}
 			if (whole && rx.cap[0] == 4 && b2l_bt_rest_heard(&bt_rest, &bt_lescan, rx.cap, (uint32_t)bt_now_ms())) {
 				got = start;            /* S10 port, round 164: the answer to a command of ours */
 			} else if (whole && rx.cap[0] == 4) {
@@ -1034,6 +1052,7 @@ B2LBluetooth::h4Serve(void)
 				b2l_diag_record("B2L BLUETOOTH H4: no room for %u bytes of the chip's (%d): kept, the chip waits\n", give, no);
 			}
 			owed = give;
+			b2l_sleep_end("Bluetooth has more to say than fits");  /* (nobody reads: round 177) */
 		} else {
 			if (no) {
 				bt_rx_drop += give;      /* it has just gone */

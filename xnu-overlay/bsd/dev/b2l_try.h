@@ -15,6 +15,7 @@
 #define B2L_TRY_FIRST   'S'
 #define B2L_TRY_SECOND  'T'
 #define B2L_TRY_DONE    'D'
+#define B2L_TRY_AGAIN   'A'     /* round 177: it ended without what it was for: as if it had never begun */
 #define B2L_TRY_REFUSED 'N'     /* round 175: it ended, and the answer was no: not tried again by this kernel */
 
 /* From what this kernel left ('\0' nothing) to what it writes now; '\0': it stops. */
@@ -29,6 +30,7 @@ void b2l_try_end(const char *path);
 /* Round 175: the end of a try whose answer is no, for every later start of this kernel too. Until here such a one was written down as done,
  * and the next start put it in force at once: a display that had not come back would have gone the same way after every start (boot 189). */
 void b2l_try_refuse(const char *path);
+void b2l_try_forget(const char *path);
 /* Round 151: has this very kernel come to the end of that try, in a start before this one or in this one? Reads the disk. */
 bool b2l_try_done(const char *path);
 /* Round 171: has any kernel, this one or the last that was tried here? Then this one still has its own b2l_try_begin() before it. */

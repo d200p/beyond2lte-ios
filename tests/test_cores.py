@@ -28,7 +28,8 @@ PRE = r'''
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include "b2l_cores.h"
+#include "b2l_idle_down.h"
+#include "b2l_chip_rest.h"
 typedef int kern_return_t; typedef uint64_t vm_offset_t; typedef int IOLock; typedef uint64_t vm_size_t;
 #define KERN_SUCCESS 0
 #define MAX_CPUS 8u
@@ -72,6 +73,7 @@ static struct registers {
 	uint32_t &operator[](uint32_t a) { for (unsigned i = 0; i < n; i++) if (at[i] == a) return v[i]; assert(n < 64); at[n] = a; v[n] = 0; return v[n++]; }
 	void clear() { n = 0; } unsigned size() const { return n; }
 } regs; static uint32_t power = 0xff, keeps, late; static uint64_t off_at[8];
+static uint32_t told_off[8];
 static uint64_t secondary_page_words[64]; static volatile unsigned long long *secondary_page = (volatile unsigned long long *)secondary_page_words;
 static uint64_t secondary_pa = 0x90850000; static bool pristine = true;
 static uint32_t chipRead(uint32_t at)
@@ -205,6 +207,12 @@ int main()
 	b2l_cores_want(true); xnu(); refuse_on = -3; b2l_cores_want(false); how = HOW(xnu()); assert(how == STOPPED && strstr(why, "(-3)")); refuse_on = 0; xnu();
 	refuse_off = -3; running = 5; how = HOW(cpus[5]->quiesceCPU()); assert(how == STOPPED && strstr(why, "CPU5")); refuse_off = 0;
 	for (unsigned c = 0; c < 4; c++) { running = c; how = HOW(cpus[c]->quiesceCPU()); assert(how == STOPPED); }
+	xnu(); b2l_cores_want(false); online = power = 0xff; cores_gone = 0; chip.down = 0; cores_wanted = B2L_CORES_ALL;
+	/* round 177, while the chip may rest: the last of the two big ones takes their shared part along, and the first one back gives it its clocks */
+	static uint32_t clocks; cores_big_clocks = &clocks; chip.armed = true;
+	b2l_cores_want(true); xnu(); assert(power == 0x0f && (told_off[6] == 0x1010000) + (told_off[7] == 0x1010000) == 1 && told_off[4] == 0x10000 && told_off[5] == 0x10000 && clocks == 0);
+	chip.armed = false; b2l_cores_want(false); xnu(); assert(online == 0xff && clocks == 0xffffffff && !cores_big_off && chip.down == 0);
+	clocks = 0; b2l_cores_want(true); xnu(); assert(told_off[6] == 0x10000 && told_off[7] == 0x10000); b2l_cores_want(false); xnu(); assert(clocks == 0 && online == 0xff);
 	puts("processors down and up: ok");
 }
 '''
@@ -213,13 +221,18 @@ int main()
 def run(code):
     text = code["state"]
     # the monitor's two calls and the registers are the model's
-    off = text.index("static int32_t b2l_cpu_off(void)")
-    text = text[:off] + ("static int32_t b2l_cpu_off(void) { if (refuse_off) return refuse_off; assert((power >> running & 1) && token == 1u << running); "
+    off = text.index("static int32_t b2l_cpu_off(uint32_t what)")
+    text = text[:off] + ("static int32_t b2l_cpu_off(uint32_t what) { told_off[running] = what; if (refuse_off) return refuse_off; assert((power >> running & 1) && token == 1u << running); "
                          "power &= ~(1u << running); off_at[running] = now; leave(GONE); }\n") + text[text.index("\n}\n", off) + 3:]
     read = text.index("static uint32_t coresRead(")
     text = text[:read] + ("static uint32_t coresRead(void *, uint32_t at) { return chipRead(at); }\n"
                           "static void coresWrite(void *, uint32_t at, uint32_t v) { chipWrite(at, v); }\n") + text[text.index("static const struct b2l_cores_io cores_io", read):]
-    text = text.replace('__asm__ volatile("yield")', "assert(!\"the lock is held\")")
+    text = text.replace('__asm__ volatile("yield")', "assert(!\"the lock is held\")").replace('__asm__ volatile("isb");', "")
+    text = text.replace('__builtin_arm_rsr64("CNTVCT_EL0")', "now")
+    for name, answer in (("uint32_t b2l_wake_pins_open(void)", "0"), ("bool b2l_ufs_transport_asleep(void)", "true"),
+                         ("bool b2l_wifi_chip_asleep(void)", "true"), ("bool b2l_bt_asleep(void)", "true")):
+        assert text.count(name + ";") == 1
+        text = text.replace(name + ";", name + " { return " + answer + "; }")
     rest = "".join(code[k] for k in ("init", "again", "quiesce")) + "kern_return_t B2LCPU::startCPU(vm_offset_t start, vm_offset_t arg)\n" + code["start"].split("\n", 1)[1]
     rest = re.sub(r'__builtin_arm_rsr64\("\w+"\)', "0", rest)
     rest = rest.replace('__asm__ volatile("msr CNTV_CTL_EL0, xzr\\n\\tisb");', "").replace('__asm__ volatile("dsb sy":::"memory");', "")
@@ -234,9 +247,11 @@ def run(code):
 r = run(CODE)
 assert r.returncode == 0, r.stdout + r.stderr
 BROKEN = [
+    ("state", "the big ones' clocks not given back", "            *cores_big_clocks = 0xffffffffu;\n", ""),
+    ("quiesce", "gone for good, and told as a wait", "    coresTell(id, true, true);", "    coresTell(id, true, false);"),
     ("quiesce", "gone before the monitor has it", "    b2l_cpu_sleep_path();                       /* whoever waits for this one to be gone goes on */\n", ""),
     ("quiesce", "still counted as started", "    __atomic_store_n(&cpuInitialized, 0, __ATOMIC_RELEASE);\n", ""),
-    ("init", "the power controller not told that it is back", "        coresTell(id, false);\n", ""),
+    ("init", "the power controller not told that it is back", "        coresTell(id, false, true);\n", ""),
     ("init", "no signal to itself", "        b2l_send_self_ipi();\n        setCPUState", "        setCPUState"),
     ("again", "the monitor asked once", "== -4 || result == -5", "== -400 || result == -500"),
     ("again", "what it reads not written out", " || !b2l_prepare_cpu_start(target)", ""),

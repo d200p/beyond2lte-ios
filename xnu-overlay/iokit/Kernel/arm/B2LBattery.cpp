@@ -965,6 +965,8 @@ B2LBattery::seeCharger(const uint8_t c[3])
 	__atomic_store_n(&gB2LChargerAtUS, uptimeUS(), __ATOMIC_RELEASE);
 }
 
+extern "C" void b2l_sleep_look(unsigned percent, unsigned milliwatts);  /* B2LSleep.h, round 177 */
+extern "C" void b2l_sleep_end(const char *why);
 extern "C" int b2l_battery_cable(void);
 extern "C" int
 b2l_battery_cable(void)
@@ -1356,6 +1358,7 @@ B2LBattery::sample()
 			}
 		}
 		darkStep(&s);
+		b2l_sleep_look(s.percent, s.system_milliamps * s.millivolts / 1000);
 		if (period.samples == 1) {
 			periodBusy = busy;
 			periodIdle = idle;
@@ -1570,6 +1573,9 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 	const bool heard = !whole && s->readRegs(B2L_CHG_ADDR, B2L_CHG_INT_OK, c, 3);
 	if (heard) {
 		s->seeCharger(c);
+		if (gB2LSocketHasVolts) {
+			b2l_sleep_end("a cable");
+		}
 	}
 	if (heard && b2l_chg_seen(c) != s->chargerSeen) {
 		whole = true;

@@ -475,6 +475,7 @@ static struct { bool active; uint32_t rsc; uint32_t len; } pep[NPEPS];
 #define REMOTE_REFUSED_MS       2000u   /* no key is looked at for so long after a wrong one */
 extern void b2l_hid_touch_shown(int second, int down, int x, int y);    /* hid/B2LHID.cpp */
 extern void b2l_hid_key(int key, int down);
+extern void b2l_sleep_ask(uint32_t seconds, bool chip);        /* B2LSleep.h */
 extern int b2l_fb_display_is_off(void);         /* B2LFramebuffer.cpp */
 extern void b2l_fb_answer_finger(int down);
 extern void b2l_fb_shown_size(uint32_t *width, uint32_t *height);
@@ -1670,6 +1671,28 @@ remote_line(const char *verb, char *arg)
 	return true;
 }
 
+/* Round 177: the phone's sleep, once (iokit/Kernel/arm/B2LSleep.h). Not with this cable in: it waits until it is out and the display dark. */
+static void
+console_sleep(char *arg)
+{
+	uint32_t seconds = 0;
+
+	while (*arg >= '0' && *arg <= '9' && seconds < 100000) {
+		seconds = seconds * 10 + (uint32_t)(*arg++ - '0');
+	}
+	while (*arg == ' ') {
+		arg++;
+	}
+	const bool chip = strcmp(arg, "chip") == 0;
+	if ((*arg != 0 && !chip) || (seconds != 0 && seconds < 20)) {
+		say("sleep: sleep [SECONDS (20 or more)] [chip]\n");
+		return;
+	}
+	b2l_sleep_ask(seconds, chip);
+	say("sleep: once, for %u s at most (0: as iOS wants), %s: take the cable out and switch the display off within 10 minutes; a key ends it\n",
+	    seconds, chip ? "the chip too" : "the programs alone");
+}
+
 static void
 console(char *line)
 {
@@ -1687,7 +1710,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], sleep [S [chip]], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1729,6 +1752,8 @@ console(char *line)
 		console_clones(arg);
 	} else if (strcmp(line, "launch") == 0) {
 		console_launch(arg);
+	} else if (strcmp(line, "sleep") == 0) {
+		console_sleep(arg);
 	} else if (strcmp(line, "recovery") == 0) {
 		b2l_power_request_recovery();
 	} else {
