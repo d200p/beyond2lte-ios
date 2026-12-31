@@ -784,3 +784,16 @@ output, and the stream took that for the whole configuration, which then had no 
 
 A RAW costs about 15 ms (reckoned) and 24 MB (the ultra-wide's 32), nothing when none is asked for. To read: `RAW photographs: offered`, `a RAW with the photograph:
 4032x3024, 24.4 MB, black at 1024 of 16383, +0.5 stops, in 14 ms`, or `no RAW with this photograph: ...`. Test: `test_camera_raw.py`. Not seen on a phone.
+
+### Each lens's own shade (`camera_shade.h`; `cam_shade=0` keeps the estimate)
+
+The tables the kernel has left on the phone since round 171 (`/usr/local/lib/.b2l-lens-N`; those of the wide camera are there, their sums right: boot logs) are
+read when a sensor's frames first come. How they are written is reckoned from their size alone, 33 by 25 places of four colours in two bytes and 52
+bytes more, so every order that could be meant is tried, and one is believed only when it is smooth, no other is, and what comes out is this very
+lens's shade within reason (compared with the estimate of round 152). The front camera's table is of another size and is not read. Whether a table lies as
+the picture does is not known: each place is the mean of the four that mirror it. Red and blue get the same, as nobody says which is which. Of all of it five sixths
+are made up for, as before. The wide camera has two, for its two apertures: the one with more shade is the larger one's.
+
+To read: `camera 1: its lens's shade by its maker, table 0: 3.21 times the light in the middle for the corner (the estimate has 3.30); at most 6% uneven`, or `...
+is not used: ` and why. If it is much uneven, photograph a grey wall with `cam_shade=2` (as it lies) and `3` (turned half round): the more even one is right.
+Costs nothing a frame; some 20 ms a table, once (reckoned). Test, on made-up tables: `test_camera_shade.py`. Not seen on a phone.

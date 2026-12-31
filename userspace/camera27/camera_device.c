@@ -86,6 +86,7 @@
 #include "camera_whole.h"       /* photographs of every pixel */
 #include "camera_steady.h"      /* films held steady */
 #include "camera_raw.h"         /* RAW photographs */
+#include "camera_shade.h"       /* the lenses' own shades */
 
 /* ---- CoreMedia's derived objects, as Darwin userland 16.5 lays them out ---------------------------------------- */
 
@@ -1919,6 +1920,62 @@ colour_temperature(const struct isp *isp)
 #ifndef HAKIOS_CAMERA_FW
 #define HAKIOS_CAMERA_FW "/redwood/fw"
 #endif
+/*
+ * A lens's shade by its maker's measurement (camera_shade.h), read once in cameracaptured's life. NULL: there is none that can be believed.
+ */
+static const struct isp_shade *
+load_shade(const struct isp *isp, uint32_t sensor)
+{
+	/* the kernel's tables of each sensor (bsd/dev/camera/b2l_cam_model.h, b2l_cam_shades) */
+	static const struct { uint8_t first, tables; } files[5] = { { 0, 0 }, { 0, 2 }, { 4, 1 }, { 3, 1 }, { 2, 1 } };
+	static struct isp_shade shades[5];
+	static bool looked[5];
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	const long way = scion_boot_arg_number("cam_shade", SHADE_EVEN);
+
+	if (sensor >= 5 || way < SHADE_EVEN || way > SHADE_TURNED) {
+		return NULL;
+	}
+	pthread_mutex_lock(&lock);
+	struct isp_shade *o = &shades[sensor];
+
+	for (unsigned i = 0; !looked[sensor] && i < files[sensor].tables; i++) {
+		static uint8_t file[SHADE_BYTES + 1];
+		const char *why = "it cannot be read";
+		char path[] = "/usr/local/lib/.b2l-lens-0";
+		float uneven = 0;
+		int fd;
+
+		path[sizeof(path) - 2] = (char)('0' + files[sensor].first + i);
+		fd = open(path, O_RDONLY | O_NOFOLLOW);
+		if (fd >= 0) {
+			const ssize_t n = read(fd, file, sizeof(file));
+
+			close(fd);
+			why = n > 0 ? shade_read(file, (size_t)n, isp->corner, (enum shade_way)way, o->table[o->tables].gain, &uneven) : why;
+		}
+		if (why == NULL) {
+			shade_corner(o->table[o->tables].gain[1], o->table[o->tables].corner);
+			say("camera %u: its lens's shade by its maker, table %u: %.2f times the light in the middle for the corner (the estimate has %.2f); at most %.0f%% uneven",
+			    sensor, i, (double)(1 + o->table[o->tables].corner[0] + o->table[o->tables].corner[1]), (double)(1 + isp->corner[0] + isp->corner[1]),
+			    (double)uneven * 100);
+			o->tables++;
+		} else {
+			say("camera %u: its lens's shade by its maker, table %u, is not used: %s", sensor, i, fd < 0 ? strerror(errno) : why);
+		}
+	}
+	/* (the one of the larger aperture has more of it, whichever was written first; two that are one have the same) */
+	if (!looked[sensor] && o->tables == 2 && o->table[1].corner[0] + o->table[1].corner[1] > o->table[0].corner[0] + o->table[0].corner[1]) {
+		struct isp_shade other = *o;
+
+		memcpy(&o->table[0], &other.table[1], sizeof(o->table[0]));
+		memcpy(&o->table[1], &other.table[0], sizeof(o->table[1]));
+	}
+	looked[sensor] = true;
+	pthread_mutex_unlock(&lock);
+	return o->tables != 0 ? o : NULL;
+}
+
 static void
 load_tuning(struct isp *isp, uint32_t sensor)
 {
@@ -1931,6 +1988,7 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	static const char *const s9_names[] = { NULL, "s5k2l3", "s5k3h1", NULL, "s5k3m3" };
 	char path[96];
 
+	isp->shade = NULL;
 	if (sensor >= sizeof(names) / sizeof(names[0])) {
 		return;
 	}
@@ -1953,6 +2011,7 @@ load_tuning(struct isp *isp, uint32_t sensor)
 		} else {
 			say("no colour tuning for sensor %u: what is typical of a phone's instead", sensor);
 		}
+		isp->shade = load_shade(isp, sensor);
 		isp->lsc.on = false;    /* (isp_general() at the next frame) */
 	}
 }
@@ -2990,6 +3049,9 @@ stream_stop(CMBaseObjectRef o)
 		s->worker_started = false;
 	}
 	hakios_camera_lens_try(s->camera->sensor, false);
+	if (s->out[0].delivered != 0) {
+		raw_tried(false);
+	}
 	return 0;
 }
 

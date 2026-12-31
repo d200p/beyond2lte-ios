@@ -211,6 +211,33 @@ isp_tone_range(struct isp *isp, float range)
  * too little rather than too much, which would show as a bright frame.
  */
 static float lamplight(float cct);
+
+/* the measured table for the aperture in force (NULL: none), and how much of its shade that aperture has */
+static int
+shade_now(const struct isp *isp, float *closed)
+{
+	const bool small = isp->iris && isp->aperture == 24;
+
+	if (isp->shade != NULL && isp->shade->tables > 1) {
+		*closed = 1;
+		return small ? 1 : 0;
+	}
+	/* (a smaller aperture is less cut off by the lens's own rim: by how much is not measured yet) */
+	*closed = small ? 0.7f : 1;
+	return isp->shade != NULL && isp->shade->tables != 0 ? 0 : -1;
+}
+
+void
+isp_corner(const struct isp *isp, float corner[2])
+{
+	float closed;
+	const int table = shade_now(isp, &closed);
+
+	for (int i = 0; i < 2; i++) {
+		corner[i] = closed * (table >= 0 ? isp->shade->table[table].corner[i] : isp->corner[i]);
+	}
+}
+
 void
 isp_general(struct isp *isp, float gain)
 {
@@ -218,8 +245,8 @@ isp_general(struct isp *isp, float gain)
 	const float some = gain <= 4 ? 1 : gain >= 16 ? 0.5f : 1 - 0.5f * (gain - 4) / 12;
 	const bool own = isp->tuning != NULL && isp->tuning->own;
 	const float lamp = own ? lamplight(isp_cct(isp)) : 0;
-	/* (a smaller aperture is less cut off by the lens's own rim: by how much is not measured yet) */
-	const float closed = isp->iris && isp->aperture == 24 ? 0.7f : 1;
+	float closed;
+	const int table = shade_now(isp, &closed);
 
 	for (int i = 0; i < 9; i++) {
 		const float m = own ? (1 - lamp) * isp->tuning->to_srgb[0][i] + lamp * isp->tuning->to_srgb[1][i] : typical[i];
@@ -247,7 +274,8 @@ isp_general(struct isp *isp, float gain)
 			const float r2 = dx * dx * 0.64f + dy * dy * 0.36f;
 
 			for (int c = 0; c < 3; c++) {
-				isp->lsc.gain[c][y][x] = 1 + closed * (isp->corner[0] * r2 + isp->corner[1] * r2 * r2);
+				isp->lsc.gain[c][y][x] = 1 + closed * (table >= 0 ? isp->shade->table[table].gain[c][y][x] - 1 :
+				    isp->corner[0] * r2 + isp->corner[1] * r2 * r2);
 			}
 		}
 	}

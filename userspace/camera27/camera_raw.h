@@ -114,11 +114,7 @@ raw_facts(struct raw_facts *r, const struct hakios_camera_frame *f, const struct
 		r->from_xyz[0][j] = (float)s->from_xyz[1][j] / 1024;
 		r->from_xyz[1][j] = (float)s->from_xyz[0][j] / 1024;
 	}
-	/* (as isp_general() has it for the photograph) */
-	const float closed = isp->iris && isp->aperture == 24 ? 0.7f : 1;
-
-	r->vignette[0] = isp->corner[0] * closed;
-	r->vignette[1] = isp->corner[1] * closed;
+	isp_corner(isp, r->vignette);   /* (as the photograph has it) */
 	r->vignette[5] = r->vignette[6] = 0.5f;
 	return true;
 }

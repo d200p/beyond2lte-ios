@@ -146,6 +146,14 @@ struct isp {
 	} tone, toned;                          /* now, and in the table as it is (power 0: isp_init()'s) */
 	float           local[LSC_H][LSC_W];
 	float           corner[2];      /* the lens's shading: 1 + [0] r^2 + [1] r^4, r 1 in the corner */
+	/* and by its maker's measurement, where that is to be had (camera_shade.h; NULL: the estimate above): for the larger aperture, for the smaller */
+	const struct isp_shade {
+		unsigned        tables;
+		struct {
+			float           gain[3][LSC_H][LSC_W];
+			float           corner[2];      /* (the nearest to it that is written so) */
+		} table[2];
+	} *shade;
 	bool            iris;           /* it is the lens with two apertures ... */
 	uint32_t        aperture;       /* ... and this one is in force, in tenths (0: not known) */
 	uint32_t        iris_rest;      /* frames until it may be moved again */
@@ -184,6 +192,8 @@ void isp_tone(struct isp *isp, const struct isp_stats *s, float gain, float lux)
  * light the white balance is at, or what is typical of a phone's; gain: the frame's over the least.
  */
 void isp_general(struct isp *isp, float gain);
+/* the lens's shading that is made up for now, as 1 + [0] r^2 + [1] r^4 */
+void isp_corner(const struct isp *isp, float corner[2]);
 /*
  * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
  * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,

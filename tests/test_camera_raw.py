@@ -64,7 +64,7 @@ BROKEN = [
     ("the lights the wrong way round", "r->from_xyz[0][j] = (float)s->from_xyz[1][j] / 1024;", "r->from_xyz[0][j] = (float)s->from_xyz[0][j] / 1024;"),
     ("the gains for what is grey", "r->neutral[c] = least / isp->wb[c];", "r->neutral[c] = isp->wb[c] / least;"),
     ("black in the sensor's steps", "(int)f->black * RAW_STEPS", "(int)f->black"),
-    ("the smaller aperture forgotten", "isp->iris && isp->aperture == 24 ? 0.7f : 1", "1"),
+    ("the smaller aperture forgotten", "isp_corner(isp, r->vignette);", "r->vignette[0] = isp->corner[0]; r->vignette[1] = isp->corner[1];"),
     ("a RAW for whoever asks next", "raw && n < 32 ? which | 1u << n : which", "raw ? which | 1u : which"),
 ]
 
@@ -93,5 +93,5 @@ if __name__ == "__main__":
         subprocess.run([str(made("t", HEADER))], check=True)
         for i, (what, old, new) in enumerate(BROKEN):
             assert HEADER.count(old) == 1, (what, HEADER.count(old))
-            assert subprocess.run([str(made(f"b{i}", HEADER.replace(old, new), "-w"))], capture_output=True).returncode != 0, f"not noticed: {what}"
+            assert subprocess.run([str(made(f"b{i}", HEADER.replace(old, new), "-Wno-error", "-w"))], capture_output=True).returncode != 0, f"not noticed: {what}"
         print(f"{len(BROKEN)} wrong RAWs noticed")
