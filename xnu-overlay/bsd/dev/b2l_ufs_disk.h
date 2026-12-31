@@ -9,6 +9,8 @@ extern "C" {
 void b2l_ufs_disk_init(void);
 /* Only the selected unique HFS SYSTEM/USERDATA node, or the system volume described beside it, can become a native root. */
 int b2l_ufs_root_device(dev_t *dev);
+/* Round 177: the whole flash, as the registry's disk0 says it (iokit/Kernel/arm/B2LStorage.cpp). 0: there is none. */
+int b2l_ufs_flash(uint64_t *bytes, uint32_t *block, dev_t *dev);
 /* Round 142: the disk of iOS's data volume (b2l_data_volume.h) is there; *bytes, if asked, its size. */
 int b2l_ufs_data_disk(uint64_t *bytes);
 /* Round 152: is this the disk of a system volume on APFS (/dev/disk1s1)? And: its volume does not mount, the HFS+ root

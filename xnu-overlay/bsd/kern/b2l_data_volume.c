@@ -38,6 +38,8 @@
 #define B2L_DATA_SWAP     "/private/b2l-swapfile"
 
 extern vnode_t rootvnode;
+/* iokit/Kernel/arm/B2LStorage.cpp */
+extern void B2LStoragePublish(unsigned long long bytes, unsigned block, int major, int minor, int systemVolume, int dataVolume);
 static mount_t b2l_data_mount;
 
 bool
@@ -201,8 +203,8 @@ b2l_system_kept(vfs_context_t ctx)
 	return error;
 }
 
-void
-b2l_data_volume_mount(void)
+static void
+b2l_data_volume_look(void)
 {
 	static char at[] = B2L_DATA_MOUNT_AT, device[] = B2L_DATA_DEVICE;
 	vfs_context_t ctx = vfs_context_kernel();
@@ -245,4 +247,18 @@ b2l_data_volume_mount(void)
 	b2l_timed_cache_look(ctx);
 	printf("B2L DATA: APFS volume of %llu MiB on /private/var in %llu ms; free %llu MiB\n", bytes >> 20, ns / 1000000,
 	    (vfs_statfs(b2l_data_mount)->f_bavail * vfs_statfs(b2l_data_mount)->f_bsize) >> 20);
+}
+
+void
+b2l_data_volume_mount(void)
+{
+	uint64_t bytes;
+	uint32_t block;
+	dev_t dev;
+
+	b2l_data_volume_look();
+	/* what is there now, in the registry, before launchd asks (round 177) */
+	if (b2l_ufs_flash(&bytes, &block, &dev)) {
+		B2LStoragePublish(bytes, block, major(dev), minor(dev), b2l_ufs_is_system(rootdev), b2l_data_mount != NULL);
+	}
 }

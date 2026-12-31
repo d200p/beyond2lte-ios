@@ -12,6 +12,7 @@ fault. They were grouped by who writes them and what they say, and each large gr
 | 4,941 | thermalmonitord | `AppleSMC` opened for powerd alone | it takes the groups of temperatures, and keeps them (`b2l_smc.h`) |
 | 216 | wifid | which bands more the country allows (423) was refused | answered: none, the radio has no 6 GHz |
 | 180 | PerfPowerServices | four counts of the memory compressor's thread, not in the published source | counted (`vm.compressor.swapper.wakeups`) |
+| at each start | deleted, mobileassetd, milod, locationd and others | no `disk0` in the registry, and spaceattributiond never started | both there since round 177 ([iPhone Storage](apfs-data-volume.md)) |
 | - | the kernel's log | the end of a scan's list was counted as a refusal, four lines each time | not counted |
 | - | locationd | `CLGnssUnknownDevice`: the phone's receiver never opened | [location](location.md) |
 

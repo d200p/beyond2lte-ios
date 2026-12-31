@@ -2445,6 +2445,97 @@ synced_with(vnode_t vp, uint64_t commits)
 	return VOLUME->rm_commits == was + commits && VOLUME->rm_spared == spared + (commits == 0 && dirty);
 }
 
+/* How much is in a directory (round 177): what Settings says each app takes */
+static struct rw_dir_stats
+sums(vnode_t dir)
+{
+	struct rw_dir_stats ds = { .version = 1, .flags = RW_DS_NUMBERS };
+
+	CHECK(ioctl_it(dir, RW_APFSIOC_COUNT_DIR, &ds) == 0);
+	CHECK((ds.flags & RW_DS_COUNTED) && !(ds.flags & 0x10) && (ds.counts & 0xb) == 0xb && ds.above == 0 && ds.cloned == 0 && ds.purgeable == 0);
+	CHECK(ds.origin == NODE(dir)->n_id && ds.key == ds.origin);
+	return ds;
+}
+
+static void
+case_sums(void)
+{
+	static uint8_t bytes[300000];
+	vnode_t app = opened(root, "app", VDIR), in = opened(app, "in", VDIR), many = opened(in, "many", VDIR), out = opened(root, "out", VDIR);
+	vnode_t vp, dst;
+	struct rw_dir_stats ds = { .version = 1, .op = 1, .flags = 0x11c };
+	uint64_t want = 0;
+
+	CHECK(ioctl_it(app, RW_APFSIOC_COUNT_DIR, &ds) == 0);                   /* (to begin: taken) */
+	CHECK(sums(app).names == 2 && sums(app).bytes == 0 && sums(many).names == 0);
+	memset(bytes, 7, sizeof(bytes));
+	/* more names than are read at a time, and more directories than there is room for at first */
+	for (int i = 0; i < 1500; i++) {
+		char name[16];
+
+		(void)snprintf(name, sizeof(name), "n%d", i);
+		vp = opened(many, name, i % 3 == 0 ? VREG : VDIR);
+		if (i % 3 == 0) {
+			CHECK(put_bytes(vp, 0, bytes, 5000 + (uint64_t)i * 10, 0) == 0);
+			want += (5000 + (uint64_t)i * 10 + DB - 1) / DB;
+		}
+		vnode_put(vp);
+	}
+	vp = opened(in, "with a hole", VREG);
+	CHECK(put_bytes(vp, 48 * DB, bytes, DB, 0) == 0);
+	want += 1;
+	vnode_put(vp);
+	CHECK(apfs_rw_sync(&mnt, MNT_WAIT, NULL) == 0 && rw_commit(VOLUME, false) == 0);
+	CHECK(sums(app).names == 1503 && sums(app).bytes == want * DB && sums(in).names == 1502 && sums(many).names == 1500);
+	/* a compressed file is in its attributes */
+	for (size_t i = 0; i < sizeof(plain_bytes); i++) {
+		plain_bytes[i] = (uint8_t)(rnd(256));
+	}
+	vp = packed_file("packed", 12, 200000);
+	const uint64_t packed = attribute(vp, 2);
+	CHECK(packed >= 200000 / DB);
+	vnode_put(vp);
+	CHECK(rename_names(root, "packed", app, "packed", 0) == 0);
+	want += packed;
+	CHECK(sums(app).names == 1504 && sums(app).bytes == want * DB);
+	/* a file of three names, one of them elsewhere: once, where its first is */
+	CHECK(lookup(app, "packed", 0, &vp) == 0);
+	rw_lock(VOLUME);
+	rw_begin(VOLUME);
+	CHECK(apfs_fs_link(&VOLUME->rm_v, NODE(vp)->n_id, NODE(app)->n_id, "again", 5) == 0);
+	CHECK(apfs_fs_link(&VOLUME->rm_v, NODE(vp)->n_id, NODE(out)->n_id, "elsewhere", 9) == 0);
+	CHECK(rw_changed(VOLUME, NULL, 0, "links") == 0);
+	rw_unlock(VOLUME);
+	CHECK(sums(app).names == 1505 && sums(app).bytes == want * DB && sums(out).names == 1 && sums(out).bytes == 0);
+	/* a copy counts whole */
+	CHECK(clone_name(vp, out, "copy", &dst) == 0);
+	vnode_put(dst);
+	CHECK(sums(out).names == 2 && sums(out).bytes == packed * DB);
+	vnode_put(vp);
+	/* what is refused, and what is only asked whether it is counted */
+	CHECK(lookup(app, "packed", 0, &vp) == 0);
+	ds = (struct rw_dir_stats){ .version = 1, .flags = RW_DS_NUMBERS };
+	CHECK(ioctl_it(vp, RW_APFSIOC_COUNT_DIR, &ds) == ENOTDIR && ds.flags == RW_DS_NUMBERS);
+	vnode_put(vp);
+	ds.flags |= RW_DS_BY_KEY;
+	CHECK(ioctl_it(app, RW_APFSIOC_COUNT_DIR, &ds) == ENOTSUP);
+	ds.flags = 0;
+	CHECK(ioctl_it(app, RW_APFSIOC_COUNT_DIR, &ds) == 0 && ds.flags == RW_DS_COUNTED && ds.names == 0 && ds.key == NODE(app)->n_id);
+	ds.flags = RW_DS_NUMBERS;
+	model_ended = true;
+	CHECK(ioctl_it(app, RW_APFSIOC_COUNT_DIR, &ds) == EINTR);
+	model_ended = false;
+	apfs_rw_sums = 0;
+	ds = (struct rw_dir_stats){ .version = 1, .flags = RW_DS_NUMBERS };
+	CHECK(ioctl_it(app, RW_APFSIOC_COUNT_DIR, &ds) == 0 && ds.flags == RW_DS_NUMBERS && ds.names == 0);     /* (as before the round) */
+	apfs_rw_sums = 1;
+	vnode_put(out);
+	vnode_put(many);
+	vnode_put(in);
+	vnode_put(app);
+	ALIVE();
+}
+
 static vnode_t
 after_crash(vnode_t vp, const char *name)
 {
@@ -2863,7 +2954,7 @@ main(int argc, char **argv)
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
-		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep },
+		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep }, { "sums", case_sums },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
 	uint32_t *map, held = 0;

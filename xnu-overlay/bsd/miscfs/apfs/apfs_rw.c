@@ -109,6 +109,7 @@ extern void thread_set_thread_name(thread_t, const char *);
 static uint32_t apfs_rw_commit_age_ms = 5000;
 static uint32_t apfs_rw_spare = 1;      /* round 157: no commit for a file that needs none (rw_commit_for) */
 static uint32_t apfs_rw_share = 1;      /* round 176: clones that share their blocks, on a volume that has them; 0: none, and those there are taken apart */
+static uint32_t apfs_rw_sums = 1;       /* round 177: how much is in a directory is counted when asked (rw_dir_stats); 0: zeroes */
 static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may have pages to write are asked for them (rw_push_all) */
 #define APFS_RW_WALK_SECS       300             /* ...and all of them this often, should one have been missed */
 #define APFS_RW_COMMIT_AGE_MS   ((uint64_t)apfs_rw_commit_age_ms)
@@ -3326,13 +3327,14 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 /*
  * S10 port: the others of APFS's that iOS 26.6.2 and 27.2.1 send whatever the volume is (the numbers are those the
- * HFS root has answered since round 129, scripts/stage-hfs.py).  Nothing is purged and no directory counted here: a
- * mark is taken and forgotten, a question answered by the zeroes VFS cleared its buffer to.
+ * HFS root has answered since round 129, scripts/stage-hfs.py).  Nothing is purged here and no count is kept: a mark is
+ * taken and forgotten, a question answered by the zeroes VFS cleared its buffer to -- except how much is in a directory
+ * (round 177, rw_dir_stats).
  */
 #define RW_APFSIOC_DIR_COUNTED          0x40184a03u     /* out 24: is this directory counted */
 #define RW_APFSIOC_GET_PURGEABLE        0x40304a6du     /* out 48: is it purgeable, until when */
 #define RW_APFSIOC_PURGE_AFTER          0xc0304a6fu     /* mark purgeable, with a date */
-#define RW_APFSIOC_COUNT_DIR            0xc1104a71u     /* count this directory */
+#define RW_APFSIOC_COUNT_DIR            0xc1104a71u     /* count this directory, or say its count: struct rw_dir_stats */
 #define RW_APFSIOC_KEEP_DIR_STATS       0x80084a02u     /* in 8: keep count of what is in this directory */
 #define RW_APFSIOC_DIR_STATS            0xc0284a20u     /* 40: how much is in it; ENOTSUP is iOS's "nobody counts here" */
 #define RW_HFSIOC_SET_VERY_LOW_DISK     _IOW('h', 20, uint32_t)
@@ -3419,6 +3421,174 @@ out:
 	return error;
 }
 
+/*
+ * S10 port (round 177): how much is in a directory, all that is below it. APFS keeps these sums as files change, and iOS 27
+ * believes them: they are the size of each app in Settings (spaceattributiond), of the caches that can go when room is short
+ * (CacheDelete), of a container (containermanagerd). Until build 165 the answer here was the buffer's zeroes, and every app was of no
+ * bytes. Nothing is kept as files change here either: the tree is walked when somebody asks, RW_SUM_NAMES names at a time
+ * with the volume let go of in between, so what is said is what is there. A file of several names counts under the one that is its
+ * inode's own, once. What a file shares with a clone counts in each of the two: how much of it is so is not known, and said to be none.
+ */
+struct rw_dir_stats {           /* (272 bytes; the names are ours) */
+	uint32_t version;
+	uint32_t op;            /* 0: say, 1: begin to count */
+	uint64_t flags;         /* asked: RW_DS_NUMBERS and by what; answered: RW_DS_COUNTED */
+	uint64_t counts;        /* answered: RW_DS_KINDS */
+	uint64_t origin;        /* the directory's inode, asked with RW_DS_BY_ORIGIN */
+	uint64_t key;           /* the count's own number, asked with RW_DS_BY_KEY: here the inode's again */
+	uint64_t above;         /* the key of the count this one is part of: none */
+	uint64_t generation;
+	uint64_t names;         /* files and directories below it */
+	uint64_t bytes;         /* what they take on the device */
+	uint64_t cloned, purgeable;     /* (of those) */
+	uint64_t rest[23];
+};
+_Static_assert(sizeof(struct rw_dir_stats) == 272, "the request iOS 27 sends");
+#define RW_DS_NUMBERS   0x01ull
+#define RW_DS_BY_ORIGIN 0x02ull
+#define RW_DS_COUNTED   0x04ull
+#define RW_DS_BY_KEY    0x20ull
+#define RW_DS_KINDS     0x0bull         /* clones and purgeable bytes among them: without these spaceattributiond takes no number */
+
+#define RW_SUM_NAMES    64              /* read at a time */
+#define RW_SUM_DEEP     (1u << 17)      /* directories still to read, at most (1 MB) */
+#define RW_SUM_MOST     (1u << 23)      /* names in all: more is a tree that leads back into itself, or that changes as fast as it is read */
+
+struct rw_sum {
+	struct { uint64_t id; uint32_t name; uint8_t type; } name[RW_SUM_NAMES];
+	uint32_t n;
+	uint64_t next;
+};
+
+static uint32_t
+rw_sum_name(const char *name, size_t len)
+{
+	uint32_t h = 2166136261u;
+
+	while (len-- > 0) {
+		h = (h ^ (uint8_t)*name++) * 16777619u;
+	}
+	return h;
+}
+
+static int
+rw_sum_entry(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+{
+	struct rw_sum *s = ctx;
+
+	s->name[s->n].id = id;
+	s->name[s->n].name = rw_sum_name(name, len);
+	s->name[s->n++].type = dtype;
+	s->next = next;
+	return s->n == RW_SUM_NAMES;
+}
+
+/* The walk: *NAMES and *BYTES of what is below directory TOP. No lock held. */
+static int
+rw_sum_below(struct apfs_rwmount *rm, uint64_t top, uint64_t *names, uint64_t *bytes)
+{
+	struct rw_sum *s = kalloc_data(sizeof(*s), Z_WAITOK | Z_NOFAIL);
+	uint32_t room = 1024, left = 1;
+	uint64_t *todo = kalloc_data(room * sizeof(*todo), Z_WAITOK | Z_NOFAIL);
+	int error = 0;
+
+	*names = *bytes = 0;
+	todo[0] = top;
+	while (error == 0 && left > 0) {
+		const uint64_t dir = todo[--left];
+		bool more = true;
+
+		s->next = APFS_COOKIE_FIRST;
+		while (error == 0 && more) {
+			if (left + RW_SUM_NAMES > room) {
+				uint64_t *wider = room < RW_SUM_DEEP ? kalloc_data(room * 2 * sizeof(*todo), Z_WAITOK) : NULL;
+
+				if (wider == NULL) {
+					error = ENOMEM;
+					break;
+				}
+				memcpy(wider, todo, left * sizeof(*todo));
+				kfree_data(todo, room * sizeof(*todo));
+				todo = wider;
+				room *= 2;
+			}
+			if (*names > RW_SUM_MOST || thread_should_abort(current_thread())) {
+				error = *names > RW_SUM_MOST ? EFBIG : EINTR;   /* (EINTR: whoever asked is being ended) */
+				break;
+			}
+			s->n = 0;
+			rw_lock_shared(rm);
+			error = apfs_fs_readdir(&rm->rm_v, dir, s->next, rw_sum_entry, s);
+			more = error == 1;
+			if (error == 1 || error == ENOENT) {
+				error = 0;              /* (ENOENT: it went after its name was read) */
+			}
+			for (uint32_t i = 0; error == 0 && i < s->n; i++) {
+				struct apfs_fs_inode st;
+				uint64_t blocks = 0;
+
+				(*names)++;
+				if (s->name[i].type == DT_DIR) {
+					todo[left++] = s->name[i].id;
+					continue;
+				}
+				if (s->name[i].type != DT_REG || (error = apfs_fs_stat(&rm->rm_v, s->name[i].id, &st)) != 0 ||
+				    (st.nlink > 1 && (st.parent != dir || rw_sum_name(st.name, strlen(st.name)) != s->name[i].name))) {
+					continue;
+				}
+				if (st.bsd_flags & UF_COMPRESSED) {
+					error = apfs_fs_xattr_blocks(&rm->rm_v, st.id, &blocks);        /* (as in getattr) */
+				}
+				*bytes += st.alloced - st.sparse + blocks * 4096;
+			}
+			rw_unlock_shared(rm);
+		}
+	}
+	kfree_data(todo, room * sizeof(*todo));
+	kfree_data(s, sizeof(*s));
+	return error;
+}
+
+static int
+rw_dir_stats(vnode_t vp, struct rw_dir_stats *ds)
+{
+	static uint32_t asked;
+	static uint64_t spent;
+	struct apfs_rwnode *node = NODE(vp);
+	uint64_t names, bytes, us, t0 = mach_absolute_time();
+	uint32_t n;
+	int error;
+
+	if (!apfs_rw_sums || ds->op != 0) {
+		return 0;               /* (to begin to count: there is nothing to begin) */
+	}
+	if (ds->flags & (RW_DS_BY_ORIGIN | RW_DS_BY_KEY)) {
+		return ENOTSUP;         /* what goes with clone maps and attribution tags, which this volume says it has not */
+	}
+	if (node->n_type != VDIR) {
+		return ENOTDIR;
+	}
+	if (ds->flags & RW_DS_NUMBERS) {
+		if ((error = rw_sum_below(node->n_mount, node->n_id, &names, &bytes)) != 0) {
+			return error;
+		}
+		ds->names = names;
+		ds->bytes = bytes;
+		us = rw_us(t0);
+		os_atomic_add(&spent, us, relaxed);
+		n = os_atomic_inc(&asked, relaxed);
+		if (n == 1 || n == 10 || n == 100 || n == 1000 || n % 10000 == 0) {
+			printf("B2L APFS: a directory's sum was asked, number %u: %llu names, %llu KiB, counted in %llu us; %llu ms for them all\n", n, names,
+			    bytes >> 10, us, os_atomic_load(&spent, relaxed) / 1000);
+		}
+	}
+	ds->flags |= RW_DS_COUNTED;
+	ds->counts = RW_DS_KINDS;
+	ds->origin = ds->key = node->n_id;
+	ds->above = ds->cloned = ds->purgeable = 0;
+	return 0;
+}
+
 /* One of the levels, set: they stay in their order */
 static int
 rw_set_room(struct apfs_rwmount *rm, int which, uint32_t blocks, vfs_context_t ctx)
@@ -3448,11 +3618,12 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	case RW_APFSIOC_DIR_COUNTED:
 	case RW_APFSIOC_GET_PURGEABLE:
 	case RW_APFSIOC_PURGE_AFTER:
-	case RW_APFSIOC_COUNT_DIR:
 	case F_SETSTATICCONTENT:
 	case F_SET_GREEDY_MODE:
 	case F_SETIOTYPE:
 		return 0;
+	case RW_APFSIOC_COUNT_DIR:
+		return rw_dir_stats(ap->a_vp, (struct rw_dir_stats *)(void *)ap->a_data);
 	case F_RDADVISE: {
 		const struct radvisory *ra = (const struct radvisory *)(void *)ap->a_data;
 
@@ -4146,6 +4317,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	(void)PE_parse_boot_argn("b2l_apfs_spare", &apfs_rw_spare, sizeof(apfs_rw_spare));
 	(void)PE_parse_boot_argn("b2l_apfs_marks", &apfs_rw_marks, sizeof(apfs_rw_marks));
 	(void)PE_parse_boot_argn("b2l_apfs_share", &apfs_rw_share, sizeof(apfs_rw_share));
+	(void)PE_parse_boot_argn("b2l_dir_sums", &apfs_rw_sums, sizeof(apfs_rw_sums));
 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
 		vnode_put(devvp);
 		return error;

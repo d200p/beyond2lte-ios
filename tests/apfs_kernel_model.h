@@ -949,6 +949,7 @@ typedef uint8_t uuid_t[16];
 #define PIPE_BUF 512
 struct dirent { uint64_t d_fileno, d_seekoff; uint16_t d_reclen, d_namlen; uint8_t d_type; char d_name[1024]; };
 #define DT_DIR 4
+#define DT_REG 8
 #define VNODE_READDIR_EXTENDED 1
 #define VNODE_READDIR_REQSEEKOFF 2
 #define VNODE_REMOVE_NODELETEBUSY 1
@@ -992,3 +993,9 @@ struct fsioc_cas_bsdflags { uint32_t expected_flags, new_flags, actual_flags; };
 #define SPOTLIGHT_IOC_GET_MOUNT_TIME 0x40047802u
 #define SPOTLIGHT_IOC_GET_LAST_MTIME 0x40047803u
 #define PE_parse_boot_argn(n, p, s) ((void)(p), 0)
+#ifndef EINTR
+#define EINTR 4
+#endif
+static bool model_ended;        /* the thread that asks is being ended */
+#define current_thread() 0
+#define thread_should_abort(t) (model_ended)

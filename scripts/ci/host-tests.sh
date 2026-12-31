@@ -64,6 +64,7 @@ python3 tests/test_camera_driver.py 3/3 #330
 python3 tests/test_wifi_gen1.py #190
 python3 tests/test_mfc_session.py #140
 python3 tests/test_apfs_rw.py #190
+python3 tests/test_apfs_rw.py broken #60
 python3 tests/test_mfc_driver.py #110
 python3 tests/test_apfs_volume.py #133
 python3 tests/test_grow_volume.py
@@ -97,6 +98,7 @@ python3 tests/test_connect_wait.py xnu
 python3 tests/test_acpm_diagnostics.py
 python3 tests/test_rtc.py
 python3 tests/test_clock_set.py
+python3 tests/test_storage_registry.py #8
 python3 tests/test_wifi_sta.py
 python3 tests/test_wifi_scan_results.py
 python3 tests/test_wifi_chanspec.py

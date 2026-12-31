@@ -6,6 +6,7 @@ lost, or the volume stopped -- and then programs at random in a volume that is o
 Every volume left is read by scripts/data-volume, and each of its blocks accounted for.
 
   test_apfs_rw.py [FIRST SEED [HOW MANY]]     (other random runs than the usual ones)
+  test_apfs_rw.py broken                      (the driver with each of BROKEN's faults: a case must find it)
 
 Where cc is not a whole compiler: B2L_APFS_PROGRAMS is the folder with rwtest.exe in it, built beforehand from what
 `test_apfs_rw.py --body FILE` writes.
@@ -27,14 +28,23 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
 CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone', 'shared', 'apart', 'settled',
-         'refused', 'emptied', 'classes', 'swap', 'marks', 'spared', 'listed', 'deep')
+         'refused', 'emptied', 'classes', 'swap', 'marks', 'spared', 'listed', 'deep', 'sums')
+# The driver as it must not be, each found by one case: (name, the case, what is there, what is put there)
+BROKEN = (
+    ('links', 'sums', '(st.nlink > 1 && (', '(false && ('),
+    ('packed', 'sums', 'st.alloced - st.sparse + blocks * 4096', 'st.alloced - st.sparse'),
+    ('batch', 'sums', 's->next = APFS_COOKIE_FIRST;\n\t\twhile (error == 0 && more) {', 'while (error == 0 && more) {\n\t\t\ts->next = APFS_COOKIE_FIRST;'),
+)
 
 
-def body():
+def body(broken=None):
     """apfs_rw.c without what only a real kernel can use: its headers, pathconf, the table of operations, statfs, the sysctl."""
     s = (DRIVER / 'apfs_rw.c').read_text(encoding='utf-8')
     s, n = re.subn(r'^#include .*$', '', s, flags=re.M)
     assert n > 10
+    if broken:
+        assert s.count(broken[2]) == 1, broken[0]
+        s = s.replace(broken[2], broken[3])
     for first, after in (('static int\napfs_rw_pathconf(', '/* ---- extended attributes ---- */'),
                          ('#define VOPFUNC ', '/* ---- the mount ---- */'), ('int\napfs_rw_vfs_getattr(', None)):
         at = s.index(first)
@@ -42,9 +52,9 @@ def body():
     return s
 
 
-def build(folder):
+def build(folder, broken=None):
     if os.environ.get('B2L_APFS_PROGRAMS'):
-        return os.path.join(os.environ['B2L_APFS_PROGRAMS'], 'rwtest.exe')
+        return os.path.join(os.environ['B2L_APFS_PROGRAMS'], 'rwtest%s.exe' % ('-' + broken[0] if broken else ''))
     cc = shlex.split(os.environ.get('CC', 'cc'))
     shim = Path(folder, 'shim')
     for sub in ('openssl', 'x86', 'sys', 'vfs'):
@@ -57,7 +67,7 @@ def build(folder):
         '#include <stdbool.h>\n#include <stddef.h>\n'
         'int utf8_normalizeOptCaseFoldAndHash(const char *, size_t, bool, void (*)(void *, size_t, void *), void *);\n'
         'int utf8_normalizeOptCaseFoldAndCompare(const char *, size_t, const char *, size_t, bool, bool *);\n')
-    (shim / 'apfs_rw_body.h').write_text(body(), encoding='utf-8')
+    (shim / 'apfs_rw_body.h').write_text(body(broken), encoding='utf-8')
     flags = ['-std=gnu11', '-O2', '-g', '-w', '-I', str(shim), '-I', str(DRIVER), '-I', str(ROOT / 'tests')]
     sanitize = ['-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-fno-omit-frame-pointer']
     jobs, objects = [], []
@@ -91,7 +101,19 @@ def run(program, folder, case, blocks, *more):
 
 def main():
     if sys.argv[1:2] == ['--body']:
-        Path(sys.argv[2]).write_text(body(), encoding='utf-8')
+        broken = [b for b in BROKEN if b[0] in sys.argv[3:]]
+        Path(sys.argv[2]).write_text(body(broken[0] if broken else None), encoding='utf-8')
+        return
+    if sys.argv[1:2] == ['broken']:
+        for broken in BROKEN:
+            with tempfile.TemporaryDirectory() as folder:
+                try:
+                    run(build(folder, broken), folder, broken[1], 70000)
+                except AssertionError as e:
+                    assert 'apfs_rw_test.c:' in str(e.args[0]), e.args[0]   # (a CHECK that failed, not a program that fell over)
+                    print('broken, %s: found by %s (%s)' % (broken[0], broken[1], str(e.args[0][-1]).strip()[-160:]))
+                else:
+                    raise SystemExit('broken, %s: not found by %s' % broken[:2])
         return
     first, count = [int(a) for a in sys.argv[1:3]] + [1, 6][len(sys.argv[1:3]):]
     with tempfile.TemporaryDirectory() as folder:

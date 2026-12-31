@@ -31,7 +31,8 @@ places = [prepare.index(f"patches/{name}") for name in (
     "0108-b2l-home-screen.patch", "0109-b2l-clock24.patch",
     "0110-b2l-as-an-iphone.patch", "0111-b2l-whose-memory.patch",
     "0112-b2l-usb-send.patch",
-    "0113-b2l-memory-answers.patch", "0114-b2l-after-scion.patch")]
+    "0113-b2l-memory-answers.patch", "0114-b2l-after-scion.patch",
+    "0116-b2l-ripetuti.patch")]
 assert places == sorted(places)
 
 added = [line[1:] for line in stats.splitlines() if line.startswith("+") and not line.startswith("+++")]

@@ -735,6 +735,19 @@ b2l_ufs_system_in_data(unsigned n, uint64_t *at, uint64_t *bytes)
 	return 0;
 }
 
+/* The whole flash (/dev/b2lufs0): its size, its block, its device. */
+int
+b2l_ufs_flash(uint64_t *bytes, uint32_t *block, dev_t *dev)
+{
+	const struct b2l_ufs_view *v = &b2l_views[0];
+
+	if (!v->ready) return 0;
+	*bytes = v->size;
+	*block = b2l_reader.block_size;
+	*dev = makedev(b2l_block_major, 0);
+	return 1;
+}
+
 /* Whether there is a disk for iOS's data (/dev/disk1s2), and how large. */
 int
 b2l_ufs_data_disk(uint64_t *bytes)

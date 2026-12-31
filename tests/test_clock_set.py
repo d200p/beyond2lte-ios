@@ -210,7 +210,7 @@ assert f.index('vnode_open(path, FWRITE, 0, VNODE_LOOKUP_NOFOLLOW') < f.index('V
 assert 'O_CREAT' not in f and f.count('vnode_close(') == 1
 f = part('\nb2l_clock_file(const char *path, void *bytes, int n, bool write, vfs_context_t ctx)\n{')
 assert f.index('vn_rdwr(') < f.index('F_FULLFSYNC') < f.index('done = n - resid;') < f.index('vnode_close(vp, mode, ctx) == 0 ? done : -1')
-f = part('\nb2l_data_volume_mount(void)\n{')
+f = part('\nb2l_data_volume_look(void)\n{')
 assert f.index('kernel_mount(') < f.rindex('return;') < f.index('b2l_timed_cache_look(ctx);') and f.count('b2l_timed_cache_look') == 1
 diag = (ROOT / 'xnu-overlay/bsd/kern/b2l_diag.c').read_text(encoding='utf-8')
 f = diag[diag.index('\nb2l_sysctl_monotonicclock_offset SYSCTL_HANDLER_ARGS'):]

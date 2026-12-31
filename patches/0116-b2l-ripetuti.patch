@@ -1,0 +1,31 @@
+S10 port, round 177: faults that iOS repeated for want of an answer.
+
+iokit/conf/files: the flash in the registry (iokit/Kernel/arm/B2LStorage.cpp).
+iokit/Kernel/IOUserClient.cpp: launchd starts iOS's measurer of the apps' sizes (spaceattributiond) only where the
+device tree says that iOS's data is on APFS. It asks with a call of its own, which is answered there; the tree itself
+says nothing, because the key store and usermanagerd read the same property and take it for an encrypted volume.
+
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -205,3 +205,5 @@
+ iokit/Kernel/arm/B2LReports.cpp optional iokitcpp b2l
+ 
+ iokit/Kernel/arm/B2LGuard.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LStorage.cpp optional iokitcpp b2l
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6669,6 +6669,13 @@
+ 		return kIOReturnNotPrivileged;
+ 	}
+ 
++#if defined(B2L)
++	extern int B2LStorageAnswers(const char * name);
++	if (B2LStorageAnswers(name)) {
++		*exists = TRUE;
++		return kIOReturnSuccess;
++	}
++#endif
+ 	if ((propname = strchr(name, ':'))) {
+ 		propname++;
+ 		strlcpy(namebuf, name, propname - name);

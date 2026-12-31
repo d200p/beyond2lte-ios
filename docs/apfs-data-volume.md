@@ -304,3 +304,28 @@ reader always did. Test: `tests/test_grow_volume.py`, on containers the driver h
 On the phone: 428 blocks written, each read back, in half a minute; from 61.95 to 109.93 GiB, 69 free. The next start mounted three
 pieces in 38 ms, and nothing ended that had not before. **There is no HFS+ root any more: `system-volume.py off` and `b2l_root_apfs=0`
 must not be used, and builds up to 145 do not start.**
+
+## Round 177: Settings > General > iPhone Storage
+
+"-74.49 GB of Zero KB used", and no list of apps, since the first day. Two faults, both for want of an answer:
+
+- **The size of the flash.** iOS asks the registry, not a device: the service whose `BSD Name` is `disk0`, its `Size` (MobileGestalt's
+  `NANDSize`, CacheDelete, the software update). There was none. Now there is one, with what the flash says of itself, and the disk and
+  the container of the system volume below it (`iokit/Kernel/arm/B2LStorage.cpp`): properties only, nothing to open or to mount.
+  diskarbitrationd is started for media that can be taken out, and this is none.
+- **The size of each app.** `spaceattributiond` measures them, and was never started: launchd starts it only where the device tree's node
+  `filesystems` has `e-apfs`. The tree does not say it now either, because the key store, usermanagerd and mount read the same property
+  and would look for an encrypted volume with its keys; launchd asks through a call that nobody else makes, and that one is answered
+  (`patches/0116`). Until then every program that spoke to it (six) was told that the connection was invalid.
+
+What spaceattributiond, CacheDelete and containermanagerd know of a directory's size is **APFS's own sum of what is in it**, asked of the
+file system (`APFSIOC_DIR_STATS_OP`, 272 bytes); in iOS 27 none of them walks a tree any more. It was answered with zeroes. Apple's driver
+keeps the sums as files change; `rw_dir_stats` counts when it is asked: the tree is read 64 names at a time, with the volume let go of in
+between. A file of several names counts once, where its first is; a compressed one with the attributes that hold its bytes; one that
+shares its blocks with a clone counts whole in each place, and the part that is shared is said to be none, because nobody counts it.
+
+The log: `B2L STORAGE: disk0 of 127943 MB in the registry, with the system volume; the sizes of the apps are measured`, once at a start, and
+`B2L APFS: a directory's sum was asked, number N: ... names, ... KiB, counted in ... us; ... ms for them all` for the 1st, 10th, 100th, 1000th
+and each 10,000th. Boot-args: `b2l_disk0=0` (none of it), `b2l_app_sizes=0` (the disk, without spaceattributiond), `b2l_dir_sums=0` (zeroes
+again). Tests: `tests/test_apfs_rw.py`, case `sums`, and `broken`: the driver with a fault put in, which the case has to find;
+`tests/test_storage_registry.py`.
