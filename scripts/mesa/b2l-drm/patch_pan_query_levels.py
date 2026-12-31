@@ -8,6 +8,10 @@ Nothing in Panfrost lowers that query, since the GL extension for it is not
 offered on Bifrost, and bifrost_compile.c ends in unreachable(): undefined
 behaviour in a release build, in backboardd.
 
+Round 177: the number of a multisampled texture's samples (a kernel that resolves
+one asks for it) had the same end. Such a texture has one level, so the same word
+says the samples of one that has more than one.
+
 The texture's size already arrives as a system value whose fourth word is
 never used (three dimensions, or two and the layers): the view's levels go
 there, and the query reads them.
@@ -29,7 +33,7 @@ LOWER = (
      '                                            nir_tex_instr_dest_size(tex) -\n'
      '                                               (tex->is_array ? 1 : 0),\n'
      '                                            tex->is_array));\n',
-     '      if (tex->op == nir_texop_query_levels) {\n'
+     '      if (tex->op == nir_texop_query_levels || tex->op == nir_texop_texture_samples) {\n'
      '         /* ' + MARK + ', the fourth word of the 2D size */\n'
      '         sysval = PAN_SYSVAL(TEXTURE_SIZE,\n'
      '                             PAN_TXS_SYSVAL_ID(tex->texture_index, 2, false));\n'
@@ -48,7 +52,8 @@ LOWER = (
 UPLOAD = (
     ('   uniform->i[0] = u_minify(tex->texture->width0, tex->u.tex.first_level);\n',
      '   /* ' + MARK + ' (pan_nir_lower_sysvals.c) */\n'
-     '   uniform->i[3] = tex->u.tex.last_level - tex->u.tex.first_level + 1;\n'
+     '   uniform->i[3] = tex->texture->nr_samples > 1 ? tex->texture->nr_samples\n'
+     '                                                : tex->u.tex.last_level - tex->u.tex.first_level + 1;\n'
      '   uniform->i[0] = u_minify(tex->texture->width0, tex->u.tex.first_level);\n'),
 )
 

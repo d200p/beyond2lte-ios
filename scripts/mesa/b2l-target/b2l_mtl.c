@@ -4891,10 +4891,48 @@ whole_half_color(nir_builder *b, nir_intrinsic_instr *in, UNUSED void *data)
 	return true;
 }
 
+/*
+ * Round 177: how many SIMD groups there are in a threadgroup whose size only the dispatch says. Panfrost works it out from the size
+ * the shader declares, which is none here (QuartzCore's compute_apl_fast): of eight threads each, all but the last.
+ */
+static bool
+simd_groups(nir_builder *b, nir_intrinsic_instr *in, UNUSED void *data)
+{
+	if (in->intrinsic != nir_intrinsic_load_num_subgroups) {
+		return false;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	nir_def *size = nir_load_workgroup_size(b);
+	nir_def *threads = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)), nir_channel(b, size, 2));
+	nir_def_replace(&in->def, nir_ushr_imm(b, nir_iadd_imm(b, threads, 7), 3));
+	return true;
+}
+
+/* Round 177: the layer or the viewport a vertex function chooses. A pass has one of each here; where the GPU would write the place
+ * alone (IDVS) this number went over it. */
+static bool
+no_layer(UNUSED nir_builder *b, nir_intrinsic_instr *in, UNUSED void *data)
+{
+	const nir_variable *var = in->intrinsic == nir_intrinsic_store_deref ? nir_intrinsic_get_var(in, 0) : NULL;
+	if (var == NULL || var->data.mode != nir_var_shader_out ||
+	    (var->data.location != VARYING_SLOT_LAYER && var->data.location != VARYING_SLOT_VIEWPORT)) {
+		return false;
+	}
+	nir_instr_remove(&in->instr);
+	return true;
+}
+
 static void
 prepare_for_gallium(nir_shader *nir)
 {
+	if (nir->info.stage == MESA_SHADER_VERTEX && nir_shader_intrinsics_pass(nir, no_layer, nir_metadata_control_flow, NULL)) {
+		nir_remove_dead_derefs(nir);
+		nir_remove_dead_variables(nir, nir_var_shader_out, NULL);
+	}
 	chosen_textures(nir);
+	if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.workgroup_size_variable) {
+		nir_shader_intrinsics_pass(nir, simd_groups, nir_metadata_control_flow, NULL);
+	}
 	if (nir->info.stage == MESA_SHADER_FRAGMENT) {
 		nir_shader_intrinsics_pass(nir, whole_half_color, nir_metadata_control_flow, NULL);
 	}

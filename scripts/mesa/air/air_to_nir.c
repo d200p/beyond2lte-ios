@@ -3361,13 +3361,17 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (c->nir->info.stage == MESA_SHADER_VERTEX)
          return translate_vertex_attribute(c, node, param, t);
+      /* S10 port, round 177: a kernel has nothing that fetches attributes for it; it was given what no instruction wrote
+       * (VFX's skin_*, blend_* and deformer_*) */
+      if (c->nir->info.stage == MESA_SHADER_COMPUTE)
+         return air_error(c, "interface: a kernel with attributes of its own (stage_in)");
       if (!room_for_varying(c, *next_varying))
          return false;
       unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
       const char *name = md_key_str(node, "air.arg_name");
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
       var->data.driver_location = c->nir->num_inputs++;
-      if (md_key(node, "air.flat") >= 0)
+      if (md_key(node, "air.flat") >= 0 || !air_type_is_float(air_type_scalar(t)))   /* a whole number is never between two */
          var->data.interpolation = INTERP_MODE_FLAT;
       else if (md_key(node, "air.no_perspective") >= 0)
          var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
@@ -4802,6 +4806,9 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          nir_def *d = v->elems[i]->def;
          if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
             d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
+         /* S10 port, round 177: the layer, a ushort in Metal, is an int in NIR */
+         if (glsl_type_is_integer(c->outputs[i].var->type) && d->bit_size != glsl_get_bit_size(c->outputs[i].var->type))
+            d = nir_u2uN(&c->b, d, glsl_get_bit_size(c->outputs[i].var->type));
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }

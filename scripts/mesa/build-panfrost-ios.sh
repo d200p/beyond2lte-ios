@@ -128,6 +128,8 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_trim.py" "$src/src/gallium/drivers
 python3 "$repo/scripts/mesa/b2l-drm/patch_bi_unhandled.py" "$src/src/panfrost/compiler/bifrost_compile.c"
 # Metal's discard_fragment did nothing (boot 154): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_bi_demote.py" "$src/src/panfrost/compiler/bifrost_compile.c"
+python3 "$repo/scripts/mesa/b2l-drm/patch_bi_swizzle.py" "$src/src/panfrost/compiler/bi_lower_swizzle.c" \
+  "$src/src/panfrost/compiler/bi_opt_copy_prop.c"
 # A large shader's registers in a fraction of the time, the same ones (boot 156: 37 s for Core Animation's generic
 # shader), and which part of the compiler takes the time: see the scripts.
 python3 "$repo/scripts/mesa/b2l-drm/patch_bi_ra.py" "$src/src/panfrost/compiler/bi_ra.c"

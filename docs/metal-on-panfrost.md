@@ -2419,3 +2419,17 @@ cause was another one (boot 54).
 
 `tests/air/*.ll` have a line `; RESULT` now: the words a processor computes from the same module (`tests/test_air_results.py`). The Mesa workflow
 runs our translation with its memory (`air2nir --run`, `nir_run.h`) and says `air-check: NAME: RIGHT` or `WRONG`.
+
+**With the compiler's own assertions in** (a debug build on a computer, all the shaders at hand; the phone's build leaves them out, so each of these
+was a wrong instruction without a word):
+
+- *Halves and bytes from the wrong place* (`patch_bi_swizzle.py`, `tests/test_small_numbers.py`): one instruction of RenderBox's
+  `uber_resolve_fragment`, which joins the paths drawn for widgets and SwiftUI's shapes, had its bits written over by the place of its operand, and
+  so did Core Animation's general shader in one variant and VFX's denoisers; and a sum over the threads read a register that was none
+  (`compute_apl_fast`).
+- *The samples of a multisampled texture* had no answer (`msaa_imr_resolve_kernel`), as the levels had not (`patch_pan_query_levels.py`); *the SIMD groups
+  of a threadgroup* were counted from a size the shader does not declare (`simd_groups()`).
+- *A kernel with attributes* (`stage_in`: VFX's `skin_*`, `blend_*`, `deformer_*`) read what nothing had written. It is refused.
+- *The layer a vertex function chooses* is not written at all: a pass has one.
+- Left: eight histogram kernels of Metal Performance Shaders need a register more than an instruction word can name (`bi_pack.c`, "cannot read 3 and
+  write 2"). That is in Mesa's scheduler, and was there before.
