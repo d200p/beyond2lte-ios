@@ -16,10 +16,9 @@ there is not undone by going back a build. Not begun, on purpose; EFS is never w
 
 ## AirDrop
 
-With a Mac or an iPhone it uses AWDL, Apple's own direct link; neither this driver nor the BCM4375's firmware has it. iOS 27's `sharingd` can
-also use Wi-Fi Aware (NAN), which this firmware does know (`nan`, `nanp2p`, `nanrange`). So the way is there: Wi-Fi
-Aware in the driver, then the requests by which iOS drives it through Apple80211. It shares the radio with the
-joined network: a work of several rounds, each with tries on the phone.
+Studied in round 177: `airdrop.md`. It uses AWDL, Apple's own direct link, which this driver has not and the BCM4375's firmware very
+probably has not; iOS 27 asks over Wi-Fi Aware (NAN) too, which this firmware does know. That way is six to ten rounds, each with tries on the
+phone, and whether another iPhone answers AirDrop over it is not known.
 
 `awdl0` is there since round 171 and says that it is down (`docs/power.md`), so that iOS need not look for it every two seconds. It changes nothing in the above. Not on the phone yet.
 

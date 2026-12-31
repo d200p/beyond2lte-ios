@@ -5063,7 +5063,7 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         r = wifi_host_var(regions, info, d2h_mb, last, "mode 21", (*next)++, 262, "cap", NULL, 0, 2048,
             WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
         if (r) return r < 0 ? -1 : 0;
-        char caps[401];    /* the first 400 characters; boot 90: 512 bytes were too short for the answer */
+        char caps[601];    /* the first 600 characters; boot 90: 512 bytes were too short for the answer */
         unsigned cn = 0;
         int idsup = 0;
         for (unsigned k = 0; status == 0 && k < bytes && answer[k] && cn + 1 < sizeof(caps); k++)
@@ -5071,7 +5071,9 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         caps[cn] = 0;
         for (unsigned k = 0; k + 5 <= cn; k++)
             if (!memcmp(caps + k, "idsup", 5) && (k == 0 || caps[k - 1] == ' ')) idsup = 1;
-        wlog("mode 21: cap (status %d, %u bytes): %s\n", status, bytes, cn ? caps : "(none)");
+        /* Round 177: the kernel's log cuts a line at 255 characters, and the words at the end (Wi-Fi Aware's) were never seen. */
+        wlog("mode 21: cap (status %d, %u bytes): %.180s\n", status, bytes, cn ? caps : "(none)");
+        for (unsigned k = 180; k < cn; k += 180) wlog("mode 21: cap goes on: %.180s\n", caps + k);
         r = wifi_host_var(regions, info, d2h_mb, last, "mode 21", (*next)++, 262, "sup_wpa", NULL, 0, 32,
             WIFI_HOST_IOVAR_IN + 0x800u, &answer, &bytes, &status);
         if (r) return r < 0 ? -1 : 0;

@@ -557,7 +557,9 @@ static void iovar15(uint32_t value) {
         static const uint8_t zero[4];
         assert(mode >= 17 && length == 4 && !memcmp(input, zero, 4)); up17 = 1; answer = host13_fault != 11;
     } else if (cmd == 262 && !strcmp(input, "cap")) {
-        static const char cap[64] = "ap sta wme 802.11d 802.11h rm idsup sae";
+        static const char cap[256] = "ap sta wme 802.11d 802.11h rm idsup sae "
+            "word00 word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 "
+            "nan nanp2p nanrange";     /* round 177: longer than a line of the log */
         assert(mode >= 21 && length == 2048); data = cap; resp = sizeof(cap);
     } else if (cmd == 262 && !strcmp(input, "sup_wpa")) {
         static const uint32_t one = 1;
@@ -3060,7 +3062,8 @@ int main(void) {
     host13_fault = 0; firmware_mac_mode = 2;
     b2l_wifi_diag_start(); verify_quiet();
     assert(strstr(logs, "cleanup=verified") && !strstr(logs, "ModelNet") && !strstr(logs, "aa:bb"));
-    assert(strstr(logs, "mode 21: cap (status 0, 64 bytes): ap sta wme 802.11d 802.11h rm idsup sae\n"));
+    assert(strstr(logs, "mode 21: cap (status 0, 256 bytes): ap sta wme 802.11d 802.11h rm idsup sae word00 "));
+    assert(strstr(logs, "word19 \nB2L WIFI: mode 21: cap goes on: nan nanp2p nanrange\n"));
     assert(strstr(logs, "mode 21: in-firmware supplicant: listed (idsup); sup_wpa (status 0): 1\n"));
     assert(strstr(logs, "mode 20: second escan set: status 0\n"));
     assert(strstr(logs, "mode 21: active escan (probe requests where the CLM allows them) set: status 0\n"));

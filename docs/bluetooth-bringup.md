@@ -285,8 +285,7 @@ Bluetooth headphones, never heard until now. Test: `tests/test_bt_speed.py`.
   was up. It waits for the chip in its first start now (`userspace/b2l-bluetool.c`; `b2l_bt_hold=0` as before).
 - Low Energy scans reach the chip since round 149: 437 answers heard in the first four minutes of boot 159, never one before.
 
-AirDrop, with an iPhone or a Galaxy, needs Apple's own direct Wi-Fi link (AWDL): iOS says "AWDL is not supported", because this driver
-offers no such interface, and the S10's Wi-Fi firmware (18.41.117) has no command of that name. A piece of work of its own, uncertain.
+AirDrop needs a direct Wi-Fi link that this driver does not have: `airdrop.md`.
 
 To read: `the line at 750000 baud ...: THE CHIP FOLLOWS` twice, `waited N ms for the chip, once`, no `RESPAWN: /usr/sbin/bluetoothd`.
 
