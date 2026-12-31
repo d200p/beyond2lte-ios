@@ -23,15 +23,11 @@ joined network: a work of several rounds, each with tries on the phone.
 
 `awdl0` is there since round 171 and says that it is down (`docs/power.md`), so that iOS need not look for it every two seconds. It changes nothing in the above. Not on the phone yet.
 
-## A passcode, and the fingerprint
+## Files under the code, and the fingerprint
 
-`b2l_aks_core.c` answers what a phone without a passcode answers. Round 151 adds what was still refused and has an honest answer: the
-lock state of the user's bag, and the assertions that a bag not lock (it never does). The others stay refused: they ask for things that
-are not there (attestation by a secure element, a remote peer's keys).
-
-A passcode needs keys that are made from it, kept, compared, and counted when wrong; the locked state told to every process that asks; and
-`AppleCredentialManager`, which on an iPhone lives in the Secure Enclave. Without encrypted storage it would only guard the screen: whoever
-has the cable reads the disk. And a fault in it shuts the owner out until the recovery. A round by itself, if it is wanted for what it is.
+A code can be set since round 177 (`passcode.md`): it guards the screen, the cable's remote control and the keychain items written since. It is not on the phone
+yet. **The files are not encrypted**: that takes a key for each file and its class in the APFS driver, and AES on the way to the flash. A round by itself, and a
+data volume written anew.
 
 The fingerprint sensor is ultrasonic and belongs to TrustZone: its lines are not reachable from this kernel.
 

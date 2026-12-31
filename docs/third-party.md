@@ -98,3 +98,9 @@ the idea and the order of the steps, written anew. The NFC controller's address,
 device tree and Samsung's published kernel (GPL, nothing copied); the order of its first words is that of Samsung's public HAL
 (`android_hardware_samsung_nfc`, Apache-2.0, nothing copied). The headphone jack's and the amplifiers' protection's registers
 are facts from the same kernel; the protection program itself is the vendor's and is not here.
+
+Round 177, the unlock code (`docs/passcode.md`): no line of others is in it. The commands of AppleCredentialManager were read from iOS's own library and
+compared with TongHuaQWQ/MinimalAppleACM (BSD-2-Clause-Patent); how keybagd changes a code, that securityd deletes an item whose key is "damaged", and that
+SpringBoard may not take its unlock back, with Scion-Project's documents (MIT-0); UniXNU/AppleKeyStoreState (BSD-2-Clause-Patent) was read for the choice
+between it and an engine of our own. Argon2id, AES, the key wrap, HKDF and GCM are written from their standards (RFC 9106, FIPS 197, RFC 3394 and 5649,
+RFC 5869, SP 800-38D). The place of the chip's number is a fact from Samsung's published kernel (GPL, nothing copied).

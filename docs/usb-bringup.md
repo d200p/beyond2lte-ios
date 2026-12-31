@@ -153,6 +153,9 @@ the kernel carries an empty slot, and `scripts/attach-remote-key.py` writes 32 r
 owner's computer. `open KEY` comes first; after a wrong one nothing is looked at for two seconds. It is shut again when
 the port closes, the cable goes or the PC resets the link, and no finger and no key stays down then.
 
+**A phone that is locked with an unlock code** (round 177, `passcode.md`) gives no picture and takes no finger and no file, whoever has the key: the code
+first, on the phone or with `code CODE` (`-Code` asks for it, so that it stays out of the shell's history). The keys work, as they do in a hand.
+
 **Nothing of it is kept.** The commands are not in the log (a finger on the keyboard types passwords), only how many were
 done. A picture is copied from the surface the GPU last put on the panel (`b2l_fb_grab`), goes out between two pieces of
 the log, with its sum, and its memory is given back. With the display off there is none, and no finger; the keys work.

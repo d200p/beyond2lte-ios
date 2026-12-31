@@ -1,5 +1,8 @@
 # Volatile development KeyStore
 
+This is the key store of a phone **without** an unlock code, as it has been since build 0030. Since round 177 a code can be set: [passcode.md](passcode.md)
+says what is answered then. Without one these answers are the same to the byte.
+
 ## Scope
 
 Build 0029 reaches real launchd boot tasks, then keybagd requests recovery because
