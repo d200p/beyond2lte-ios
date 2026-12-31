@@ -146,6 +146,7 @@ python3 tests/test_two_taps.py
 python3 tests/test_island.py
 python3 tests/test_code_lock.py
 python3 tests/test_raise.py
+python3 tests/test_safe_start.py
 python3 tests/test_always_on.py
 python3 tests/test_gyro_frame.py
 python3 tests/test_dark.py

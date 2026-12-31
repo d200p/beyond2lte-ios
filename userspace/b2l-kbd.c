@@ -681,6 +681,7 @@ screen_install(const char *args)
 #include "b2l_video_answer.h"
 #include "b2l-code-lock.h"
 #include "b2l-raise.h"
+#include "b2l-safe-start.h"
 
 /* Does the kernel tell this program the model? The question MobileGestalt asks, through the IOKit locationd has loaded. */
 static int
@@ -764,6 +765,9 @@ b2l_kbd_start(void)
 	size_t size = sizeof(args) - 1;
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
 #endif
+		if (safe_start(args)) {
+			return;
+		}
 		if (boot_number(args, "b2l_gamut", 1) != 0) {
 			gamut_install();
 		}

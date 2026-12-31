@@ -120,8 +120,9 @@ static const char no_[] = "no", yes_[] = "yes";
 #define kCFBooleanFalse ((CFTypeRef)no_)
 static CFPropertyListRef stored; static int written, synced, let_go;
 static void where(CFStringRef k, CFStringRef a, CFStringRef u, CFStringRef h) { NEED((!k || !strcmp(k, "SBSupportLiftToWake")) && !strcmp(a, "com.apple.springboard") && !strcmp(u, "me") && !strcmp(h, "any")); }
-static CFPropertyListRef CFPreferencesCopyValue(CFStringRef k, CFStringRef a, CFStringRef u, CFStringRef h) { where(k, a, u, h); return stored; }
-static void CFPreferencesSetValue(CFStringRef k, CFPropertyListRef v, CFStringRef a, CFStringRef u, CFStringRef h) { where(k, a, u, h); stored = v; written++; }
+static bool up;  /* Foundation is ready: once the main queue runs, not while a library is loaded (boot 194) */
+static CFPropertyListRef CFPreferencesCopyValue(CFStringRef k, CFStringRef a, CFStringRef u, CFStringRef h) { NEED(up); where(k, a, u, h); return stored; }
+static void CFPreferencesSetValue(CFStringRef k, CFPropertyListRef v, CFStringRef a, CFStringRef u, CFStringRef h) { NEED(up); where(k, a, u, h); stored = v; written++; }
 static bool CFPreferencesSynchronize(CFStringRef a, CFStringRef u, CFStringRef h) { where(0, a, u, h); synced++; return true; }
 static void CFRelease(CFTypeRef o) { if (o == stored) let_go++; else ((id)(size_t)o)->kept--; }
 /* threads and the kernel */
@@ -130,7 +131,7 @@ static void pthread_setname_np(const char *n) { (void)n; }
 static int pthread_create(pthread_t *t, void *a, void *(*f)(void *), void *c) { *t = 1; (void)a; (void)c; threads++; thread_main = f; return 0; }
 static void pthread_detach(pthread_t t) { (void)t; }
 static dispatch_queue_t dispatch_get_main_queue(void) { return heap; }
-static void dispatch_async_f(dispatch_queue_t q, void *c, void (*f)(void *)) { NEED(q == heap && !c); queued++; f(0); }
+static void dispatch_async_f(dispatch_queue_t q, void *c, void (*f)(void *)) { NEED(q == heap && !c); queued++; up = true; f(0); up = false; }
 static int can = 1, deaf, told_kernel = -1, tells, reads;
 static int sysctlbyname(const char *n, void *o, size_t *os, void *v, size_t s)
 {
@@ -182,7 +183,7 @@ int main(void)
 	TAPS_ASK(void (*)(id, SEL, id), m, "setDelegate:")(m, "setDelegate:", &board);
 	NEED(TAPS_ASK(id (*)(id, SEL), m, "delegate")(m, "delegate") == &board);
 	ask(m, "startWakeGestureUpdates"); ask(m, "startWakeGestureUpdates"); NEED(told_kernel == 1 && tells == 2 && threads == 1 && !events);
-	thread_main(0); NEED(reads == 4 && queued == 2 && events == 2 && logged == 1 && from == m && lines == 2);
+	thread_main(0); NEED(reads == 4 && queued == 3 && events == 2 && logged == 1 && from == m && lines == 2);
 	NEED(seen.state == 1 && seen.type == 2 && seen.at > 12.34 && seen.at < 12.35 && heap[objects - 1].kept == 0);
 	NEED(!TAPS_ASK(bool (*)(id, SEL, bool, long long), m, "setNightStandWakeEnabled:withConfiguration:")(m, "setNightStandWakeEnabled:withConfiguration:", true, 1));
 	TAPS_ASK(void (*)(id, SEL, long long), m, "setBacklightState:")(m, "setBacklightState:", 1);
@@ -219,7 +220,7 @@ BROKEN = [
         ("(!dark || now_ms", "(now_ms"), ("v[1] <= -65536 * 32 / 100 && ", ""), (" && v[2] < 65536 * 3 / 10", ""), ("v[0] < 65536 * 7 / 10 && ", ""), ("v[0] > -65536 * 7 / 10 && ", ""),
         ("held ? r->poses + 1 : 0", "r->poses + held"), ("#define B2L_RAISE_POSES         2u", "#define B2L_RAISE_POSES         1u"), ("\tif (kind == 0) {\n\t\treturn true;\n\t}\n", "")]),
     (WHAT, "b2l-raise.h", USER, [('(!board && strcmp(getprogname(), "Preferences") != 0) || ', ""), (" || !raise_can()) {", ") {"), ("\t\t(void)raise_want(0);            /*", "\t\t/*"),
-        ("\t\traise_off_at_first();\n", ""), ("\tif (is != NULL) {\n\t\tCFRelease(is);\n\t\treturn;\n\t}\n", ""), ("\t(void)CFPreferencesSynchronize(", "\tif (0) CFPreferencesSynchronize("),
+        ("\t\tdispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first);\n", ""), ("dispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first)", "raise_off_at_first(NULL)"), ("\tif (is != NULL) {\n\t\tCFRelease(is);\n\t\treturn;\n\t}\n", ""), ("\t(void)CFPreferencesSynchronize(", "\tif (0) CFPreferencesSynchronize("),
         ("\t\tmethod_setImplementation(shared, (IMP)raise_shared);\n", ""), ("!raise_thread && ", ""), ("errno == EINTR", "false"), ("!raise_on || raise_delegate", "raise_delegate"),
         (" || raise_delegate == NULL", ""), ("\tif (raise_on) {\n\t\treturn;\n\t}\n", ""), ("\t\traise_want(0);\n", ""), ("\tCFRelease((CFTypeRef)event);\n", ""), ("said < RAISE_LINES", "true"),
         ("room == NULL ? NULL :", "room == (id)1 ? NULL :"), ("init, 1, 2, 0,", "init, 2, 2, 0,"), ("(double)now_ns() / 1e9", "(double)now_ns()"), ("strcmp(has, types) == 0 ? m", "types ? m"),

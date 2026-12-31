@@ -213,12 +213,14 @@ raise_make_manager(Class apple)
 	return class_createInstance(c, 0);      /* (not CoreMotion's init: it looks for the coprocessor) */
 }
 
-/* the switch nobody has touched is off */
+/* The switch nobody has touched is off. On the main queue: this library starts before Foundation does, and a preference that is
+ * written then needs a string of Foundation's, which calls itself for ever (boot 194). */
 static void
-raise_off_at_first(void)
+raise_off_at_first(void *unused)
 {
 	const CFPropertyListRef is = CFPreferencesCopyValue(RAISE_KEY, RAISE_APP, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
+	(void)unused;
 	if (is != NULL) {
 		CFRelease(is);
 		return;
@@ -255,7 +257,7 @@ raise_install(void)
 			console_line("B2L SB RAISE: CoreMotion's manager is not as known: no raise to wake\n");
 			return;
 		}
-		raise_off_at_first();
+		dispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first);
 		method_setImplementation(shared, (IMP)raise_shared);
 	}
 	if (can != NULL) {

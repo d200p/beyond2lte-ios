@@ -19,6 +19,9 @@
  * changes it on the running phone, for the eye to judge).
  * kern.b2l_raise: raise to wake (bsd/dev/b2l_shub.c, userspace/b2l-raise.h). Written 1 while the switch in Settings is on; a read
  * waits until the phone is raised with its display off. kern.b2l_raise_can, for Settings too: is there a sensor hub that tells it?
+ *
+ * kern.b2l_home_start: a SpringBoard writes 1 as it starts and is told how many started before it that never wrote 0, which it does half a
+ * minute later (userspace/b2l-safe-start.h).
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -90,6 +93,36 @@ sysctl_side_key SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, b2l_side_key, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_side_key, "I",
     "SpringBoard's side button");
+
+static int home_starts;                         /* one SpringBoard at a time: nobody else writes it */
+
+static int
+sysctl_home_start SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const int before = home_starts;
+	int starts = 0;
+	int error;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, &before, sizeof(before));
+	}
+	if (!from_springboard()) {
+		return EPERM;
+	}
+	error = SYSCTL_IN(req, &starts, sizeof(starts));
+	if (error != 0) {
+		return error;
+	}
+	if (starts != 0 && starts != 1) {
+		return EINVAL;
+	}
+	home_starts = starts == 0 ? 0 : before < 1000 ? before + 1 : before;
+	return starts == 0 ? 0 : SYSCTL_OUT(req, &before, sizeof(before));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_home_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, sysctl_home_start, "I",
+    "SpringBoards that started and never said that it went well");
 
 static int
 sysctl_low_power SYSCTL_HANDLER_ARGS
