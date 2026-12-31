@@ -9,16 +9,30 @@
  * before anything of iOS's can be put on top (docs/nfc.md). Nothing is ever written that the chip keeps: no program, no
  * radio setting.
  *
- * b2l_nfc=0: the chip and its pins are left alone. b2l_nfc=2: asked at every start.
+ * Round 177: /dev/hakios-nfc, the same wires for the one program that reads tags, iOS's nfcd (userspace/nfc27, whose nfc_dev.h says
+ * what the device does). The chip is on from the program's POWER until it lets go of it, ends or falls; at any other time it is off.
+ *
+ * b2l_nfc=0: the chip and its pins are left alone. 1, or nothing said: as above, without the device. b2l_nfc=2: asked at every start.
+ * b2l_nfc=3: the device, and nfcd reads tags for the apps that ask. b2l_nfc=4: and in the background, as an iPhone does while it is lit.
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
+#include <sys/param.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/ioccom.h>
+#include <sys/proc.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <mach/thread_act.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -30,7 +44,9 @@ extern void delay(int usec);
 extern void b2l_diag_record(const char *format, ...) __printflike(1, 2);
 extern void b2l_pins_rmw(volatile uint32_t *reg, uint32_t mask, uint32_t value);        /* b2l_shub.c */
 extern int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v);         /* B2LMali.cpp: func 0 reads, 1 writes; 0 is done */
+extern vnode_t proc_getexecutablevnode(proc_t p);
 void b2l_nfc_init(void);
+int b2l_nfc_reads(void);
 
 #define MARK_PATH               "/usr/local/lib/.b2l-nfc"
 #define AFTER_MS                90000u          /* the hub, the Wi-Fi and the codec have started by then */
@@ -107,6 +123,11 @@ static uint8_t l22_was;
 static uint32_t clkout_was, own_was[4];
 static bool powered, clocked;
 static int nap_event;
+/* one at a time on these wires: the look, the heart rate sensor's rest and the device */
+static LCK_GRP_DECLARE(nfc_group, "b2l-nfc");
+static LCK_MTX_DECLARE(lock, &nfc_group);
+static uint32_t level = 1;
+static bool taken, reading, noded;      /* the device is open; the chip is on for it; there is a device */
 static uint32_t address = B2L_NFC_ADDRESS;
 
 static inline uint32_t
@@ -271,6 +292,21 @@ message(const uint8_t *out, uint8_t *in, unsigned n)
 static bool send(__unused void *ctx, const uint8_t *d, unsigned n) { return message(d, NULL, n); }
 static bool receive(__unused void *ctx, uint8_t *d, unsigned n) { return message(NULL, d, n); }
 
+/* The device is somebody's while the chip is on for it: what else wants the wires waits its turn, ten minutes at most. */
+static bool
+wires_free(void)
+{
+	for (unsigned i = 0; i < 120; i++) {
+		lck_mtx_lock(&lock);
+		if (!reading) {
+			return true;
+		}
+		lck_mtx_unlock(&lock);
+		nap(NULL, 5000);
+	}
+	return false;
+}
+
 static void
 look(void)
 {
@@ -335,16 +371,211 @@ nfc_thread(__unused void *arg, __unused wait_result_t wait)
 {
 	nap(NULL, AFTER_MS);
 	if (look_owed && b2l_try_begin(MARK_PATH)) {
-		look();
+		if (wires_free()) {
+			look();
+			lck_mtx_unlock(&lock);
+		}
 		b2l_try_end(MARK_PATH);
 	}
 	uint32_t how = 2;
 	PE_parse_boot_argn("b2l_idle_chips", &how, sizeof(how));
-	if (how >= 2) {
+	if (how >= 2 && wires_free()) {
 		heart_rest();
+		lck_mtx_unlock(&lock);
 	}
 	thread_terminate(current_thread());
 	/* NOTREACHED */
+}
+
+/* ---- /dev/hakios-nfc: userspace/nfc27/nfc_dev.h says what each of these is ---- */
+
+#define NFC_HOW                 _IOR('N', 1, uint32_t)
+#define NFC_POWER               _IOW('N', 2, uint32_t)
+#define NFC_WAIT                _IOWR('N', 3, uint32_t)
+#define NFC_SAY                 _IOW('N', 4, char[120])
+#define READER                  "/usr/libexec/nfcd"
+#define SAY_MOST                80u             /* lines of the program's in a start */
+
+static uint8_t packet[B2L_NFC_MOST];            /* the lock's */
+static uint32_t quiet_ms, lines_said;
+
+/* with the lock: the chip on, or everything off as it was found */
+static int
+reader(bool on)
+{
+	if (on == reading) {
+		return 0;
+	}
+	if (on) {
+		enable(NULL, false);
+		wake(NULL, false);
+		if (!power(NULL, true)) {
+			(void)power(NULL, false);
+			return ENXIO;
+		}
+		nap(NULL, B2L_NFC_OFF_MS);
+		enable(NULL, true);
+		nap(NULL, B2L_NFC_BOOT_MS);
+		wake(NULL, true);
+		nap(NULL, B2L_NFC_WAKE_MS);
+		quiet_ms = 0;
+	} else {
+		wake(NULL, false);
+		enable(NULL, false);
+		(void)power(NULL, false);
+	}
+	reading = on;
+	return 0;
+}
+
+static int
+node_open(__unused dev_t dev, __unused int flags, __unused int kind, struct proc *p)
+{
+	char path[sizeof(READER) + 8];
+	int length = sizeof(path), e = EPERM;
+	const vnode_t program = proc_getexecutablevnode(p);
+
+	if (program != NULLVP) {
+		if (vn_getpath(program, path, &length) == 0 && strncmp(path, READER, sizeof(READER)) == 0) {
+			e = 0;
+		}
+		vnode_put(program);
+	}
+	if (e == 0) {
+		lck_mtx_lock(&lock);
+		e = taken ? EBUSY : 0;
+		taken = true;
+		lck_mtx_unlock(&lock);
+	}
+	return e;
+}
+
+static int
+node_close(__unused dev_t dev, __unused int flags, __unused int kind, __unused struct proc *p)
+{
+	lck_mtx_lock(&lock);
+	(void)reader(false);
+	taken = false;
+	lck_mtx_unlock(&lock);
+	return 0;
+}
+
+static int
+node_read(__unused dev_t dev, struct uio *uio, __unused int flags)
+{
+	int e = 0;
+
+	if (uio_resid(uio) < (user_ssize_t)sizeof(packet)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&lock);
+	if (!reading) {
+		e = ENXIO;
+	} else if (!asks(NULL)) {
+		e = EAGAIN;
+	} else if (!receive(NULL, packet, 3) || (packet[2] != 0 && !receive(NULL, packet + 3, packet[2]))) {
+		e = EIO;
+	} else {
+		quiet_ms = 0;
+		e = uiomove((caddr_t)packet, 3 + packet[2], uio);
+	}
+	lck_mtx_unlock(&lock);
+	return e;
+}
+
+static int
+node_write(__unused dev_t dev, struct uio *uio, __unused int flags)
+{
+	const user_ssize_t n = uio_resid(uio);
+	int e;
+
+	if (n < 3 || n > (user_ssize_t)sizeof(packet)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&lock);
+	e = reading ? uiomove((caddr_t)packet, (int)n, uio) : ENXIO;
+	if (e == 0 && n != 3 + packet[2]) {
+		e = EINVAL;
+	}
+	if (e == 0 && !send(NULL, packet, (unsigned)n)) {
+		/* it slept: the second one is heard, as in b2l_nfc_ask() */
+		nap(NULL, B2L_NFC_WAKE_MS);
+		e = send(NULL, packet, (unsigned)n) ? 0 : EIO;
+	}
+	quiet_ms = 0;
+	lck_mtx_unlock(&lock);
+	return e;
+}
+
+/* Until the chip has something to say: looked at every 2 ms while it is being spoken to, every 10 when it only waits for a tag. */
+static int
+node_wait(uint32_t *ms)
+{
+	const uint32_t most = *ms > 1000 ? 1000 : *ms;
+
+	*ms = 0;
+	for (uint32_t waited = 0;;) {
+		if (!reading) {
+			return ENXIO;
+		}
+		if (asks(NULL)) {
+			*ms = 1;
+			return 0;
+		}
+		if (waited >= most) {
+			return 0;
+		}
+		uint32_t step = quiet_ms < 40 ? 2 : 10;
+
+		step = step > most - waited ? most - waited : step;
+		assert_wait_timeout((event_t)&nap_event, THREAD_ABORTSAFE, step, NSEC_PER_MSEC);
+		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {
+			return EINTR;
+		}
+		waited += step;
+		quiet_ms = quiet_ms < 40 ? quiet_ms + step : quiet_ms;
+	}
+}
+
+static int
+node_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flags, __unused struct proc *p)
+{
+	int e = 0;
+
+	if (cmd == NFC_HOW) {
+		*(uint32_t *)(void *)data = level;
+	} else if (cmd == NFC_POWER) {
+		lck_mtx_lock(&lock);
+		e = reader(*(uint32_t *)(void *)data != 0);
+		lck_mtx_unlock(&lock);
+	} else if (cmd == NFC_WAIT) {
+		e = node_wait((uint32_t *)(void *)data);
+	} else if (cmd == NFC_SAY) {
+		data[119] = 0;
+		for (unsigned i = 0; data[i] != 0; i++) {
+			data[i] = data[i] < 0x20 || data[i] > 0x7e ? '?' : data[i];
+		}
+		if (lines_said < SAY_MOST) {
+			lines_said++;
+			b2l_diag_record("B2L NFC: %s\n", data);
+		}
+	} else {
+		e = ENOTTY;
+	}
+	return e;
+}
+
+static const struct cdevsw nfc_cdevsw = {
+	.d_open = node_open, .d_close = node_close, .d_read = node_read, .d_write = node_write, .d_ioctl = node_ioctl, .d_stop = eno_stop,
+	.d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc, .d_type = 0,
+};
+
+/* Is nfcd to be given the library that reads tags? (b2l_userspace_seed.h) */
+int
+b2l_nfc_reads(void)
+{
+	return noded;
 }
 
 void
@@ -352,10 +583,9 @@ b2l_nfc_init(void)
 {
 	thread_t thread;
 	uint8_t supply = 0;
-	int on = 1;
 
-	PE_parse_boot_argn("b2l_nfc", &on, sizeof(on));
-	gpio = on == 0 ? 0 : ml_io_map(GPIO_PERIC1_PA, 0x1000);
+	PE_parse_boot_argn("b2l_nfc", &level, sizeof(level));
+	gpio = level == 0 ? 0 : ml_io_map(GPIO_PERIC1_PA, 0x1000);
 	if (gpio == 0) {
 		return;
 	}
@@ -371,13 +601,22 @@ b2l_nfc_init(void)
 		(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &supply);
 	}
 	/* asked once by each build: b2l_try_done reads the disk, there by now (as everything b2l_hakios_dev.h makes) */
-	look_owed = on == 2 || !b2l_try_done(MARK_PATH);
+	look_owed = level == 2 || !b2l_try_done(MARK_PATH);
 	pmu = ml_io_map(PMU_PA, 0x1000);
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	cmu = ml_io_map(CMU_PERIC1_PA, 0x4000);
 	sysreg = ml_io_map(SYSREG_PERIC1_PA, 0x1000);
 	bus = ml_io_map(BUS_PA, 0x1000);
-	if (pmu != 0 && alive != 0 && cmu != 0 && sysreg != 0 && bus != 0 && kernel_thread_start(nfc_thread, NULL, &thread) == KERN_SUCCESS) {
+	if (pmu == 0 || alive == 0 || cmu == 0 || sysreg == 0 || bus == 0) {
+		return;
+	}
+	if (level >= 3 && known && L22_MV(supply) == 1800) {
+		const int major = cdevsw_add(-1, &nfc_cdevsw);
+
+		noded = major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-nfc") != NULL;
+		printf("B2L NFC: /dev/hakios-nfc for nfcd %s\n", noded ? "made" : "NOT made");
+	}
+	if (kernel_thread_start(nfc_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }

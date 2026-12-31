@@ -5,6 +5,9 @@
 The whole driver, its registers in the place of the real ones: a made-up PMIC, clocks, pins, I2C controller and chip. The
 chip speaks NCI 2.0 or 1.1, sleeps through the first message, says nothing, refuses, answers nonsense, is not there. After
 each of them it must be off and everything as it was found. Then the driver broken on purpose, each time caught.
+
+Round 177: and /dev/hakios-nfc, for nfcd alone, one at a time: the chip on between POWER 1 and POWER 0, a close or an end; one message a
+read and a write; the waits; the look and the heart rate sensor never on the wires while the chip is on for the device.
 """
 from pathlib import Path
 import re, subprocess, tempfile
@@ -21,6 +24,37 @@ typedef uintptr_t vm_offset_t; typedef size_t vm_size_t; typedef void *thread_t;
 #undef __unused
 #define __unused __attribute__((unused))
 #define KERN_SUCCESS 0
+#define _IOR(g, n, t) (0x40000000ul | sizeof(t) << 16 | (g) << 8 | (n))
+#define _IOW(g, n, t) (0x80000000ul | sizeof(t) << 16 | (g) << 8 | (n))
+#define _IOWR(g, n, t) (0xc0000000ul | sizeof(t) << 16 | (g) << 8 | (n))
+enum { EPERM = 1, EINTR = 4, EIO = 5, ENXIO = 6, EBUSY = 16, EINVAL = 22, ENOTTY = 25, EAGAIN = 35 };
+typedef unsigned long u_long; typedef char *caddr_t; typedef int dev_t; typedef long long user_ssize_t;
+struct proc { const char *path; }; typedef struct proc *proc_t; typedef struct proc *vnode_t;
+#define NULLVP ((vnode_t)0)
+static int vnodes;
+static vnode_t proc_getexecutablevnode(proc_t p) { if (p->path == NULL) return NULLVP; vnodes++; return p; }
+static int vn_getpath(vnode_t v, char *path, int *length) { if ((int)strlen(v->path) >= *length) return 28; strcpy(path, v->path); return 0; }
+static int vnode_put(vnode_t v) { (void)v; vnodes--; return 0; }
+struct uio { uint8_t *d; user_ssize_t left; bool out; };
+static user_ssize_t uio_resid(struct uio *u) { return u->left; }
+static int uiomove(caddr_t k, int n, struct uio *u) { assert(n <= u->left); if (u->out) memcpy(k, u->d, (size_t)n); else memcpy(u->d, k, (size_t)n); u->d += n; u->left -= n; return 0; }
+struct cdevsw { int (*d_open)(dev_t, int, int, struct proc *); int (*d_close)(dev_t, int, int, struct proc *); int (*d_read)(dev_t, struct uio *, int);
+	int (*d_write)(dev_t, struct uio *, int); int (*d_ioctl)(dev_t, u_long, caddr_t, int, struct proc *);
+	int d_stop, d_reset; void *d_ttys; int d_select, d_mmap, d_strategy, d_reserved_1, d_reserved_2, d_type; };
+enum { eno_stop, eno_reset, eno_select, eno_mmap, eno_strat, eno_getc, eno_putc, DEVFS_CHAR, UID_ROOT, GID_WHEEL };
+#define makedev(a, b) (a)
+static const struct cdevsw *node_; static int cdevsw_add(int at, const struct cdevsw *c) { assert(at == -1 && node_ == NULL); node_ = c; return 9; }
+static void *devfs_make_node(dev_t d, int k, int u, int g, int mode, const char *name) { (void)k, (void)u, (void)g; assert(d == 9 && mode == 0666 && strcmp(name, "hakios-nfc") == 0); return &node_; }
+/* one lock */
+static int locked;
+#define LCK_GRP_DECLARE(a, b) int a
+#define LCK_MTX_DECLARE(a, b) int a
+static void lck_mtx_lock(int *l) { (void)l; assert(!locked); locked = 1; }
+static void lck_mtx_unlock(int *l) { (void)l; assert(locked); locked = 0; }
+enum { THREAD_ABORTSAFE, THREAD_INTERRUPTED = 7 }; enum { NSEC_PER_MSEC = 1000000 };
+#define THREAD_CONTINUE_NULL 0
+static uint64_t block_us; static unsigned blocks; static bool killed;
+static void assert_wait_timeout(void *e, int how, unsigned ms, int scale) { (void)e; assert(how == THREAD_ABORTSAFE && scale == NSEC_PER_MSEC && ms > 0); block_us = ms * 1000ull; }
 extern const char *scene;
 #define SCENE(s) (strcmp(scene, s) == 0)
 static int arg_nfc = -1;
@@ -55,7 +89,7 @@ static void chip_hears(const uint8_t *d, unsigned n)
 		assert(n == 4 && d[0] == 0x20 && d[2] == 1 && d[3] == 1);
 		if (SCENE("refuses")) { chip_says((const uint8_t[]){ 0x40, 0, 1, 3 }, 4); return; }
 		if (SCENE("nonsense")) { chip_says((const uint8_t[]){ 0xff, 0xff, 0xff, 0xff }, 4); return; }
-		if (SCENE("nci1")) { chip_says((const uint8_t[]){ 0x40, 0, 3, 0, 0x11, 1 }, 6); return; }
+		if (SCENE("nci1") || node_ != NULL) { chip_says((const uint8_t[]){ 0x40, 0, 3, 0, 0x11, 1 }, 6); return; }
 		if (SCENE("notice first")) { chip_says((const uint8_t[]){ 0x6f, 1, 1, 9 }, 4); chip_says((const uint8_t[]){ 0x40, 0, 3, 0, 0x10, 1 }, 6); return; }
 		chip_says((const uint8_t[]){ 0x40, 0, 1, 0 }, 4);
 		if (SCENE("half")) return;
@@ -63,7 +97,7 @@ static void chip_hears(const uint8_t *d, unsigned n)
 		return;
 	}
 	assert(d[1] == 1);
-	if (SCENE("nci1") || SCENE("notice first")) {
+	if (SCENE("nci1") || SCENE("notice first") || node_ != NULL) {
 		assert(n == 3 && d[2] == 0);
 		chip_says((const uint8_t[]){ 0x40, 1, 20, 0, 0x02, 0x0e, 0x02, 0, 3, 0x80, 0x81, 0x82, 1, 0xff, 1, 0xff, 0xff, 0, 0x75, 0x71, 0x04, 0x13, 0x05 }, 23);
 		return;
@@ -162,7 +196,9 @@ static void wr(vm_offset_t b, uint32_t off, uint32_t v)
 	}
 }
 static void delay(int t) { us += (unsigned)t; }
-static void nap(void *ctx, unsigned ms) { (void)ctx; us += ms * 1000ull; }
+static int thread_block(int c) { (void)c; assert(!locked); us += block_us; blocks++; return killed ? THREAD_INTERRUPTED : 0; }
+static void (*while_napping)(void);
+static void nap(void *ctx, unsigned ms) { (void)ctx; us += ms * 1000ull; if (ms == 5000 && while_napping != NULL) while_napping(); }
 /* the mark on the disk */
 static char mark_; static bool mark_no;
 static bool b2l_try_begin(const char *p) { assert(strcmp(p, "/usr/local/lib/.b2l-nfc") == 0); if (mark_no) return false; mark_ = 'S'; return true; }
@@ -177,6 +213,52 @@ static void thread_deallocate(thread_t t) { (void)t; }
 MAIN = r'''
 #undef printf
 const char *scene;
+static struct proc nfcd = { "/usr/libexec/nfcd" }, app = { "/var/containers/x/nfcd" }, like = { "/usr/libexec/nfcd2" }, nobody = { NULL };
+static int tell(unsigned long what, uint32_t *v) { return node_->d_ioctl(9, what, (caddr_t)v, 0, &nfcd); }
+#define HOW _IOR('N', 1, uint32_t)
+#define POWER _IOW('N', 2, uint32_t)
+#define WAIT _IOWR('N', 3, uint32_t)
+static int hear(uint8_t *d, int n) { struct uio u = { d, n, false }; const int e = node_->d_read(9, &u, 0); return e != 0 ? -e : (int)(n - u.left); }
+static int say(const uint8_t *d, int n) { struct uio u = { (uint8_t *)(uintptr_t)d, n, true }; return node_->d_write(9, &u, 0); }
+static void talk(void)
+{
+	static const uint8_t reset[] = { 0x20, 0, 1, 1 }, init[] = { 0x20, 1, 0 };
+	uint8_t d[258]; uint32_t v = 1;
+	assert(hear(d, 258) == -ENXIO && say(reset, 4) == ENXIO && !on_);
+	v = 100; assert(tell(WAIT, &v) == ENXIO);
+	v = 1; assert(tell(POWER, &v) == 0 && on_ && clock_on() && tell(POWER, &v) == 0 && on_);
+	assert(hear(d, 258) == -EAGAIN && hear(d, 257) == -EINVAL && say(reset, 2) == EINVAL && say(reset, 3) == EINVAL);
+	assert(orders == 0);
+	/* nothing to say: the whole wait, at 2 ms and then at 10; a second at most; a program that ends is let go */
+	uint64_t t = us; v = 100; blocks = 0; assert(tell(WAIT, &v) == 0 && v == 0 && us - t >= 100000 && us - t < 102000 && blocks <= 28 && blocks >= 24);
+	t = us; v = 100000; assert(tell(WAIT, &v) == 0 && v == 0 && us - t < 1010000);
+	v = 50; killed = true; assert(tell(WAIT, &v) == EINTR); killed = false;
+	assert(say(reset, 4) == 0 && orders == 1);
+	t = us; v = 500; assert(tell(WAIT, &v) == 0 && v == 1 && us - t < 8000);
+	assert(hear(d, 258) == 6 && d[0] == 0x40 && d[4] == 0x11 && hear(d, 258) == -EAGAIN);
+	assert(say(init, 3) == 0); v = 500; assert(tell(WAIT, &v) == 0 && v == 1 && hear(d, 258) == 23 && d[22] == 0x05);
+	/* the word of the program's in the log: what cannot be printed is not */
+	char s[120] = "hello\n\x01there"; assert(node_->d_ioctl(9, _IOW('N', 4, char[120]), s, 0, &nfcd) == 0 && logged("B2L NFC: hello??there"));
+	assert(node_->d_ioctl(9, 7, s, 0, &nfcd) == ENOTTY);
+}
+static void let_go(void) { assert(on_); assert(node_->d_close(9, 0, 0, &nfcd) == 0 && !on_); while_napping = NULL; }
+static void device(uint32_t level_)
+{
+	uint32_t v = 0;
+	assert(node_ != NULL && b2l_nfc_reads());
+	assert(node_->d_open(9, 0, 0, &app) == EPERM && node_->d_open(9, 0, 0, &like) == EPERM && node_->d_open(9, 0, 0, &nobody) == EPERM);
+	assert(node_->d_open(9, 0, 0, &nfcd) == 0 && node_->d_open(9, 0, 0, &nfcd) == EBUSY && vnodes == 0 && !on_);
+	assert(tell(HOW, &v) == 0 && v == level_);
+	const uint32_t clk = clkout;
+	talk();
+	/* it ends, falls, or is done: off, and all as it was found; and whoever comes next finds it so */
+	if (level_ == 3) { v = 0; assert(tell(POWER, &v) == 0 && !on_ && clkout == clk && tell(POWER, &v) == 0); }
+	assert(node_->d_close(9, 0, 0, &nfcd) == 0 && !on_ && clkout == clk && gpp6[1] == 1u << 2 && l22 == 0xec);
+	assert(node_->d_open(9, 0, 0, &nfcd) == 0); v = 1; assert(tell(POWER, &v) == 0 && on_);
+	/* a minute and a half later, while a tag is waited for: the others keep off the wires until it is over */
+	while_napping = SCENE("reads long") ? NULL : let_go;
+	orders = 0;
+}
 int main(int n, char **v)
 {
 	scene = n > 1 ? v[1] : "nci2";
@@ -189,15 +271,28 @@ int main(int n, char **v)
 	if (SCENE("done, again")) arg_nfc = 2;
 	if (SCENE("fell twice")) mark_no = true;
 	if (SCENE("left on")) { gpp6[0] = 0x1122; l22 = 0xec; }
+	if (SCENE("reads") || SCENE("reads long")) arg_nfc = 3;
+	if (SCENE("reads behind")) arg_nfc = 4;
+	if (SCENE("reads, no pmic")) { arg_nfc = 3; pmic_dead = true; }
 	us = 1000000; on_ = SCENE("left on");
 	b2l_nfc_init();
 	const uint8_t l22_first = l22;
 	/* its supply on, as the stock leaves it, but not at another voltage, and not when nobody may touch it */
-	assert(l22 == (SCENE("wrong volts") ? 0x20 : SCENE("no pmic") || SCENE("not asked for") ? 0x2c : 0xec));
+	assert(l22 == (SCENE("wrong volts") ? 0x20 : pmic_dead || SCENE("not asked for") ? 0x2c : 0xec));
+	assert((node_ != NULL) == (arg_nfc >= 3 && !pmic_dead) && b2l_nfc_reads() == (node_ != NULL));
+	if (SCENE("reads, no pmic")) { assert(!on_); goto end; }
 	if (SCENE("not asked for")) { assert(thread_ == NULL && begun_pins == 0 && lines == 0); goto end; }
 	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && logged("switched off (its pins were gpp6 CON"));      /* held off, whatever comes next */
 	assert(thread_ != NULL);
+	if (node_ != NULL) device((uint32_t)arg_nfc);
 	thread_(NULL, 0);
+	assert(!locked);
+	if (SCENE("reads long")) {
+		/* ten minutes, twice; then neither: the chip is still the device's, untouched */
+		assert(on_ && orders == 0 && heart_asked == 0 && us > 1290000000ull && us < 1300000000ull);
+		assert(node_->d_close(9, 0, 0, &nfcd) == 0 && !on_ && clkout == 0x0d01); goto end;
+	}
+	if (SCENE("reads") || SCENE("reads behind")) { assert(while_napping == NULL && orders == 2 && heart_mode == 0x80 && logged("NCI 1.1")); goto end; }
 	/* the heart sensor, at each start: shut down; one that is not it is asked its name and no more; without the supply nobody is asked */
 	if (SCENE("no pmic") || SCENE("wrong volts")) assert(!heart_asked && heart_mode == 3);
 	else if (SCENE("other heart")) assert(heart_asked == 1 && heart_mode == 3 && logged("not the chip this is for"));
@@ -228,7 +323,7 @@ end:
 }
 '''
 SCENES = ('nci2', 'nci1', 'sleeps first', 'notice first', 'silent', 'half', 'refuses', 'init refused', 'nonsense', 'absent', 'no pmic', 'wrong volts',
-          'not asked for', 'done', 'done, again', 'fell twice', 'left on', 'no heart', 'other heart')
+          'not asked for', 'done', 'done, again', 'fell twice', 'left on', 'no heart', 'other heart', 'reads', 'reads behind', 'reads long', 'reads, no pmic')
 mali = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LMali.cpp').read_text()
 MAY = (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_touch_power.h').read_text() + (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_idle_chips.h').read_text() + (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_card_power.h').read_text() + ''.join(re.findall(r'^#define B2L_PMIC_L(?:18|22)\w+ .*\n', mali, re.M)) + mali[mali.index('static bool\nb2l_pmic_may_write('):mali.index('extern "C" int\nb2l_pmic_rw(')]
 driver, header = (DEV / 'b2l_nfc.c').read_text(), (DEV / 'b2l_nfc.h').read_text()
@@ -266,9 +361,18 @@ BROKEN = (
     ('no second try', 'h', '		if (!w->send(w->ctx, order, n)) {\n			return B2L_NFC_NOT_SENT;\n		}\n', '		return B2L_NFC_NOT_SENT;\n', 'sleeps first'),
     ('no patience', 'h', '#define B2L_NFC_BOOT_MS         20u', '#define B2L_NFC_BOOT_MS         1u', 'nci2'),
     ('the supply is not looked at', 'c', 'if (L22_MV(l22_was) != 1800)', 'if (false)', 'wrong volts'),
-    ('asked at every start', 'c', 'look_owed = on == 2 || !b2l_try_done(MARK_PATH);', 'look_owed = true;', 'done'),
+    ('asked at every start', 'c', 'look_owed = level == 2 || !b2l_try_done(MARK_PATH);', 'look_owed = true;', 'done'),
     ('the heart sensor told whoever it is', 'c', 'if (name == HEART_NAME && ', 'if (', 'other heart'),
     ('its clocks left on after the heart sensor', 'c', '	bus_close();\n	address = B2L_NFC_ADDRESS;', '	address = B2L_NFC_ADDRESS;', 'done'),
+    ('the chip left on when the program ends', 'c', '	(void)reader(false);\n	taken = false;', '	taken = false;', 'reads behind'),
+    ('any program may have the chip', 'c', '		if (vn_getpath(program, path, &length) == 0 && strncmp(path, READER, sizeof(READER)) == 0) {', '		if (vn_getpath(program, path, &length) == 0) {', 'reads'),
+    ('two programs at once', 'c', 'e = taken ? EBUSY : 0;', 'e = 0;', 'reads'),
+    ('the look on the wires while a tag is read', 'c', '		if (!reading) {\n			return true;\n		}\n		lck_mtx_unlock(&lock);', '		if (true) {\n			return true;\n		}\n		lck_mtx_unlock(&lock);', 'reads'),
+    ('the wires waited for without an end', 'c', 'for (unsigned i = 0; i < 120; i++) {\n		lck_mtx_lock', 'for (unsigned i = 0; i < 12000; i++) {\n		lck_mtx_lock', 'reads long'),
+    ('looked at every 2 ms for ever', 'c', 'quiet_ms < 40 ? 2 : 10', '2', 'reads'),
+    ('a message of the wrong length sent', 'c', 'if (e == 0 && n != 3 + packet[2]) {', 'if (false) {', 'reads'),
+    ('a wait that nothing ends', 'c', 'if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {', 'if (thread_block(THREAD_CONTINUE_NULL) == -1) {', 'reads'),
+    ('a device without its supply known', 'c', 'if (level >= 3 && known && L22_MV(supply) == 1800) {', 'if (level >= 3) {', 'reads, no pmic'),
     ('the first notice taken for the answer', 'h', 'if ((d[0] & 0xe0) == 0x40) {', 'if (true) {', 'notice first'),
 )
 with tempfile.TemporaryDirectory(prefix='b2l-nfc-') as tmp:
@@ -280,6 +384,12 @@ with tempfile.TemporaryDirectory(prefix='b2l-nfc-') as tmp:
     for i, (what, where, a, b, s) in enumerate(BROKEN):
         broken = build(tmp, f'broken{i}', once(driver, a, b) if where == 'c' else driver, once(header, a, b) if where == 'h' else header)
         assert not ok(broken, s)[0], what
+# the device's words are the same on both sides
+words = lambda text, name: re.search(r'#define\s+(?:B2L_)?NFC_' + name + r'\s+(_IO.*)', text)[1].strip()
+wire = (ROOT / 'userspace/nfc27/nfc_dev.h').read_text()
+for name in ('HOW', 'POWER', 'WAIT', 'SAY'):
+    assert words(wire, name) == words(driver, name), name
+assert '"/dev/hakios-nfc"' in wire and '"hakios-nfc")' in driver
 assert '	b2l_nfc_init();' in (ROOT / 'xnu-overlay/bsd/kern/b2l_hakios_dev.h').read_text()
 assert '+bsd/dev/b2l_nfc.c optional b2l' in (ROOT / 'patches/0104-b2l-nfc.patch').read_text()
 print(f'the NFC controller: {len(SCENES)} scenes, {len(BROKEN)} drivers broken on purpose caught: PASS')

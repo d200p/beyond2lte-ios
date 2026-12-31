@@ -147,14 +147,23 @@ const char b2l_kbd_setting[]="";
  *   b2l_gnss_ios=0 leaves it out, and Apple's then runs, without a receiver.
  * - round 153, the installer of .ipa files (userspace/ipa27): installd, and
  *   SpringBoard, whose library of the apps loads it; b2l_ipa=0 leaves it out.
+ * - round 177, the reader of NFC tags (userspace/nfc27): nfcd, only with
+ *   b2l_nfc=3 or 4 and the chip's device there (bsd/dev/b2l_nfc.c).
  * And the devices those and the audio plug-in talk to (b2l_hakios_dev.h).
  * Like the others, a file whose name carries its hash. */
-static int b2l_bt_tool_ready,b2l_cam_ready,b2l_vtenc_ready,b2l_gnss_ready,b2l_ipa_ready;
+static int b2l_bt_tool_ready,b2l_cam_ready,b2l_vtenc_ready,b2l_gnss_ready,b2l_ipa_ready,b2l_nfc_ready;
 int b2l_bt_tool_is_ready(void){return b2l_bt_tool_ready;}
 int b2l_cam_is_ready(void){return b2l_cam_ready;}
 int b2l_vtenc_is_ready(void){return b2l_vtenc_ready;}
 int b2l_gnss_is_ready(void){return b2l_gnss_ready;}
 int b2l_ipa_is_ready(void){return b2l_ipa_ready;}
+int b2l_nfc_is_ready(void){return b2l_nfc_ready;}
+extern int b2l_nfc_reads(void);
+#ifdef B2L_HAS_NFC_PAYLOAD
+const char b2l_nfc_setting[]="DYLD_INSERT_LIBRARIES=" B2L_NFC_LIBRARY;
+#else
+const char b2l_nfc_setting[]="";
+#endif
 #ifdef B2L_HAS_IPA_PAYLOAD
 const char b2l_ipa_setting[]="DYLD_INSERT_LIBRARIES=" B2L_IPA_LIBRARY;
 #else
@@ -240,6 +249,16 @@ static void b2l_devices_publish(vfs_context_t ctx)
         printf("B2L IPA SEED: %s publication error=%d bytes=%lu\n",B2L_IPA_LIBRARY,error,(unsigned long)sizeof(b2l_ipa_library));
     }
 #endif
+#ifdef B2L_HAS_NFC_PAYLOAD
+    if(b2l_nfc_reads()&&!b2l_nfc_ready){
+        int error=b2l_apps_directory("/usr/local",ctx);
+        if(!error)error=b2l_apps_directory("/usr/local/lib",ctx);
+        if(!error)error=b2l_apps_publish(B2L_NFC_LIBRARY,B2L_NFC_STAGING,b2l_nfc_library,sizeof(b2l_nfc_library),0755,ctx);
+        if(!error)error=VFS_SYNC(vnode_mount(rootvnode),MNT_WAIT,ctx);
+        if(!error)b2l_nfc_ready=1;
+        printf("B2L NFC SEED: %s publication error=%d bytes=%lu\n",B2L_NFC_LIBRARY,error,(unsigned long)sizeof(b2l_nfc_library));
+    }
+#endif
 }
 static void b2l_gpu_ui_publish(vfs_context_t ctx)
 {
@@ -305,6 +324,8 @@ const char b2l_vtenc_setting[]="";
 int b2l_gnss_is_ready(void){return 0;}
 const char b2l_gnss_setting[]="";
 int b2l_ipa_is_ready(void){return 0;}
+int b2l_nfc_is_ready(void){return 0;}
+const char b2l_nfc_setting[]="";
 const char b2l_ipa_setting[]="";
 #endif /* B2L_HAS_GPU_UI_PAYLOAD */
 /* S10 port: Mesa for iOS beside the GPU library (b2l_mesa_seed.h). */

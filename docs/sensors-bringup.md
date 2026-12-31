@@ -315,7 +315,7 @@ The rest of the phone's sensors, by its device tree:
 | Part | Where | Why it is left |
 | --- | --- | --- |
 | Heart rate and blood oxygen, MAX86915 | I2C at 108E0000, address 0x57 | reachable, but iOS on a phone has no use for it: Health takes these from a watch |
-| NFC | the same bus, 0x27 | round 151: switched off at every start and asked once who it is; iOS's NFC speaks to Apple's own controller and its secure element (`nfc.md`) |
+| NFC | the same bus, 0x27 | round 151: switched off at every start and asked once who it is; iOS's NFC speaks to Apple's own controller and its secure element; round 177 answers in its place for the reading of tags, with `b2l_nfc=3` (`nfc.md`) |
 | Grip, SX9330 | I2C at 104F0000, 0x28 | only lowers the modem's transmit power, and there is no modem here |
 | Cover magnets, two hall switches | GPA3-6, GPA0-2 | for a cover that closes, which no iPhone has |
 | Fingerprint, under the panel | not in the device tree's normal part | belongs to the secure world, which gives it to nobody else |

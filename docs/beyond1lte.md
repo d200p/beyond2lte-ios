@@ -190,7 +190,7 @@ In the order in which it would be felt. "Seen" is on the phone, up to boot 156
 | Position | from Wi-Fi networks; the satellites are asked too since round 151, `b2l_gnss=0` leaves them alone (docs/location.md) | for satellites a position engine: Broadcom's is closed, and the one in the chip has given nobody a position |
 | Burnt-in pictures | the panel's own current limit and a picture that moves, round 148 (docs/brightness-bringup.md) | a count of what each point has shown |
 | Cellular | none: only whether the modem has power is read | the Shannon modem's link; far (`what-remains.md`) |
-| NFC | `b2l_nfc.c`: off, and asked its version once | iOS's side does not exist yet (`nfc.md`) |
+| NFC | `b2l_nfc.c`: off, and asked its version once; with `b2l_nfc=3` iOS reads tags with it (round 177, `nfc.md`) | the reader's first tag on the phone; writing, FeliCa |
 | Ultra wideband | none | the phone has no such radio |
 | System sleep | none | everything above it first |
 | Speaker protection | none: keep the volume at 60 to 70 % | the amplifiers' protection firmware |

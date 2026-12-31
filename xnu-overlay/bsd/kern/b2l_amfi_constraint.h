@@ -90,19 +90,22 @@ extern int b2l_cam_is_ready(void);
  * encoder (userspace/b2l-vtenc.c). That one replaces no call, so videocodecd
  * gets the insertion and not the interposing; nor do airplayd (round 146, the
  * same library), mediaplaybackd (round 177, the same), locationd (round 144,
- * userspace/b2l-motion.h) and gpsd (round 144, userspace/gnss27). The program of the process, or
+ * userspace/b2l-motion.h) and gpsd (round 144, userspace/gnss27). nfcd (round 177,
+ * userspace/nfc27) gets both: its library stands before the functions of Apple's NFC
+ * driver. The program of the process, or
  * B2L_DEVICE_NONE when it is none of the list or its library is not there. */
 extern int b2l_vtenc_is_ready(void);
 extern int b2l_shub_tells_locationd(void);
 extern int b2l_gnss_is_ready(void);
 extern int b2l_ipa_is_ready(void);     /* round 153: installd (userspace/ipa27), the insertion alone */
+extern int b2l_nfc_is_ready(void);
 static int
 b2l_amfi_device_which(struct proc *process)
 {
     char path[64];
     int length = sizeof(path);
     if (!b2l_bt_tool_is_ready() && !b2l_cam_is_ready() && !b2l_vtenc_is_ready() &&
-        !b2l_shub_tells_locationd() && !b2l_gnss_is_ready() && !b2l_ipa_is_ready()) return B2L_DEVICE_NONE;
+        !b2l_shub_tells_locationd() && !b2l_gnss_is_ready() && !b2l_ipa_is_ready() && !b2l_nfc_is_ready()) return B2L_DEVICE_NONE;
     vnode_t vnode = proc_getexecutablevnode(process);
     if (vnode == NULLVP) return B2L_DEVICE_NONE;
     int error = vn_getpath(vnode, path, &length);
@@ -112,7 +115,8 @@ b2l_amfi_device_which(struct proc *process)
     int ready = which == B2L_DEVICE_CAMERA ? b2l_cam_is_ready() : which == B2L_DEVICE_VIDEOCODEC || which == B2L_DEVICE_AIRPLAY ||
         which == B2L_DEVICE_PLAYBACK ? b2l_vtenc_is_ready() :
         which == B2L_DEVICE_LOCATION ? b2l_kbd_is_ready() && b2l_shub_tells_locationd() :
-        which == B2L_DEVICE_GPSD ? b2l_gnss_is_ready() : which == B2L_DEVICE_INSTALLD ? b2l_ipa_is_ready() : which != B2L_DEVICE_NONE && b2l_bt_tool_is_ready();
+        which == B2L_DEVICE_GPSD ? b2l_gnss_is_ready() : which == B2L_DEVICE_INSTALLD ? b2l_ipa_is_ready() :
+        which == B2L_DEVICE_NFCD ? b2l_nfc_is_ready() : which != B2L_DEVICE_NONE && b2l_bt_tool_is_ready();
     return ready ? which : B2L_DEVICE_NONE;
 }
 

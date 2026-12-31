@@ -98,7 +98,9 @@ this phone (GPL, nothing copied).
 Also in round 151: `scripts/mesa/b2l-target/b2l_same.h` makes its number the way XXH3 of xxHash does (Yann Collet, BSD-2-Clause):
 the idea and the order of the steps, written anew. The NFC controller's address, pins, times and clock are facts from the phone's
 device tree and Samsung's published kernel (GPL, nothing copied); the order of its first words is that of Samsung's public HAL
-(`android_hardware_samsung_nfc`, Apache-2.0, nothing copied). The headphone jack's and the amplifiers' protection's registers
+(`android_hardware_samsung_nfc`, Apache-2.0, nothing copied), and so are the four things of the chip's own that round 177's reader of
+tags (`userspace/nfc27`) needs; how Android's stack (`system/nfc`, Apache-2.0) reads the messages of NCI 1.0 was read beside the NFC
+Forum's words, nothing copied. The headphone jack's and the amplifiers' protection's registers
 are facts from the same kernel; the protection program itself is the vendor's and is not here.
 
 Round 177, the unlock code (`docs/passcode.md`): no line of others is in it. The commands of AppleCredentialManager were read from iOS's own library and

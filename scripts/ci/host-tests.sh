@@ -206,6 +206,7 @@ python3 tests/test_jack_plugin.py
 python3 tests/test_film_sound.py
 python3 tests/test_camera_turn.py
 python3 tests/test_nfc.py
+python3 tests/test_nfc_reader.py
 python3 tests/test_ubo_compact.py
 python3 tests/test_bt_traffic.py
 python3 tests/test_bt_lescan.py

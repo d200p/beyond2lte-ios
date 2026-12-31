@@ -58,6 +58,8 @@ const char b2l_cam_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-cam-tes
 const char b2l_vtenc_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-vtenc-test.dylib";
 const char b2l_gnss_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-gnss-test.dylib";
 const char b2l_ipa_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-ipa-test.dylib";
+static int nfc; int b2l_nfc_is_ready(void) { return nfc; }
+const char b2l_nfc_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-nfc-test.dylib";
 #include "b2l_exec_devices.h"
 static char area[4096];
 static struct image_params setup(const char *path, const char *env) {
@@ -190,6 +192,16 @@ int main(void) {
  traced = 0;
  for (int k = 0; k < 3; k++) { now_s += 11; i = setup(inst, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
  for (int k = 0; k < 20; k++) { now_s += 11; i = setup(inst, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
+ assert(traced == 1);
+ /* nfcd (round 177): the same */
+ const char *nfcd = "/usr/libexec/nfcd";
+ i = setup(nfcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ nfc = 1;
+ for (int k = 0; k < 6; k++) { now_s += 60; i = setup(nfcd, "A=1"); assert(!b2l_exec_devices(&i, 8) && added == 1 && has(&i, b2l_nfc_setting) && !has(&i, b2l_ipa_setting)); }
+ i = setup("/usr/libexec/nfcd2", NULL); assert(!b2l_exec_devices(&i, 8) && !added);
+ traced = 0;
+ for (int k = 0; k < 3; k++) { now_s += 11; i = setup(nfcd, NULL); assert(!b2l_exec_devices(&i, 8) && added == 1); }
+ for (int k = 0; k < 20; k++) { now_s += 11; i = setup(nfcd, NULL); assert(!b2l_exec_devices(&i, 8) && !added); }
  assert(traced == 1);
  /* audiomxd (round 136): nothing added, ever; far apart its starts say nothing, the fourth quick one in a row does, once */
  const char *audio = "/usr/libexec/audiomxd";
