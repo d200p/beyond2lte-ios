@@ -133,7 +133,7 @@ Files. apfs_write.c and apfs_store.c, which wrote a file in place before the dri
  		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
  		return KERN_FAILURE;
  	}
-@@ -2273,6 +2278,44 @@
+@@ -2273,6 +2278,49 @@
  #endif
  }
  
@@ -161,10 +161,15 @@ Files. apfs_write.c and apfs_store.c, which wrote a file in place before the dri
 +	}
 +	for (vm_offset_t va = start; va < end; va += PAGE_SIZE) {
 +		const ppnum_t ppn = pmap_find_phys(kernel_pmap, va);
-+		if (ppn != 0) {
-+			vm_page_create_canonical(ppn);
-+			pages++;
++		if (ppn == 0) {
++			continue;
 +		}
++		if (ml_static_mfree_queue_up) {         /* as ml_static_mfree(): not before the start's last changes to the map */
++			vm_page_list_push(&ml_static_mfree_pre_slide_list, vm_page_create(ppn, true, Z_WAITOK));
++		} else {
++			vm_page_create_canonical(ppn);
++		}
++		pages++;
 +	}
 +	vm_page_lockspin_queues();
 +	vm_page_wire_count -= pages;

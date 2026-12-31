@@ -37,6 +37,7 @@ for publisher in ("b2l_gpu_ui_publish", "b2l_mesa_publish"):
 CODE = r'''
 #include <assert.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -62,6 +63,10 @@ static int ml_static_protect(vm_offset_t va, vm_size_t size, int prot)
 }
 static ppnum_t pmap_find_phys(int m, vm_offset_t va) { assert(m == kernel_pmap); return hole[page(va)] ? 0 : 1000 + page(va); }
 static void vm_page_create_canonical(ppnum_t n) { assert(n >= 1000 && writable[n - 1000] == 1 && !given[n - 1000]); given[n - 1000] = 1; }
+#define Z_WAITOK 0
+typedef ppnum_t vm_page_t; static int ml_static_mfree_queue_up = 1, ml_static_mfree_pre_slide_list; static unsigned waiting[PAGES], nwaiting;
+static vm_page_t vm_page_create(ppnum_t n, int canonical, int how) { assert(canonical && how == Z_WAITOK && ml_static_mfree_queue_up); return n; }
+static void vm_page_list_push(int *list, vm_page_t m) { assert(list == &ml_static_mfree_pre_slide_list && writable[m - 1000] == 1); waiting[nwaiting++] = m; }
 static void vm_page_lockspin_queues(void) { assert(!locked); locked = 1; }
 static void vm_page_unlock_queues(void) { assert(locked); locked = 0; }
 #define printf(...) snprintf(said, sizeof(said), __VA_ARGS__)
@@ -72,6 +77,9 @@ static unsigned all(void) { unsigned n = 0; for (unsigned i = 0; i < PAGES; i++)
 int main(void)
 {
 	vm_page_wire_count = vm_page_wire_count_initial = vm_page_kernelcache_count = 1000;
+	/* before the map is as it stays, a page waits */
+	b2l_static_mfree(gVirtBase + 100 * PAGE_SIZE, 4 * PAGE_SIZE, "z"); assert(all() == 0 && nwaiting == 4 && waiting[0] == 1100 && waiting[3] == 1103 && vm_page_wire_count == 996);
+	ml_static_mfree_queue_up = 0; vm_page_wire_count = vm_page_wire_count_initial = vm_page_kernelcache_count = 1000;
 	b2l_static_mfree(gVirtBase + 10 * PAGE_SIZE + 5, 3 * PAGE_SIZE, "a");           /* the pages at both ends are another's too */
 	assert(all() == 2 && !given[10] && given[11] && given[12] && !given[13] && strstr(said, "32 KB"));
 	assert(vm_page_wire_count == 998 && vm_page_wire_count_initial == 998 && vm_page_kernelcache_count == 998 && !locked);
@@ -90,7 +98,8 @@ BROKEN = [
     ("what cannot be written", "VM_PROT_WRITE | VM_PROT_READ) != KERN_SUCCESS", "VM_PROT_WRITE | VM_PROT_READ) == 77"),
     ("beyond the image", "start < gVirtBase || end - gVirtBase > gPhysSize ||", ""),
     ("no switch", "|| on == 0", ""),
-    ("a hole counted", "if (ppn != 0) {", "if (1) {"),
+    ("a hole counted", "if (ppn == 0) {", "if (0) {"),
+    ("given at once", "if (ml_static_mfree_queue_up) {", "if (0) {"),
     ("one count forgotten", "\tvm_page_wire_count_initial -= pages;\n", ""),
 ]
 
