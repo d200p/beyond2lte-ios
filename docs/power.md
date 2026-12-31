@@ -628,3 +628,29 @@ the kernel's copies of the libraries it writes to the disk (5.5 MB, in a section
     B2L MEMORY: the kernel's copies of the libraries given back: 5632 KB
 
 `b2l_static_free=0`: nothing is given back. Somebody who still used one of these pages would show as a panic or odd corruption in the first minutes.
+
+## Round 177: 2730 MHz, looked into and left out
+
+The large cluster's last clocks are not only a number. Samsung's device tree (`exynos_mode_changer`) and drivers (`exynos-ocp`, `exynos-hiu`; read for
+facts) allow them so:
+
+| who is on | large cluster's most | a change takes |
+|---|---|---|
+| all eight | 2080 MHz (today's) | 15 ms |
+| the four little ones and the two large | 2340 MHz | 30 ms |
+| the four little ones and one large | 2730 MHz | 30 ms |
+
+And over 2080 MHz only with these, none of which this kernel has:
+
+- the power chip's over-current warning, switched on in one of its registers before the clock is let up, and the clock brought down before it is switched off;
+- a control block of the cluster's own, which holds the clock back by itself on that warning and then interrupts (SPI 0xb6): the clock's limit goes one
+  step down at once, and up again only after 15 ms at under 53 % of the cluster's work. It has to be told its threshold at every change of clock, from the
+  cluster itself: its registers are only there while the cluster has power, and it sleeps here at every pause;
+- from 2080 MHz on the clock is asked for through that block and not of the power firmware as today, with the cluster kept from sleeping meanwhile.
+  Samsung's kernel stops the phone at an error of that path.
+
+What it would give: at most 31 % (2730 for 2080) to one thread, while nothing else needs a middle or a large core. Drawing a picture is not that: the
+app, backboardd and the GPU's queue run beside each other, and losing three cores for 30 ms is two refreshes. What it risks: the current's peaks are
+the very thing the guard is for, and this phone's cell, worn to 2250 of 3300 mAh, already fell to 2995 mV at 2.9 A and went dark on 29 December. A guard that
+does not work shows as nothing until the phone goes off. So the large cluster stays at 2080 MHz, and there is no `b2l_cpu_2730`. The next step, if ever: read
+the block's registers with the cluster awake, see whether the boot chain left the warning on, and only then write.
