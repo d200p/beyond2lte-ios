@@ -20,7 +20,8 @@
  * Night mode is "yes" since round 177 (cam_night=0 on the boot line: "no"), and Live Photo where cameracaptured offers it (cam_live, and
  * userspace/camera27/camera_live.c, which says so in a notice's state). Its film is of 1440x1080, and not of the 1920x1440 of the newest
  * models: the viewfinder's own frames are 1572x1178, and would all be made larger for it. Flash, HDR, bursts, Portrait and the rest stay "no":
- * they need what is not made. Video (mode 1) is offered
+ * they need what is not made. Films of sixty frames a second are offered of the wide lens and the ultra-wide, where cameracaptured has them (cam_sixty):
+ * the app asks for each camera, and the telephoto has none. Video (mode 1) is offered
  * since round 149: 1920x1080 at 30 a second (camera27.c), encoded by iOS's own software encoders (H264SW, and VCPHEVC,
  * which camera27.c registers). Whether a recording is kept nobody has seen yet. b2l_camera_app: 3 as here, 1 without Video,
  * 0 nothing of this.
@@ -41,6 +42,8 @@
 #define CAMERA_NIGHT (1u << 9)          /* nor this: photographs of longer frames (userspace/camera27/camera_moon.c) */
 #define CAMERA_LIVE (1u << 10)          /* nor this: Live Photos (userspace/camera27/camera_live.c) */
 #define CAMERA_LIVE_NOTICE "org.hakios.camera.live"     /* its LIVE_NOTICE */
+#define CAMERA_SIXTY (1u << 11)         /* nor this: films of sixty frames a second (userspace/camera27/camera_sixty.h) */
+#define CAMERA_SIXTY_NOTICE "org.hakios.camera.sixty"   /* its SIXTY_NOTICE: which of the sensors */
 #define CAMERA_APP_TRIES 3u
 #define CAMERA_APP_SECONDS 15
 #define CAMERA_DIGITAL 5.0              /* how much of a lens's picture the app may cut: the middle fifth */
@@ -79,6 +82,8 @@ static const struct camera_app_field {
 	{ "__backSuperWideTeleNightModeSupported", 'B', CAMERA_NIGHT | CAMERA_WIDE | CAMERA_ULTRA, 1 },
 	{ "_backLivePhotoSupported", 'B', CAMERA_LIVE | CAMERA_WIDE, 1 },
 	{ "_frontLivePhotoSupported", 'B', CAMERA_LIVE | CAMERA_FRONT, 1 },
+	/* frames a second; which of the cameras, is asked for each (camera_app_sixty()) */
+	{ "_back1080pMaxFPS", 'q', CAMERA_SIXTY | CAMERA_WIDE, 60 },
 	/* millimetres, in the label under the buttons */
 	{ "_backSuperWideFocalLengthDisplayValue", 'q', CAMERA_WIDE | CAMERA_ULTRA, 13 },
 	{ "_backWideFocalLengthDisplayValue", 'q', CAMERA_WIDE, 26 },
@@ -108,6 +113,13 @@ camera_app_write(const struct camera_app_field *f, unsigned lenses, const char *
 	}
 }
 
+/* Has this camera of the app's films of sixty? 0 the back one it likes, 1 the front, 2 the wide, 3 the telephoto, 5 the ultra-wide; the rest are of more lenses. */
+static int
+camera_app_sixty(unsigned sensors, long device)
+{
+	return device == 0 || device == 2 ? (sensors & CAMERA_WIDE) != 0 : device == 5 && (sensors & CAMERA_ULTRA) != 0;
+}
+
 /* The mark in the app's own folder: this boot, a space, how many starts have not lived long enough (a digit). */
 static unsigned
 camera_app_tries(const char *text, const char *boot)
@@ -125,7 +137,7 @@ typedef signed char (*camera_flag_fn)(id self, SEL cmd);
 static camera_init_fn camera_init_original;
 static camera_mode_fn camera_mode_original;
 static camera_flag_fn camera_zoom_original;
-static unsigned camera_app_lenses;
+static unsigned camera_app_lenses, camera_app_sixties;
 
 static id
 camera_init(id self, SEL cmd, long host)
@@ -163,6 +175,13 @@ camera_mode(id self, SEL cmd, long mode, long device)
 	return mode == 1 ? 0 : camera_mode_original(self, cmd, mode, device);
 }
 
+static signed char
+camera_sixty(id self, SEL cmd, long device)
+{
+	(void)self, (void)cmd;
+	return (signed char)camera_app_sixty(camera_app_sixties, device);
+}
+
 struct camera_size {
 	int32_t width, height;
 };
@@ -175,19 +194,19 @@ camera_live_size(id self, SEL cmd)
 	return (struct camera_size){ 1440, 1080 };
 }
 
-/* Does cameracaptured offer Live Photos? */
-static int
-camera_live_offered(void)
+/* What cameracaptured says it offers, in a notice's state; 0: nothing */
+static uint64_t
+camera_offered(const char *notice)
 {
 	uint64_t state = 0;
 	int token = 0;
 
-	if (notify_register_check(CAMERA_LIVE_NOTICE, &token) != NOTIFY_STATUS_OK) {
+	if (notify_register_check(notice, &token) != NOTIFY_STATUS_OK) {
 		return 0;
 	}
 	const uint32_t got = notify_get_state(token, &state);
 	(void)notify_cancel(token);
-	return got == NOTIFY_STATUS_OK && state == 1;
+	return got == NOTIFY_STATUS_OK ? state : 0;
 }
 
 static char camera_mark_path[1088];
@@ -264,7 +283,15 @@ camera_app_install(const char *args)
 	}
 	camera_app_lenses = (unsigned)lenses | ((wanted & 2) == 0 ? CAMERA_STILLS : 0) |
 	    (boot_number(args, "cam_night", 1) > 0 && boot_number(args, "cam_whole", 1) != 0 ? CAMERA_NIGHT : 0) |
-	    (boot_number(args, "cam_live", 1) > 0 && camera_live_offered() ? CAMERA_LIVE : 0);
+	    (boot_number(args, "cam_live", 1) > 0 && camera_offered(CAMERA_LIVE_NOTICE) == 1 ? CAMERA_LIVE : 0);
+	const Method sixty = class_getInstanceMethod(c, sel_registerName("is1080p60VideoSupportedForDevice:"));
+	if (sixty != NULL && method_getNumberOfArguments(sixty) == 3 && boot_number(args, "cam_sixty", 1) > 0) {
+		camera_app_sixties = (unsigned)camera_offered(CAMERA_SIXTY_NOTICE) & (unsigned)lenses;
+		if ((camera_app_sixties & CAMERA_WIDE) != 0) {
+			camera_app_lenses |= CAMERA_SIXTY;
+			method_setImplementation(sixty, (IMP)camera_sixty);
+		}
+	}
 	/* the originals first: another thread may call a method from the moment it is changed */
 	camera_init_original = (camera_init_fn)method_getImplementation(init);
 	camera_mode_original = (camera_mode_fn)method_getImplementation(mode);

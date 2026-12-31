@@ -57,6 +57,7 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <notify.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -87,6 +88,7 @@
 #include "camera_steady.h"      /* films held steady */
 #include "camera_raw.h"         /* RAW photographs */
 #include "camera_shade.h"       /* the lenses' own shades */
+#include "camera_sixty.h"       /* films of sixty frames a second */
 
 /* ---- CoreMedia's derived objects, as Darwin userland 16.5 lays them out ---------------------------------------- */
 
@@ -1715,6 +1717,42 @@ raw_tried(bool begins)
 	}
 }
 
+/* ---- sixty frames a second (camera_sixty.h) ---- */
+
+/*
+ * The same answer for as long as cameracaptured lives, and the Camera app is told it by a notice's state. On trial as the lenses are: a film of sixty that
+ * never gets to a picture, twice, and they are not offered any more by this kernel. cam_sixty=0 on the boot line: never.
+ */
+uint32_t
+hakios_camera_sixty(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static bool decided;
+	static uint32_t is;
+	static int notice;
+
+	pthread_mutex_lock(&lock);
+	if (!decided) {
+		const bool off = scion_boot_arg_number("cam_sixty", 1) == 0, fell = hakios_camera_tries(HAKIOS_CAMERA_TRY_SIXTY) >= HAKIOS_CAMERA_TRIES;
+		uint32_t can = 0;
+		size_t n = sizeof(can);
+
+		decided = true;
+		if (sysctlbyname("kern.b2l_camera_fast", &can, &n, NULL, 0) != 0 || n != sizeof(can)) {
+			can = 0;
+		}
+		is = off || fell ? 0 : can;
+		if (notify_register_check(SIXTY_NOTICE, &notice) == NOTIFY_STATUS_OK) {
+			(void)notify_set_state(notice, is);
+		}
+		say("sixty frames a second: %s%s", is != 0 ? "offered" : off ? "not offered (cam_sixty=0)" : fell ?
+		    "not offered: cameracaptured ended both times it was tried" : "not offered: the kernel has none", (is >> 3 & 1) != 0 ? ", by the ultra-wide too" : "");
+	}
+	const uint32_t answer = is;
+	pthread_mutex_unlock(&lock);
+	return answer;
+}
+
 /* so many numbers in a row; given away with it */
 static CFArrayRef
 raw_numbers(const float *v, unsigned n)
@@ -2045,6 +2083,18 @@ camera_idle_stop_ms(void)
 	return scion_boot_arg_number("cam_idle_stop", 0) > 0 ? (long)scion_boot_arg_number("cam_idle_stop", 0) : 0;
 }
 
+/* mach_absolute_time()'s steps, which the kernel's frames are dated in */
+static double
+camera_tick_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (double)tb.numer / tb.denom;
+}
+
 static uint64_t
 camera_now_us(void)
 {
@@ -2304,6 +2354,7 @@ pictures_of(void *context)
 	}
 	if (s->out[0].delivered - w->given_before == LENS_GOOD) {
 		raw_tried(false);
+		hakios_camera_try(HAKIOS_CAMERA_TRY_SIXTY, false);
 		hakios_camera_lens_try(s->camera->sensor, false);
 	}
 	w->us = camera_now_us() - from;
@@ -2402,6 +2453,7 @@ worker(void *context)
 	unsigned light_frames = 0;
 	struct af af = { 0 };
 	struct bracket bracket = { 0 };
+	struct sixty sixty = { 0 };
 	struct steady steady = { 0 };                   /* the hand's shaking taken out of the moving pictures */
 	struct night night = { 0 };                     /* whether iOS is told that a photograph of longer frames is to be had */
 	int64_t af_command = -1;                        /* the CommandID of the focus being looked for, or found last */
@@ -2634,6 +2686,27 @@ worker(void *context)
 		if (!holds && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
+		/* (after the exposure, which is as long as this frame's rate lets it be; and never in the middle of a photograph's darker frame) */
+		const uint32_t rate = holds ? 0 : sixty_ask(&sixty, s->max_fps, hakios_camera_sixty(), f);
+
+		if (rate != 0) {
+			const struct hakios_camera_command r = { .command = HAKIOS_CAMERA_RATE, .a = rate };
+
+			if (rate == 60 && sixty.asked == 1) {
+				hakios_camera_try(HAKIOS_CAMERA_TRY_SIXTY, true);
+			}
+			if (write(device, &r, sizeof(r)) != (ssize_t)sizeof(r) && sixty.asked == SIXTY_TRIES) {
+				say("%u frames a second: the kernel does not (%s)", rate, strerror(errno));
+			}
+		}
+		double a_second = 0;
+		unsigned missed = 0;
+
+		if (sixty_counts(&sixty, f, camera_tick_ns(), &a_second, &missed)) {
+			hakios_camera_try(HAKIOS_CAMERA_TRY_SIXTY, false);
+			say("sixty frames a second: the sensor gives %.1f; of %u so far %u came while the one before was still worked on, and are not in the film",
+			    a_second, SIXTY_COUNTED + missed, missed);
+		}
 		if (!holds && isp_iris(&isp, f, &c)) {
 			say("the iris to f/%.1f (%.1f ms at %.1fx until now)", c.a / 10.0, f->exposure_lines * (double)f->line_ns / 1e6,
 			    f->gain_unity ? (double)f->gain / f->gain_unity : 1);
@@ -2687,7 +2760,7 @@ worker(void *context)
 				pace.checked_ms = now_ms;
 				if (every != pace.every) {
 					say("pace: a picture each %d frame%s now (%d a second): the hottest zone at %.1f C (cam_pace)", every,
-					    every == 1 ? "" : "s", 30 / every, mc / 1000.0);
+					    every == 1 ? "" : "s", (sixty_is(f) ? 60 : 30) / every, mc / 1000.0);
 					pace.every = every;
 				}
 			}
@@ -3051,6 +3124,7 @@ stream_stop(CMBaseObjectRef o)
 	hakios_camera_lens_try(s->camera->sensor, false);
 	if (s->out[0].delivered != 0) {
 		raw_tried(false);
+		hakios_camera_try(HAKIOS_CAMERA_TRY_SIXTY, false);
 	}
 	return 0;
 }

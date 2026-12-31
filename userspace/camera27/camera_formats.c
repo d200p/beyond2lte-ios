@@ -68,6 +68,9 @@ static const struct n104_format {
 	/* the same for the ultra-wide and the telephoto, whose cut entries name the back camera's size (round 148) */
 	{ 3, "Photo (cut profile)", 4224, 3024, 30, false, 0, 0, 0 },
 	{ 4, "Photo (cut profile)", 4224, 3024, 30, false, 0, 0, 0 },
+	/* round 177: sixty a second for films, of the sensors the kernel has it from (camera_sixty.h) */
+	{ 1, "Video-60 (cut profile)", 4224, 3024, 60, false, 0, 0, 0 },
+	{ 3, "Video-60 (cut profile)", 4224, 3024, 60, false, 0, 0, 0 },
 };
 
 static void
@@ -173,7 +176,7 @@ scioncam_n104_formats(uint32_t sensor, const char *camera, double fov, scioncam_
 	for (size_t i = 0; i < sizeof(n104) / sizeof(n104[0]); i++) {
 		const struct n104_format *e = &n104[i];
 
-		if (e->sensor != sensor) {
+		if (e->sensor != sensor || (e->fps == 60 && !e->sifr && e->height == 3024 && (hakios_camera_sixty() >> sensor & 1) == 0)) {
 			continue;
 		}
 		/*

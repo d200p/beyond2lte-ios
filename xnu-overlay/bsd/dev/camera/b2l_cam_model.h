@@ -306,6 +306,26 @@ b2l_cam_whole_of(struct b2l_cam_sensor *to, uint32_t which)
 	return true;
 }
 
+/*
+ * Round 177: sixty frames a second in the viewfinder's mode, for films. No other table is needed: a frame is only made shorter, by the lines in which
+ * nothing is read. The ultra-wide's table says 0x0728 lines itself, which is 60 a second (all others here run it at half of that). The wide sensor
+ * counts four lines for each row it gives in the modes that join its pixels (Samsung's mode of 240 a second has 5112 lines for 1134 rows): 1512 rows
+ * are read in a quarter of its frame of 25280, and half of that frame is still twice what it needs. The rows come no faster than they did: the link's
+ * rate, the clocks and the supplies are the same. The other two sensors read for the whole of their thirtieth of a second.
+ */
+static inline bool
+b2l_cam_fast_of(struct b2l_cam_sensor *to, uint32_t which)
+{
+	static const uint16_t lines[B2L_CAM_COUNT] = { [B2L_CAM_WIDE] = 0x3160, [B2L_CAM_ULTRA] = 0x0728 };
+
+	if (which >= B2L_CAM_COUNT || lines[which] == 0) {
+		return false;
+	}
+	*to = b2l_cam_sensors[which];
+	to->frame_lines = lines[which];
+	return true;
+}
+
 /* so many lines of one mode in the other's, the same time */
 static inline uint32_t
 b2l_cam_lines_as(uint32_t lines, const struct b2l_cam_sensor *from, const struct b2l_cam_sensor *to)

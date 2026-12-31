@@ -33,8 +33,14 @@ SCENES = ["whole", "front", "tele", "ultra", "switch", "domain-off", "domain-sta
           "round", "base-on", "base-other", "base-fails", "by-hand", "hard-tried", "hard-gone", "hard-mute", "hard-breaks",
           "all", "all-other-slot", "all-old", "all-none", "all-off", "all-no-memory", "all-fails", "all-lost", "all-goes-off",
           "iris-gone", "iris-off", "iris-stuck", "iris-test", "iris-low", "iris-still", "iris-mute", "iris-dead",
-          "steady-off", "steady-loose", "steady-mute", "harmed", "harmed-dma", "harmed-all"]
+          "steady-off", "steady-loose", "steady-mute", "harmed", "harmed-dma", "harmed-all", "sixty", "sixty-off"]
 MUTANTS = [
+    ("sixty a second for the next program too", "sixty", "\twhole_wanted = false;\n\tfast_wanted = false;\n", "\twhole_wanted = false;\n"),
+    ("thirty after a photograph", "sixty", "whole ? &whole_sensor : viewfinder_of(which);", "whole ? &whole_sensor : &b2l_cam_sensors[which];"),
+    ("sixty from a sensor that cannot", "sixty", "return fast_wanted && (fasts & 1u << which) != 0 && b2l_cam_fast_of(&fast_sensor, which) ? &fast_sensor : &b2l_cam_sensors[which];",
+     "(void)b2l_cam_fast_of(&fast_sensor, which);\n\treturn fast_wanted ? &fast_sensor : &b2l_cam_sensors[which];"),
+    ("a frame as long as before", "sixty", "from.gain, fast_wanted ? 0 : from.frame)", "from.gain, from.frame)"),
+    ("sixty that nobody may have", "sixty-off", "for (uint32_t i = 1; fast != 0 && i < B2L_CAM_COUNT; i++) {", "for (uint32_t i = 1; i < B2L_CAM_COUNT; i++) {"),
     ("a frame with an error given", "harmed", "(errors != 0 || harmed) && cam.bad_row < BAD_ROW_MOST;", "harmed && cam.bad_row < BAD_ROW_MOST;"),
     ("a frame the DMA complained of given", "harmed-dma", "(errors != 0 || harmed) && cam.bad_row < BAD_ROW_MOST;", "errors != 0 && cam.bad_row < BAD_ROW_MOST;"),
     ("a lens dark for its errors", "harmed-all", "(errors != 0 || harmed) && cam.bad_row < BAD_ROW_MOST;", "errors != 0 || harmed;"),
@@ -116,7 +122,7 @@ MUTANTS = [
     ("a start that goes on as the phone goes off", "goes-off-starting", "\tif (halting && us > AWAKE_MOST_US) {", "\tif (us > AWAKE_MOST_US && false) {"),
     ("a phone that waits for its camera", "goes-off-busy", "for (unsigned ms = 0; ms < LOCK_WAIT_MS; ms++) {", "for (unsigned ms = 0; ms < 5 * LOCK_WAIT_MS; ms++) {"),
     ("a damaged table sent", "damaged", "if (digest[i] != b2l_cam_slot_image.sha256[i]) {", "if (digest[0] != digest[0] + 0 * i) {"),
-    ("what the phone keeps on not switched on", "whole", "\tbases_up();\n\tbzero(&cam, sizeof(cam));\n\tcam.s = &b2l_cam_sensors[which];\n", "\tbzero(&cam, sizeof(cam));\n\tcam.s = &b2l_cam_sensors[which];\n"),
+    ("what the phone keeps on not switched on", "whole", "\tbases_up();\n\tbzero(&cam, sizeof(cam));\n\tcam.s = viewfinder_of(which);\n", "\tbzero(&cam, sizeof(cam));\n\tcam.s = &b2l_cam_sensors[which];\n"),
     ("BUCK1 on before its voltage", "whole", "\t\tif (!told) {\n\t\t\tok = chip_put(1, b->volts, b->want);\n\t\t}\n", ""),
     ("the buck-boost on at any voltage", "base-other", "ok = (told ? volts : b->want) <= b->most && chip_put(", "ok = chip_put("),
     ("a sleeper woken at the frame's end", "slack", "#define FRAME_EARLY_US          3000u", "#define FRAME_EARLY_US          1000u"),
@@ -148,7 +154,7 @@ MUTANTS = [
     ("an app given the camera", "whole", "\t\treturn EPERM;\n", ""),
     ("every pixel into the viewfinder's memory", "all", "wr(dma, DMA_ADDRESS(i), B2L_CAM_DMA_AT(cam.whole) + i * B2L_CAM_DMA_PLACE(cam.whole));", "wr(dma, DMA_ADDRESS(i), B2L_CAM_DMA_AT(false) + i * B2L_CAM_DMA_PLACE(false));"),
     ("the other mode's lines for this one's", "all", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)", "expose(e.lines, e.gain, was == 0)"),
-    ("the photograph's exposure left to the viewfinder", "all", "expose(cam.back_to.lines, cam.back_to.gain, cam.back_to.frame)", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)"),
+    ("the photograph's exposure left to the viewfinder", "all", "expose(cam.back_to.lines, cam.back_to.gain, fast_wanted ? 0 : cam.back_to.frame)", "expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0)"),
     ("a whole mode's lines left for the next stream", "all", "\t\tif (!cam.whole) {\n\t\t\tlast_exposure", "\t\tif (true) {\n\t\t\tlast_exposure"),
     ("some of the pixels left with an exposure of their own", "all", "(alike.reg == 0 || sensor_put(alike.reg, alike.value, alike.bytes))", "alike.reg != 1"),
     ("the lines still read twice in the viewfinder", "all", "ok && !whole && i < 2 && w->back[i].reg != 0", "false && w->back[i].reg != 0"),

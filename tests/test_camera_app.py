@@ -48,6 +48,12 @@ int main(void) {
 	/* Live Photos: only where cameracaptured said so, and not for a camera that is not there */
 	assert(!told("_backLivePhotoSupported", all) && !told("_frontLivePhotoSupported", all | CAMERA_NIGHT));
 	assert(told("_backLivePhotoSupported", all | CAMERA_LIVE) && at.b == 1 && told("_frontLivePhotoSupported", all | CAMERA_LIVE) && !told("_frontLivePhotoSupported", CAMERA_WIDE | CAMERA_LIVE));
+	/* films of sixty: only what cameracaptured said, and for each of the app's cameras by itself (3 is the telephoto, 4, 6 and 7 are of more lenses) */
+	assert(!told("_back1080pMaxFPS", all | CAMERA_LIVE) && told("_back1080pMaxFPS", all | CAMERA_SIXTY) && at.q == 60);
+	for (long d = -1; d < 16; d++) {
+		assert(camera_app_sixty(CAMERA_WIDE | CAMERA_ULTRA, d) == (d == 0 || d == 2 || d == 5));
+		assert(camera_app_sixty(CAMERA_WIDE, d) == (d == 0 || d == 2) && !camera_app_sixty(0, d) && !camera_app_sixty(CAMERA_TELE | CAMERA_FRONT, d));
+	}
 	/* the lenses say the same thing twice: what the buttons show is what the switch-over is */
 	assert(field("_telephotoDisplayZoomFactor")->value == field("__backDualCameraSwitchOverZoomFactor")->value);
 	assert(field("__backWideDualCameraSwitchOverZoomFactor")->value * field("_superWideDisplayZoomFactor")->value == 1);

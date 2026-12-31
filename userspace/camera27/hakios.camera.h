@@ -74,6 +74,7 @@ enum {
 	                                 * with b not 0 its middle is c across and d down, in 1024ths of the picture as read
 	                                 * (a tap); with b 0, the picture's middle */
 	HAKIOS_CAMERA_APERTURE = 5,    /* S10 port: the iris to a (15, 24), and the exposure that goes with it: b lines, c gain (0: as it is) */
+	HAKIOS_CAMERA_RATE = 6,        /* S10 port, round 177: a: 60 frames a second in the viewfinder's mode, or 30, as it begins */
 };
 
 struct hakios_camera_command {

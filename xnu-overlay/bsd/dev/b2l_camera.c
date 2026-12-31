@@ -31,7 +31,7 @@
  * bit for each number (2 wide, 4 front, 8 ultra-wide, 0x10 telephoto; 0x1e by itself; 6: the two of the builds before the
  * 142nd), which kern.b2l_camera_lenses tells the library in cameracaptured; b2l_camera_rear=N the back camera's frames from sensor N instead, to look at one in the Camera app;
  * b2l_camera_focus=0 leaves the lens motors alone, b2l_camera_iris=0 the wide camera's aperture (2: only without its test after the start), b2l_camera_steady=0 its lens as it hangs, not held against the
- * hand's shaking (round 168); b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
+ * hand's shaking (round 168); b2l_camera_fast=0 no more than 30 frames a second (round 177); b2l_camera_bayer= the order of the colours told to iOS (0 RGGB, 1 GRBG,
  * 2 GBRG, 3 BGGR; 1 by itself) and b2l_camera_black= the black level (64), should the picture's colours be wrong. Log lines
  * start with "B2L CAMERA:". docs/camera-bringup.md.
  */
@@ -188,7 +188,7 @@ void b2l_camera_quiesce(void);
 #define ROWS_AT_ONCE            4u
 
 /* the commands of userspace/camera27/hakios.camera.h, and its frame */
-enum { COMMAND_EXPOSURE = 1, COMMAND_KEEP, COMMAND_SENSOR, COMMAND_FOCUS, COMMAND_APERTURE };
+enum { COMMAND_EXPOSURE = 1, COMMAND_KEEP, COMMAND_SENSOR, COMMAND_FOCUS, COMMAND_APERTURE, COMMAND_RATE };
 struct frame_header {
 	char magic[8];
 	uint32_t header_bytes, width, height, stride, format, bayer, black;
@@ -236,6 +236,10 @@ static bool whole_wanted;                       /* COMMAND_SENSOR's b is 1 */
 static uint32_t wholes;                         /* the sensors that have such a mode in this image, a bit each */
 static bool whole_bad[B2L_CAM_COUNT];           /* it did not work in this boot: no more */
 static struct b2l_cam_sensor whole_sensor;      /* the one that is on, as it is then */
+/* Round 177: sixty frames a second (b2l_cam_fast_of()): asked for; the sensors that can, a bit each; the one that is on, as it is then */
+static bool fast_wanted;
+static uint32_t fasts;
+static struct b2l_cam_sensor fast_sensor;
 static uint32_t failures[B2L_CAM_COUNT];
 static bool gave[B2L_CAM_COUNT];         /* frames, in this boot: it is there, and works */
 static bool marked[2 * B2L_CAM_COUNT];          /* this kernel has seen it through (then: with every pixel): no mark any more */
@@ -1753,6 +1757,43 @@ expose(uint32_t lines, uint32_t gain, uint32_t frame)
 	return ok;
 }
 
+/* a sensor as the viewfinder has it, at the rate that is asked for */
+static const struct b2l_cam_sensor *
+viewfinder_of(uint32_t which)
+{
+	return fast_wanted && (fasts & 1u << which) != 0 && b2l_cam_fast_of(&fast_sensor, which) ? &fast_sensor : &b2l_cam_sensors[which];
+}
+
+/*
+ * Sixty a second, or thirty again. Only the frame's length changes, with an exposure that fits in it, as with any other exposure: the stream goes on. Off, or
+ * with every pixel, it is so from the next frame of the viewfinder's on.
+ */
+static bool
+rate_to(bool fast)
+{
+	static uint32_t told;
+
+	if (fast == fast_wanted) {
+		return true;
+	}
+	fast_wanted = fast;
+	if (cam.s == NULL || cam.whole || cam.exposures.count == 0) {
+		return true;
+	}
+	const struct b2l_cam_exposure e = cam.exposures.q[cam.exposures.count - 1];
+
+	cam.s = viewfinder_of(cam.which);
+	if (!expose(e.lines, e.gain, 0)) {
+		return false;
+	}
+	if (told++ < 16) {
+		say("%s: %u frames a second from here on (%u lines, %u of them exposed)\n", cam.s->name,
+		    (uint32_t)((NSEC_PER_SEC + B2L_CAM_FRAME_NS(cam.s, cam.s->frame_lines) / 2) / B2L_CAM_FRAME_NS(cam.s, cam.s->frame_lines)),
+		    cam.exposures.q[cam.exposures.count - 1].frame, cam.exposures.q[cam.exposures.count - 1].lines);
+	}
+	return true;
+}
+
 /* a frame's length as it was told last, and the shortest of those that may be under way: as a long exposure is let go the
  * frames are short again before its settings are known to be out of force */
 static uint32_t
@@ -2034,7 +2075,8 @@ sensor_table(uint32_t kind, bool needed)
 	    kind, &words);
 	struct b2l_cam_op op;
 
-	if (table == NULL || (kind >= B2L_CAM_TABLE_MODE && !b2l_cam_mode_ok(cam.s, table, words))) {
+	/* (at sixty a second the frame is shorter than the table has it: the mode's own numbers are what it must say) */
+	if (table == NULL || (kind >= B2L_CAM_TABLE_MODE && !b2l_cam_mode_ok(cam.whole ? cam.s : &b2l_cam_sensors[cam.which], table, words))) {
 		if (needed) {
 			say("%s: the image has no table %u for it\n", cam.s->name, kind);
 		}
@@ -2111,7 +2153,8 @@ sensor_up(void)
 	}
 	const struct b2l_cam_exposure from = last_exposure[cam.which];
 
-	if (!(from.lines != 0 ? expose(from.lines, from.gain, from.frame) : expose(s->frame_lines / 3, 2 * B2L_CAM_GAIN_UNITY, 0))) {
+	/* (at sixty a second the frame it had may be a longer one than it has to be) */
+	if (!(from.lines != 0 ? expose(from.lines, from.gain, fast_wanted ? 0 : from.frame) : expose(s->frame_lines / 3, 2 * B2L_CAM_GAIN_UNITY, 0))) {
 		say("%s: its exposure cannot be set\n", s->name);
 		return false;
 	}
@@ -2525,6 +2568,19 @@ sysctl_lenses SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, b2l_camera_lenses, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_lenses, "I",
     "the camera sensors there are");
 
+/* kern.b2l_camera_fast: those of them that give sixty frames a second (COMMAND_RATE) */
+static int
+sysctl_fast SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const int can = offered ? (int)(lenses_now() & fasts) : 0;
+
+	return SYSCTL_OUT(req, &can, sizeof(can));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, b2l_camera_fast, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_fast, "I",
+    "the camera sensors that give 60 frames a second");
+
 static void
 unread_later(void)
 {
@@ -2596,7 +2652,7 @@ start(uint32_t given_as)
 	}
 	bases_up();
 	bzero(&cam, sizeof(cam));
-	cam.s = &b2l_cam_sensors[which];
+	cam.s = viewfinder_of(which);
 	cam.last = B2L_CAM_SLOTS;
 	cam.which = which;
 	cam.given_as = given_as;
@@ -2683,7 +2739,7 @@ mode_to(bool whole)
 	still = now_ns();
 	if (ok) {
 		cam.whole = whole;
-		cam.s = whole ? &whole_sensor : &b2l_cam_sensors[which];
+		cam.s = whole ? &whole_sensor : viewfinder_of(which);
 		cam.exposures.count = 0;
 		cam.written = cam.slot_offset = cam.given = 0;
 		cam.last = B2L_CAM_SLOTS;
@@ -2695,7 +2751,7 @@ mode_to(bool whole)
 	}
 	ok = ok && sensor_list(cam.s->before_mode) && sensor_table(whole ? B2L_CAM_TABLE_WHOLE : B2L_CAM_TABLE_MODE, true) &&
 	    sensor_list(cam.s->after_mode) && shift_apply() && (!whole || sensor_quiet(w)) &&
-	    (whole ? expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0) : expose(cam.back_to.lines, cam.back_to.gain, cam.back_to.frame));
+	    (whole ? expose(b2l_cam_lines_as(e.lines, was, cam.s), e.gain, 0) : expose(cam.back_to.lines, cam.back_to.gain, fast_wanted ? 0 : cam.back_to.frame));
 	told = now_ns();
 	ok = ok && link_up() && stream_up();
 	if (!ok) {
@@ -3023,6 +3079,10 @@ b2l_camera_command(uint32_t command, uint32_t a, uint32_t b, uint32_t c)
 		error = cam.s == NULL || cam.iris.now == 0 ? ENXIO : b2l_cam_iris_place(a) == 0 ? EINVAL : a != cam.iris.now && !iris_go(a, b != 0) ? EIO :
 		    b != 0 && !expose(b, c, 0) ? EIO : 0;
 		break;
+	case COMMAND_RATE:
+		/* a: 60 frames a second, or 30 */
+		error = a != 30 && a != 60 ? EINVAL : a == 60 && (fasts & (cam.s != NULL ? 1u << cam.which : ~0u)) == 0 ? ENOTSUP : rate_to(a == 60) ? 0 : EIO;
+		break;
 	default:
 		error = ENOTSUP;        /* (COMMAND_KEEP is a debugging tool's) */
 		break;
@@ -3078,6 +3138,7 @@ b2l_camera_close(void)
 	stop("closed");
 	wanted = B2L_CAM_WIDE;
 	whole_wanted = false;
+	fast_wanted = false;
 	lck_mtx_unlock(&camera_lock);
 }
 
@@ -3142,7 +3203,7 @@ void
 b2l_camera_init(void)
 {
 	const uint32_t length = b2l_cam_slot_image.length;
-	uint32_t on = 1, focus = 1, iris = 1, steady = 1, whole = 1;
+	uint32_t on = 1, focus = 1, iris = 1, steady = 1, whole = 1, fast = 1;
 	uint64_t at = 0;
 	uint8_t digest[32];
 
@@ -3189,12 +3250,16 @@ b2l_camera_init(void)
 			wholes |= 1u << i;
 		}
 	}
+	PE_parse_boot_argn("b2l_camera_fast", &fast, sizeof(fast));
+	for (uint32_t i = 1; fast != 0 && i < B2L_CAM_COUNT; i++) {
+		fasts |= b2l_cam_fast_of(&fast_sensor, i) ? 1u << i : 0;
+	}
 	b2l_sha256(version, strlen(version), kernel_digest);
 	unread_call = thread_call_allocate(unread, NULL);
 	sweep_call = thread_call_allocate(sweep, NULL);
 	offered = unread_call != NULL && sweep_call != NULL;
-	say("%u register tables, %u bytes; sensors offered %#x, with every pixel %#x, the back camera's is %u; nothing is powered before a program reads the device\n",
-	    b2l_cam_slot_image.tables, length, lenses, wholes, rear);
+	say("%u register tables, %u bytes; sensors offered %#x, with every pixel %#x, at 60 a second %#x, the back camera's is %u; nothing is powered before a program reads the device\n",
+	    b2l_cam_slot_image.tables, length, lenses, wholes, fasts & lenses, rear);
 	if (offered && iris == 1 && (lenses & 1u << B2L_CAM_WIDE) != 0 && (iris_call = thread_call_allocate(iris_test, NULL)) != NULL) {
 		clock_interval_to_deadline(IRIS_TEST_AFTER_MS, NSEC_PER_MSEC, &at);
 		thread_call_enter_delayed(iris_call, at);

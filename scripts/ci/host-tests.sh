@@ -341,6 +341,7 @@ python3 tests/test_camera_live.py
 python3 tests/test_camera_film_steady.py
 python3 tests/test_camera_raw.py
 python3 tests/test_camera_shade.py
+python3 tests/test_camera_sixty.py
 python3 tests/test_camera_stop.py
 python3 tests/test_ipa_sign.py
 python3 tests/test_ipa_zip.py

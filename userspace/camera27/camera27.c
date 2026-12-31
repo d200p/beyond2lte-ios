@@ -712,6 +712,23 @@ b2l_cut_profile(CFURLRef original)
 				CFDictionarySetValue(hd, CFSTR("VideoStabilizationSupported"), kCFBooleanTrue);
 				CFDictionarySetValue(full, CFSTR("VideoStabilizationSupported"), kCFBooleanTrue);
 			}
+			/* the same round: 1920x1080 at sixty a second, for who picks that format; no preset names it. Not steadied: that has not been
+			 * measured yet, and a frame has half the time here */
+			if ((hakios_camera_sixty() >> (cams[c].lens != 0 ? cams[c].lens : c == 1 ? 2 : 1) & 1) != 0) {
+				CFMutableDictionaryRef video = b2l_dict(), sixty = b2l_dict();
+
+				b2l_set_num(video, CFSTR("SensorWidth"), cams[c].w);
+				b2l_set_num(video, CFSTR("SensorHeight"), cams[c].h);
+				b2l_set_num(video, CFSTR("MaxFrameRate"), 60);
+				CFDictionarySetValue(sf, CFSTR("Video-60"), video);
+				b2l_set_num(sixty, CFSTR("Width"), 1920);
+				b2l_set_num(sixty, CFSTR("Height"), 1080);
+				CFDictionarySetValue(sixty, CFSTR("CaptureStreamFormat"), CFSTR("Video-60"));
+				b2l_set_num(sixty, CFSTR("MaxFrameRateOverride"), 60);
+				CFDictionarySetValue(df, CFSTR("1080p60"), sixty);
+				CFRelease(video);
+				CFRelease(sixty);
+			}
 			/* the presets the original has (the back camera's; the front one has none: the back camera's names) */
 			CFDictionaryRef oms = CFDictionaryGetValue(dev, CFSTR("MultiStream"));
 			CFDictionaryRef opre = oms ? CFDictionaryGetValue(oms, CFSTR("AVCaptureSessionPresets")) : NULL;

@@ -14,11 +14,14 @@ void hakios_camera_lens_try(uint32_t sensor, bool begins);
 /* Round 177: the same for what is no lens. How many tries ended cameracaptured; one begins, or has gone well. */
 #define HAKIOS_CAMERA_TRY_LIVE  5       /* Live Photos (camera_live.c) */
 #define HAKIOS_CAMERA_TRY_RAW   6       /* RAW photographs (camera_raw.h) */
+#define HAKIOS_CAMERA_TRY_SIXTY 7       /* films of sixty frames a second (camera_sixty.h) */
 #define HAKIOS_CAMERA_TRIES     2       /* so many, and it is not offered any more */
 unsigned hakios_camera_tries(uint32_t which);
 void hakios_camera_try(uint32_t which, bool begins);
 
 /* CoreVideo's name for a sensor's RAW and its size; 0: none is offered (camera_device.c, camera_raw.h) */
 uint32_t hakios_camera_raw(uint32_t sensor, int size[2]);
+/* the sensors iOS may ask for sixty frames a second, a bit each (camera_device.c, camera_sixty.h) */
+uint32_t hakios_camera_sixty(void);
 
 #endif /* CAMERA_LENSES_H */

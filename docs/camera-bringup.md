@@ -797,3 +797,51 @@ are made up for, as before. The wide camera has two, for its two apertures: the 
 To read: `camera 1: its lens's shade by its maker, table 0: 3.21 times the light in the middle for the corner (the estimate has 3.30); at most 6% uneven`, or `...
 is not used: ` and why. If it is much uneven, photograph a grey wall with `cam_shade=2` (as it lies) and `3` (turned half round): the more even one is right.
 Costs nothing a frame; some 20 ms a table, once (reckoned). Test, on made-up tables: `test_camera_shade.py`. Not seen on a phone.
+
+### Films of sixty frames a second (`camera_sixty.h`; `cam_sixty=0`, or `b2l_camera_fast=0` in the kernel, leaves them out)
+
+No new register table was needed. The wide sensor's mode with its pixels joined, which every viewfinder uses, reads its 1512 rows in a quarter of the
+frame's 25280 lines and rests for the others (four lines a row: Samsung's public driver has 5112 lines for the 1134 rows of its mode of 240 a second,
+with the same joining); with a frame of 12640 it gives sixty. The ultra-wide's table is a mode of sixty by itself, which the kernel has always slowed
+down to thirty. The telephoto and the front camera read for the whole thirtieth of a second and stay at that. The link's rate, the clocks and the
+voltages do not change: the same rows come as fast as before, with less rest between two pictures.
+
+- **The kernel**: `kern.b2l_camera_fast` names the sensors, command 6 (60 or 30) changes the frame's length with the exposure; the stream does not stop.
+  Closing the device brings thirty back.
+- **cameracaptured** offers a device format `1080p60` (stream format `Video-60`) of those two cameras. No preset names it, so who does not ask has
+  thirty, and the dark still has thirty in every other mode; at sixty an exposure is 16.6 ms at most, so the picture is noisier in the dark. It is asked for by
+  what the frames say, up to five times. Not steadied (it would add 2 to 5 ms to a thread that has 16.7).
+- **The Camera app** is told by a notice's state, and for each lens: 1080p at 60 with the wide one and the ultra-wide, not with the telephoto (iOS asks for each lens whether it has the
+  chosen kind of film, and should then stay with the wide one: read in its code, not seen). The switch is `HD 30` / `HD 60` in the corner of Video.
+
+What it takes, from what the phone's logs measured at thirty: 6 to 7 ms of one processor for each frame to read and measure it and 6 to 10 ms beside it for the
+pictures, out of 16.7; the video block needs about 11 ms for a picture of 1920x1080 (6.4 ms for CarPlay's 1920x640). So it should keep up, with little to
+spare: a hot phone with slowed processors will miss frames. That is said: `sixty frames a second: the sensor gives 60.0; of 312 so far 12 came while the one before
+was still worked on, and are not in the film`. No more memory. The kernel's: `wide S5K2L4: 60 frames a second from here on (12640 lines, 7588 of
+them exposed)`. On trial as the lenses are (`b2l-lens-7`). Tests: `test_camera_sixty.py`, scenes `sixty` and `sixty-off` of `test_camera_driver.py`. Not seen on a phone.
+
+### Studied and not made
+
+**4K.** 3840x2160 needs every pixel (2016 across is all the joined mode has). Samsung's list for this sensor has 4032x2268 at 30 (2054 Mb/s a lane) and at 60
+(2177 Mb/s); neither table is among those `attach-camera-tables.py` takes, which has 4032x3024 at 30, and that would do for 4K30. What stops it is the
+processors: a picture of 1920x1080 is drawn in 6 to 10 ms from a quarter of the pixels, 3840x2160 would be four times that, 25 to 40 ms of 33, with reading 15 MB a
+frame out of memory that is not cached (3 to 4.5 ms for 3.8 MB now) before it. Samsung's image processor (FIMC-IS) does this in hardware; it runs a
+firmware of its own that this port neither loads nor may publish. The video block would take about 43 ms a picture at today's clock (reckoned from
+its 5.2 ns a pixel). A way that could work is the GPU for the drawing and a faster clock for the video block; both are works of their own.
+
+**Focus by phase.** The wide sensor sends its focus pixels beside each picture, 2016x378 of them, on the link's second channel; the kernel sets the channel up
+and stores nothing (`vc1_width`, `vc1_height`). To use them: a DMA for that channel with a ring of its own (0.95 MB a frame packed), the
+order of left and right in a row, and how many steps of the lens a shift means. The last is in the module's memory by its maker's measurement in a form that
+is not published, or can be learnt by moving the lens through its range in front of something still. Not near: the search by contrast stays.
+
+**Portrait.** iOS's still path wants a depth picture with a quality on the photograph; without it, or with a poor one, it refuses the blurred picture itself
+(`DepthMetadata`, `Quality`). Three things are in the way. The depth: iOS's own disparity between two lenses (`DisparityV3`, `V5`) works on
+two pictures of one moment, and this port gives the frames of one sensor at a time -- wide and telephoto one after the other are a tenth of a
+second apart at best (96 to 136 ms for a change within one sensor, more between two), in which a hand can move the picture by as much as the disparity
+to be measured (some eight pixels at two metres, reckoned). The person's outline: hair and shoulders come from networks for Apple's Neural Engine. The blur: the renderer's Metal
+program ends cameracaptured with this port's Metal (that is why `FigCapturePreloadShaders` is skipped). A blur of ours over a guessed depth would be no
+portrait, so nothing is offered. What would change it: both sensors at once (two links and two DMAs are there; the supplies, the clocks and the
+memory's bandwidth for two are not tried).
+
+**HDR films.** They are 10 bits in HLG, HEVC Main10: the port's encoder for the block makes H.264 of 8 bits, and whether iOS's software HEVC
+keeps up with 1920x1080 has never been measured. Not begun, not offered.

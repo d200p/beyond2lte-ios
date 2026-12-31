@@ -845,6 +845,7 @@ static uint32_t px(uint32_t x, uint32_t y) { const uint8_t *g = picture + 128 + 
 static bool all_can = true;     /* the header says so of the viewfinder's frames */
 /* a whole frame, and the frame is the newest there is, and it says the exposure it had */
 static bool all;                /* every pixel asked for */
+static uint32_t quick;          /* the shortest frame there is now, where it is not the mode's own (round 177) */
 static void whole_frame(uint32_t sensor, uint32_t given_as)
 {
 	const struct b2l_cam_sensor *s = all ? &whole_of[sensor] : &b2l_cam_sensors[sensor]; const size_t bytes = 128 + (size_t)s->width / 4 * 5 * s->height;
@@ -852,7 +853,7 @@ static void whole_frame(uint32_t sensor, uint32_t given_as)
 	const int e = look(bytes); uint32_t n = 0;
 	CHECK(e == 0, "a frame: error %d", e); if (e) return;
 	CHECK(!memcmp(head.magic, "RWFRAME1", 8) && head.header_bytes == 128 && head.width == s->width && head.height == s->height && head.stride == s->width / 4u * 5 && head.format == 1 &&
-	    head.bayer == 1 && head.black == (SCENE("black") ? 80 : 64) && head.frame_lines_max == b2l_cam_frame_most(s) && head.sensor == given_as && head.line_ns == s->line_ns && head.margin == s->margin && head.frame_lines_min == s->frame_lines && head.whole == (all ? 2 : all_can ? 1 : 0), "the frame's header (every pixel: %u)", head.whole);
+	    head.bayer == 1 && head.black == (SCENE("black") ? 80 : 64) && head.frame_lines_max == b2l_cam_frame_most(s) && head.sensor == given_as && head.line_ns == s->line_ns && head.margin == s->margin && head.frame_lines_min == (quick != 0 && !all ? quick : s->frame_lines) && head.whole == (all ? 2 : all_can ? 1 : 0), "the frame's header (every pixel: %u)", head.whole);
 	for (uint32_t k = before > 8 ? before - 8 : 1; k <= last_whole + 1 && !n; k++) if (px(0, 0) == value_of(k, 0) && px(1, 3) == value_of(k, 3 * s->width + 1)) n = k;
 	CHECK(n != 0 && n + 1 >= last_whole && n > frame_seen, "the frame given is %u, the newest %u, the one before %u", n, last_whole, frame_seen);
 	for (uint32_t y = 0; y < s->height; y += 97) for (uint32_t x = y % 13; x < s->width; x += 41) if (px(x, y) != value_of(n, y * s->width + x)) { CHECK(false, "frame %u at %u,%u", n, x, y); y = s->height; break; }
@@ -889,6 +890,7 @@ int main(int argc, char **argv)
 	for (unsigned i = 1; i < B2L_CAM_COUNT; i++) { sensors[i].s = &b2l_cam_sensors[i]; if (!b2l_cam_whole_of(&whole_of[i], i)) return 2; }
 	all_can = !SCENE("all-none") && !SCENE("all-off");
 	if (SCENE("all-off")) arg("b2l_camera_whole", 0);
+	if (SCENE("sixty-off")) arg("b2l_camera_fast", 0);
 	for (unsigned i = 0; i < 3; i++) { lens_regs[i][0xf3] = 0x0e; lens_regs[i][0] = 60; }
 	memcpy(pb03, (const uint8_t[16]){ 0x11, 0, 0, 0x1c, 0x20, 0x2c, 0x1a, 0x18, 0x28, 0x28 }, 16);
 	for (unsigned r = 0x20; r <= 0x2d; r++) pb02[r] = b2l_pb02_ldo_value((uint8_t)r) & 0x7f;
@@ -1066,6 +1068,28 @@ int main(int argc, char **argv)
 		CHECK(b2l_camera_command(3, 9, 0, 0) == 0 && look(128) == EIO && b2l_camera_command(3, 0, 0, 0) == 0 && look(128) == EIO, "a camera there is not");
 		b2l_camera_close(); as_before("closed"); CHECK(live == 1, "memory: %u pieces", live);
 		CHECK(look(128) == 0 && head.sensor == B2L_CAM_WIDE, "the next program does not begin with the wide camera"); b2l_camera_close();
+	} else if (SCENE("sixty")) {
+		/* sixty a second: asked for before the camera is on, while it runs, through a photograph and back again */
+		CHECK(sysctl_b2l_camera_fast() == 0x0a && said("at 60 a second 0xa"), "who can: %x", sysctl_b2l_camera_fast());
+		CHECK(b2l_camera_command(6, 24, 0, 0) == EINVAL && b2l_camera_command(6, 60, 0, 0) == 0 && look(128) == 0, "asked for while it is off");
+		quick = 0x3160; frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);
+		{ const uint64_t from = now; const uint32_t n = frame_seen; for (unsigned i = 0; i < 60; i++) whole_frame(1, 1); CHECK(frame_seen - n == 60 && now - from < 1050000000ull && now - from > 950000000ull, "60 frames (%u) in %llu ms", frame_seen - n, (now - from) / 1000000); }
+		CHECK(b2l_camera_command(1, 20000, 100, 0) == 0, "an exposure that does not fit"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.exposure_lines == 20000 && head.frame_lines == 20048, "%u of %u", head.exposure_lines, head.frame_lines);
+		CHECK(b2l_camera_command(1, 12592, 100, 0) == 0, "the longest that does"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.exposure_lines == 12592 && head.frame_lines == 12640, "%u of %u", head.exposure_lines, head.frame_lines);
+		CHECK(b2l_camera_command(6, 30, 0, 0) == 0 && b2l_camera_command(6, 30, 0, 0) == 0, "thirty again"); quick = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.frame_lines == 0x62c0 && head.exposure_lines == 12592 && said("30 frames a second from here on (25280 lines"), "%u lines", head.frame_lines);
+		CHECK(b2l_camera_command(1, 25200, 100, 0) == 0, "a dark room"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1);
+		CHECK(b2l_camera_command(6, 60, 0, 0) == 0 && said("60 frames a second from here on"), "while it runs"); quick = 0x3160; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.frame_lines == 25248, "the exposure until another is asked for: %u", head.frame_lines);
+		CHECK(b2l_camera_command(1, 8000, 100, 0) == 0, "its exposure"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.frame_lines == 12640, "short again: %u", head.frame_lines);
+		/* a photograph: every pixel at its own rate, and back to sixty */
+		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 1, 0) == 0 && look(128) == 0, "every pixel"); all = true; frame_seen = 0; for (unsigned i = 0; i < 4; i++) whole_frame(1, 1); CHECK(head.frame_lines == 0x3160 && head.line_ns == 2636, "its frame");
+		CHECK(b2l_camera_command(3, B2L_CAM_WIDE, 0, 0) == 0 && look(128) == 0, "back"); all = false; frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.frame_lines == 12640 && head.line_ns == 1318, "sixty again: %u", head.frame_lines);
+		/* a sensor that cannot goes on as it is; one that can has its own table's rate */
+		CHECK(b2l_camera_command(3, B2L_CAM_TELE, ~0u, 0) == 0 && look(128) == 0, "the telephoto"); quick = 0; frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(B2L_CAM_TELE, B2L_CAM_TELE); CHECK(head.frame_lines == 0x0667 && b2l_camera_command(6, 60, 0, 0) == ENOTSUP, "it cannot");
+		CHECK(b2l_camera_command(3, B2L_CAM_ULTRA, ~0u, 0) == 0 && look(128) == 0, "the ultra-wide"); quick = 0x0728; frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(B2L_CAM_ULTRA, B2L_CAM_ULTRA); CHECK(head.frame_lines == 0x0728, "%u lines", head.frame_lines);
+		b2l_camera_close(); as_before("closed"); quick = 0; frame_seen = 0; CHECK(look(128) == 0, "the next program"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.frame_lines == 0x62c0, "has thirty a second: %u", head.frame_lines); b2l_camera_close();
+		CHECK(b2l_camera_command(6, 60, 0, 0) == 0 && look(128) == 0, "sixty from the start, after thirty"); quick = 0x3160; frame_seen = 0; for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.frame_lines == 12640, "begins with the frame it had: %u", head.frame_lines); b2l_camera_close();
+	} else if (SCENE("sixty-off")) {
+		CHECK(sysctl_b2l_camera_fast() == 0 && b2l_camera_command(6, 60, 0, 0) == ENOTSUP && b2l_camera_command(6, 30, 0, 0) == 0 && look(128) == 0, "none can"); for (unsigned i = 0; i < 6; i++) whole_frame(1, 1); CHECK(head.frame_lines == 0x62c0, "%u lines", head.frame_lines); b2l_camera_close();
 	} else if (SCENE("absent") || SCENE("wrong-id") || SCENE("held") || SCENE("rail-other") || SCENE("rail-fails") || SCENE("sysmmu-refuses") || SCENE("no-frames") || SCENE("domain-dead") || SCENE("monitor-refuses")) {
 		/* tried three times, the reader told to come back while there is one more */
 		for (unsigned i = 0; i < 6; i++) { CHECK(look(128) == (i < 2 ? EAGAIN : EIO), "try %u: a frame from nowhere, or no other try", i); as_before("after a failure"); CHECK(files[1][0] == 'N', "a failure leaves '%c' on the disk", files[1][0]); }
