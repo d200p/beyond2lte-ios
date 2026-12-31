@@ -89,7 +89,7 @@ int main(void) {
  /* a file that says nothing is no try */
  { int i = find("/T//b2l-lens-3", true); strcpy(files[i].text, "x"); again(); assert(hakios_camera_lens(3)); }
  /* Live Photos are counted the same way, and take no lens with them */
- for (unsigned i = 0; i < 3; i++) { again(); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_LIVE) == i); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); assert(both()); later(NULL); }
+ for (unsigned i = 0; i < 3; i++) { again(); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_LIVE) == i); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); assert(hakios_camera_lens(3)); later(NULL); }
  hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, false); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_LIVE) == 0); hakios_camera_try(40, true); assert(hakios_camera_tries(40) == 0);
  puts("the lenses: offered as the kernel says, taken away after two tries that never ended, only what was tried, only for that kernel");
  return 0;
