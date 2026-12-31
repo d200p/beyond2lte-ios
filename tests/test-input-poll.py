@@ -409,7 +409,7 @@ broken=[('if(!b2l_ir_stays(&rest,now,b2l_pins_levels()))longer=0;',''),
  ('if(told_by)told_by->interruptOccurred(NULL,NULL,0);',''),('B2L_IR_KEYS             (B2L_IR_SIDE | 1u << 3 |','B2L_IR_KEYS             (B2L_IR_SIDE |')]
 def build(td,name,text):
  p=Path(td);(p/(name+'.cpp')).write_text(text,encoding='utf-8')
- subprocess.run(shlex.split(os.environ.get('CXX','clang++'))+['-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-parameter','-fsanitize=address,undefined','-I',str(arm),str(p/(name+'.cpp')),str(p/'parser.o'),'-o',str(p/name)],check=True)
+ subprocess.run(shlex.split(os.environ.get('CXX','clang++'))+['-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-parameter',*(['-Wno-unused-function'] if name!='test' else []),'-fsanitize=address,undefined','-I',str(arm),str(p/(name+'.cpp')),str(p/'parser.o'),'-o',str(p/name)],check=True)
  try: return subprocess.run([str(p/name)],capture_output=name!='test',timeout=60).returncode
  except subprocess.TimeoutExpired: return -1
 with tempfile.TemporaryDirectory(prefix='b2l-input-poll-') as td:

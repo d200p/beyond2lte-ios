@@ -84,7 +84,8 @@ static OSStatus CMVideoFormatDescriptionCreateForImageBuffer(void *a, CVPixelBuf
 static OSStatus CMSampleBufferCreateReadyWithImageBuffer(void *a, CVPixelBufferRef p, CMVideoFormatDescriptionRef f, const CMSampleTimingInfo *t, CMSampleBufferRef *out) { (void)a; if (no_sample) return -1; *out = new_thing(SAMPLE); (*out)->image = CFRetain(p); (*out)->shape = CFRetain(f); (*out)->pts = t->presentationTimeStamp.at; return 0; }
 static void CMPropagateAttachments(CMSampleBufferRef a, CMSampleBufferRef b) { carry(a, b); } static CFTypeRef CMGetAttachment(CMSampleBufferRef s, CFStringRef k, void *m) { (void)m; return CFDictionaryGetValue(s, k); } static void CMSetAttachment(CMSampleBufferRef s, CFStringRef k, CFTypeRef v, int m) { assert(m == 1); CFDictionarySetValue(s, k, v); }
 /* the rest of the phone */
-static uint64_t now_us = 1000000; static uint64_t clock_gettime_nsec_np(int c) { (void)c; return now_us * 1000; }
+static uint64_t now_us = 1000000; static uint64_t test_clock(int c) { (void)c; return now_us * 1000; }
+#define clock_gettime_nsec_np test_clock      /* a Mac has it already */
 #undef CLOCK_UPTIME_RAW
 #define CLOCK_UPTIME_RAW 8
 enum { NOTIFY_STATUS_OK = 0, DISPATCH_TIME_NOW = 0, QOS_CLASS_UTILITY = 0x11 }; static uint64_t notice = 9;

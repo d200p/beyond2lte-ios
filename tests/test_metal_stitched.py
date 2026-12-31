@@ -172,12 +172,13 @@ static const char *name_of(struct b2l_mtl_function *f) { return f->name; }
 static const void *library_bytes(struct b2l_mtl_function *f, size_t *n) { *n = f->size; return f->library; }
 static bool unread; static struct b2l_mtl_library *new_data(void *d, const void *b, size_t n, char *why, size_t room) { (void)d; assert(n == 6 && !memcmp(b, "joined", 6)); if (unread) { snprintf(why, room, "not read"); return NULL; } return calloc(1, sizeof(struct b2l_mtl_library)); }
 static unsigned count_of(struct b2l_mtl_library *l) { (void)l; return 1; }
-static void let_go(void *p) { (void)p; }
+static void let_go(struct b2l_mtl_library *p) { (void)p; }
+static void let_function_go(struct b2l_mtl_function *p) { (void)p; }
 static struct { struct b2l_mtl_signature *(*function_signature)(struct b2l_mtl_function *, char *, size_t); int32_t (*function_stage)(struct b2l_mtl_function *);
 	const char *(*function_name)(struct b2l_mtl_function *); const void *(*function_library)(struct b2l_mtl_function *, size_t *);
 	struct b2l_mtl_library *(*library_new_data)(void *, const void *, size_t, char *, size_t); unsigned (*library_count)(struct b2l_mtl_library *);
 	void (*library_release)(struct b2l_mtl_library *); void (*function_release)(struct b2l_mtl_function *); }
-    table = { signature_of, stage_of, name_of, library_bytes, new_data, count_of, (void (*)(struct b2l_mtl_library *))let_go, (void (*)(struct b2l_mtl_function *))let_go }, *mtl = &table;
+    table = { signature_of, stage_of, name_of, library_bytes, new_data, count_of, let_go, let_function_go }, *mtl = &table;
 static void *mdev;
 static id library_wrap(struct b2l_mtl_library *l, const char *w, uint64_t t0) { (void)w; (void)t0; free(l); return new_object("ours"); }
 static struct b2l_mtl_function *mesa_function(id f) { return f && !strcmp(f->cls, "function") ? ((struct function_state *)f->state)->mf : NULL; }
