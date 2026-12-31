@@ -4709,7 +4709,8 @@ B2LMali::displayLook(bool still)
 		    "kHz%s\n", errors, restKHz[restDisplay], displayFull ? "" : "; at its highest from now on");
 		displayFull = true;
 	}
-	if (errors != 0 && displayLooks >= B2L_DISP_GRACE && memoryEased != 0 && nowNS() - memoryEased < 1000000000ull && __atomic_exchange_n(&gB2LMemEase, 0, __ATOMIC_ACQ_REL) != 0) {
+	if (errors != 0 && displayLooks >= B2L_DISP_GRACE && memoryEased != 0 && nowNS() - memoryEased < 1000000000ull &&
+	    __atomic_exchange_n(&gB2LMemEase, 0, __ATOMIC_ACQ_REL) != 0) {
 		b2l_diag_record("B2L GPU MEMORY: OFF until the next start: the link to the panel complained (%x) with the memory slower\n", errors);
 	}
 	const uint32_t want = displayFull ? B2L_DISP_MOST_KHZ : still ? resting : moving;

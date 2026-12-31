@@ -68,6 +68,8 @@ static uint64_t mach_absolute_time(){return now+=10;}
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns){*ns=t;}
 static void nanoseconds_to_absolutetime(uint64_t ns,uint64_t *t){*t=ns;}
 static unsigned traces,begins,ends;
+#define B2L_PAGES_UNCLAIMED 10000       /* round 177: test_scaler.py */
+static void b2l_pages_unclaimed() {}
 __attribute__((format(printf,1,2))) static void b2l_diag_record(const char *f,...){
  char b[512];va_list a;va_start(a,f);vsnprintf(b,sizeof(b),f,a);va_end(a);++traces;
  if(strstr(b,"B2L FB COPY")&&strstr(b," begin "))++begins;
