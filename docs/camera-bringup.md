@@ -434,7 +434,8 @@ To read: `B2L scale N: 4032x3024 '420f' 0,0 4032x3024 -> ...: by the processor`,
 pixel transfer node multiplies `FinalCropRect` by the picture's size as well, saw a source thousands of times too wide for 1920x1080,
 and since a scaler goes down 16 times at most it wanted a picture in between of 30720x17280, for every frame. The kernel refused each
 one ("B2L SURF FORMAT: '420v' 30720x17280 ... NOT MADE"). With the crop in parts of the picture there is nothing in between. What is not
-known is whether the software HEVC encoder keeps up with 1080p.
+known is whether the software HEVC encoder keeps up with 1080p. (Round 177: such films go to the video block,
+[video-decoder.md](video-decoder.md).)
 
 The one photograph that was saved in that boot is a corner of the scene, a few dozen pixels, enlarged to 4032x3024: the same mistake.
 

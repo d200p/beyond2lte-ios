@@ -199,7 +199,7 @@ an iPhone for a tenth of a second or more. In SpringBoard now no window is round
 The film Tips shows is H.264 with ten bits a sample and 4:2:2 color (High 4:2:2 profile, 2880 by 720, 300 pictures). An iPhone's video block
 reads it. The S10's does ten bits of HEVC and VP9, but H.264 with eight bits and 4:2:0 only; Apple's decoder in software answers
 `codecBadDataErr` for each picture. So this port reads such films itself (`userspace/b2l_h264.h`, `docs/video-decoder.md`, round 162).
-HDR films in HEVC with ten bits are still work for the video block.
+HDR films in HEVC with ten bits go to the video block since round 177.
 
 ### An application's first 200 ms
 

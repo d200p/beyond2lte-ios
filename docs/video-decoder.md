@@ -1,7 +1,8 @@
 # Video: the Exynos 9820's codec block
 
-Round 136 (decoding; it runs on the phone since boot 139) and round 151
-(encoding, below; not on the phone yet). Before, H.264 and HEVC were decoded
+Round 136 (decoding; it runs on the phone since boot 139), round 151
+(encoding H.264, below) and round 177 (ten bits, 4K, HEVC encoding, at the
+end; not on the phone yet). Before, H.264 and HEVC were decoded
 by iOS's software decoders alone. The driver and the decoder library are Scion's for
 the Galaxy S9 ([third-party](third-party.md)); on that phone H.264 has run
 under iOS 27, HEVC has not.
@@ -28,8 +29,8 @@ the rest of the boot, and video stays in software as before. A mark on the
 disk (`/usr/local/lib/.b2l-mfc-start`) keeps a block that would bring the
 phone down from doing it at every boot.
 
-Taken: 8-bit 4:2:0 H.264 and HEVC, one stream at a time. Everything else
-goes on to iOS's software decoders.
+Taken: 8-bit 4:2:0 H.264, HEVC of eight and ten bits, up to 4K, one stream
+at a time. Everything else goes on to iOS's software decoders.
 
 `b2l_mfc=0`: no device. `b2l_mfc=2`: H.264 only. Log lines: `B2L MFC:`.
 
@@ -104,7 +105,7 @@ software HEVC encoder). The registers, the order of the commands and the sizes
 of the buffers are facts from Samsung's kernel for the phone (GPL, nothing
 copied), the first values of the settings from its own device tree.
 
-**H.264 only**, for three clients: airplayd ('ftvc', CarPlay's picture),
+**H.264** (HEVC since round 177, below), for three clients: airplayd ('ftvc', CarPlay's picture),
 cameracaptured ('avc1', films) and videocodecd ('avc1', apps). In each the same
 object stands in front of iOS's encoder with a higher rating. At the first
 picture it reads what the client set from that encoder (rate, limits, profile,
@@ -133,8 +134,7 @@ transforms in high profile, the rate kept by the time that really passes.
 `b2l-vtenc: in airplayd: the car's picture, 1920 x 640, goes to the phone's
 video block: ...` or `stays with iOS's encoder: <why>`.
 
-Left: HEVC (HEIC photographs stay with iOS's software encoder), and other
-clock rates: the block runs at what the boot chain left.
+Left: photographs (HEIC), which stay with iOS's software encoder.
 
 ### Round 171: power only while it is used
 
@@ -144,3 +144,63 @@ is the stock kernel's), the monitor is told and the power goes. The next client 
 not repeated. The first time in a boot is tried under a mark of its own (`/usr/local/lib/.b2l-video-off`), the first return under
 the block's old one. `b2l_mfc_rest=0`: as before. To read: `B2L BLOCKS: mfc, the video's, has no power until somebody wants it`,
 `B2L MFC: power: it runs again after a rest without power, in N us`.
+
+## Round 177: ten bits, 4K, and films recorded in HEVC
+
+### Decoding
+
+- **HEVC of ten bits (Main 10).** The block writes P010, which is CoreVideo's 'x420' ('xf20' for the full range): ten bits at the top of
+  sixteen, rows of twice the length. The first film of ten bits in a boot has a test of its own (a stream of six pictures, each compared bit
+  for bit); if it is wrong, ten bits stay in software and eight bits are not touched. `b2l_mfc_10bit=0`.
+- **Colors and light.** VideoToolbox puts the format's own colors, HDR10 values and light on every picture by itself. What only the stream says
+  (three messages before a picture) is read in `userspace/b2l_video_facts.h` and put where the format says nothing.
+- **Who maps HDR to this display:** QuartzCore's own shaders, in backboardd, on the GPU. Our Metal layer gives them 'x420' through a copy of
+  eight bits a channel (`scripts/mesa/b2l-target/b2l_ycc.h`), so the last two bits are lost there: slow gradients can show steps. The device tree
+  announces an sRGB display, so AVPlayer takes the SDR version of a film on the network where there is one.
+- **4K.** The limit was 128 MB of frames; it is 448 MB (256 with 6 GB of memory), as pages anywhere, only while such a film plays: 4K of
+  eight bits takes about 12 MB a frame, of ten 24. `b2l_mfc_4k=0`: the old limit.
+- **The clock follows the film** (`mfc/b2l_mfc_rate.h`): 267 MHz up to 1080p60 and for 4K24, 400 for 4K30, 666 for 4K60, asked of the
+  firmware with its voltage and given back at the end; from 400 on the memory's clock does not rest. `b2l_mfc_khz=N` holds it still.
+- **Shown frames kept:** as many as fit in 64 MB, from 6 to 20 (4 or 5 of 4K). With six, the pool of a small film gave a frame out again before
+  the player had shown it (found by Scion, scion-kernel's PR 1128). `b2l_mfc_recent=N`.
+
+### Encoding in HEVC
+
+The Camera app records in 'hvc1', so its films went to iOS's software encoder whatever the block could do. The block encodes HEVC Main of eight
+bits through the same device; the object of round 151 stands in front of the software HEVC encoder in cameracaptured and in videocodecd (the
+apps' exports). What stays with the software: ten bits, stills, a photograph's tiles, a quality asked for without a rate, two passes, a third
+film at a time, and whatever the block refuses.
+
+HEVC has its own test (eight pictures encoded, decoded by the block and compared) and its own mark, `/usr/local/lib/.b2l-mfc-enc-hevc`, before
+its first film. A wrong one leaves H.264 as it is. While a car's picture is encoded it is not tested: that film is the software's.
+`b2l_mfc_enc_hevc=0`: no HEVC, and nothing in front of iOS's encoder.
+
+**CarPlay's encoder is the same.** Three tests hold, as one number each taken from round 176's files, every register its session writes in
+its order (`test_mfc_enc_same.py`), every byte given to the device and to the client (`test_vtenc_hw.py`), and every call, log line and object
+of its front (`test_vtenc_car.py`). It asks for no clock of its own.
+
+### "Is it decoded by hardware?"
+
+`VTIsHardwareDecodeSupported()` looks among the decoders of the process that asks; ours were known in videocodecd alone. Now apps and
+mediaplaybackd are told yes for H.264 and HEVC (`userspace/b2l_video_answer.h`), so that HEVC versions of a film on the network are not put
+behind. VP9 and AV1 stay no. `b2l_video_answer=0`.
+
+### To read
+
+    B2L MFC: self-test: HEVC 10-bit is right, ...
+    B2L MFC: device: a session: HEVC 3840x2160, profile 2, level 153, N slots, rows of ..., N shown ones kept
+    B2L MFC: the block's clock: 666 MHz
+    B2L MFC: device: the session ends: ... (pictures, time for each, pictures a second)
+    B2L MFC: encoder: HEVC: RIGHT: films go to the block
+    B2L MFC: encoder 0: cameracaptured: HEVC, 1920x1080 in rows of ..., N kbit/s (an average), 30 a second, ...
+    b2l-vtenc: in cameracaptured: a film (HEVC), 1920 x 1080, goes to the phone's video block: ...   (or: stays with iOS's encoder: <why>)
+    B2LMFC[N]: in mediaplaybackd: H.264 and HEVC said to be decoded by hardware, in videocodecd: 2 of 2
+
+### Not done: VP9
+
+The block decodes it, but it is not a small step: its frames refer to eight others by a list of its own, a packet can hold several pictures and one
+that is only shown again, sizes change inside a stream, and VideoToolbox lets a program have 'vp09' only when the program asks for it by name.
+Sites offered "no" send H.264 or HEVC, which the block takes.
+
+Tests: `test_mfc_driver.py` (`tests/mfc/large_scenes.h`, `encoder_scenes.h`), `test_mfc_session.py`, `test_mfc_rate.py`, `test_mfc_enc_same.py`,
+`test_video_facts.py`, `test_vtenc_hw.py`, `test_vtenc_car.py`, `test_video_answer.py`.

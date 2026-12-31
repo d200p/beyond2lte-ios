@@ -412,6 +412,7 @@ None of it has been on the phone: build 160 will say what each is worth.
   sites were written wrong now and then: groups of eight, aligned to eight, the odd ones a copy of the even (boot 185, two photographs of four). Asked for
   before the bus is made fast, given back once it is slow.
 - **The video block** at 267 MHz for 134: the same voltage (0.58 V), half the time. `b2l_mfc_khz=0`: as before.
+  Since round 177 a 4K film asks for 400 to 666 MHz, with their voltage, while it plays ([video](video-decoder.md)).
 - **CarPlay with the phone's display off** (boot 187: 2651 mW, 550 of them the two faster clusters, raised 97 % of the time for 8 % of work): a cluster
   goes up for a busy processor of its own alone, and is back after 0.3 s. `b2l_cpu_car=0`: as before.
 
