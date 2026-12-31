@@ -3,9 +3,10 @@
 from pathlib import Path
 import os,shlex,subprocess,tempfile
 root=Path(__file__).resolve().parents[1];arm=root/'xnu-overlay/iokit/Kernel/arm'
-s=(arm/'B2LInput.cpp').read_text();body=s[s.index('void B2LInput::poll('):s.index('void B2LInput::stop(')]
+s=(arm/'B2LInput.cpp').read_text(encoding='utf-8');body=s[s.index('void B2LInput::poll('):s.index('void B2LInput::stop(')]
 lift=s[s.index('    void liftAll(){'):s.index('    uint32_t r(')]
 body+=s[s.index('/* False: nothing of the fingers'):s.index('/* Round 164: the trial B2LBattery.cpp asks')]
+body+=s[s.index('/* From an interrupt or a thread: a look at once.'):s.index('void B2LInput::initializeTouch()')]
 pre=r'''
 #include <cassert>
 #include <cstdint>
@@ -22,6 +23,7 @@ extern "C" {
 #include "b2l_touch_kinds.h"
 #include "b2l_touch_power.h"
 #include "b2l_touch_tap.h"
+#include "b2l_input_rest.h"
 }
 struct OSObject{};
 struct IOTimerEventSource{unsigned ms=0,us=0;void setTimeoutMS(unsigned n){ms=n;us=0;}void setTimeoutUS(unsigned n){us=n;ms=0;}};
@@ -57,6 +59,13 @@ static bool PE_parse_boot_argn(const char*n,void*p,unsigned s){assert(!strcmp(n,
 #define B2L_INPUT_SETTLE_MS 8
 void IOLog(const char*,...){}
 void b2l_diag_record(const char*,...){}
+class B2LInput;struct IOInterruptEventSource{unsigned count=0;void interruptOccurred(void*,void*,int){++count;}};
+/* round 177: the pins' block, over the same registers as the driver's looks (tests/test_wake_pins.py has the real one) */
+static uint8_t *wires;static uint32_t pins_open,pins_came,pins_at;static bool pins_dead;static unsigned pins_opened;static void (*pins_between)();
+extern "C" uint32_t b2l_pins_levels(){uint32_t v=0;for(unsigned b=0;b<4;++b)v|=(uint32_t)wires[b*0x20+4]<<8*b;return v;}
+extern "C" void b2l_pins_open(uint32_t p){if(pins_between)pins_between();++pins_opened;pins_open=p;pins_came=0;pins_at=b2l_pins_levels();}
+extern "C" uint32_t b2l_pins_shut(){pins_open=0;const uint32_t c=pins_came;pins_came=0;return c;}
+static uint32_t gB2LTouchRestAsked;
 using Event=std::array<uint8_t,8>;
 struct Read{uint8_t cmd;std::vector<uint8_t> bytes;bool ok;};
 static Event touch(unsigned id,unsigned action,unsigned x,unsigned y,unsigned remaining){
@@ -99,6 +108,9 @@ LIFTALL
  }
  void initializeTouch(){assert(initPending&&uptimeUS()>=nextInitUS);++initCalls;++initAttempts;initPending=false;touch=true;}
  static void poll(OSObject*,IOTimerEventSource*);
+ IOTimerEventSource*timer=nullptr;IOInterruptEventSource pinSource;IOInterruptEventSource*told_by=&pinSource;struct b2l_input_rest rest={};volatile uint32_t called=0;
+ static void pinMoved(void*);static void pinCalled(OSObject*,IOInterruptEventSource*,int);void lookNow();
+ void sleepUntil(IOTimerEventSource*,uint64_t,bool,bool,unsigned);
 };
 '''
 post=r'''
@@ -207,6 +219,58 @@ int main(){
   assert(keys.size()==2&&keys[0]==1&&keys[1]==0&&!s.next&&looks<22);
   display_off=0;
  }
+ /* Round 177: asleep in the dark until a pin moves. `watch' has time pass until the timer or a pin's interrupt brings the next look. */
+ {auto pin=[&](B2LInput&s,unsigned bit,bool down){uint32_t*r=(uint32_t*)(s.backing+bit/8*0x20+4);if(down)*r&=~(1u<<bit%8);else *r|=1u<<bit%8;
+   const uint32_t moved=(b2l_pins_levels()^pins_at)&pins_open;if(moved&&!pins_dead){pins_open&=~moved;pins_came|=moved;pins_at^=moved;B2LInput::pinMoved(&s);}};
+  struct Event{uint64_t at;unsigned bit;bool down;};
+  unsigned looks=0;
+  auto watch=[&](B2LInput&s,uint64_t for_us,std::vector<Event> events){const uint64_t end=tick+for_us;uint64_t next=tick+timer.ms*1000;size_t e=0;looks=0;
+   for(auto&x:events)x.at+=end-for_us;
+   while(tick<end){tick=e<events.size()&&events[e].at<next?events[e].at:next;if(tick>end){tick=end;break;}
+    const unsigned had=s.pinSource.count;
+    if(e<events.size()&&events[e].at==tick){pin(s,events[e].bit,events[e].down);++e;}
+    if(s.pinSource.count!=had){++looks;B2LInput::pinCalled(&s,s.told_by,1);next=tick+timer.ms*1000;}
+    else if(tick>=next){++looks;B2LInput::poll(&s,&timer);next=tick+timer.ms*1000;}}};
+  const unsigned side=20,up=3,down=4,bixby=6,jack=18,glass=8;
+  auto begins=[&](B2LInput&s,bool proven){s.timer=&timer;wires=s.backing;gB2LInput=&s;pins_open=pins_came=0;pins_dead=false;pins_between=nullptr;pins_at=b2l_pins_levels();keys.clear();
+   s.rest.on=true;s.rest.proven=proven;s.rest.levels=b2l_pins_levels();s.touch=false;s.tap.never=true;tick=100000000;s.rest.moved_us=tick;display_off=1;s.pinSource.count=0;B2LInput::poll(&s,&timer);};
+  /* until the side key's interrupt has come once, every 30 ms as ever; then a press in the dark, and it is believed */
+  {B2LInput s;begins(s,false);watch(s,20000000,{});assert(timer.ms==30&&looks>600&&!s.rest.rests);
+   watch(s,1000000,{{5000,side,true},{105000,side,false}});assert(s.rest.proven&&keys.size()==2);watch(s,5000000,{});assert(timer.ms==2000&&s.rest.rests==1);
+   watch(s,60000000,{});assert(looks<=31&&keys.size()==2);}
+  /* with the display on it is proven by the press that turns it off; a line never seen to tell leaves all as it was */
+  {B2LInput s;begins(s,false);display_off=0;watch(s,1000000,{{5000,side,true},{105000,side,false}});assert(s.rest.proven&&keys.size()==2);
+   const unsigned opened=pins_opened;watch(s,1000000,{});assert(pins_opened==opened&&!pins_open);display_off=1;watch(s,10000000,{});assert(timer.ms==2000);
+   /* the display on without a key: at once */
+   display_off=0;const unsigned c=s.pinSource.count;b2l_input_kick();assert(s.pinSource.count==c+1);B2LInput::pinCalled(&s,s.told_by,1);assert(timer.ms<=16&&!s.touchResting&&!pins_open);
+   B2LInput t;begins(t,false);pins_dead=true;display_off=0;watch(t,3000000,{{5000,side,true},{105000,side,false},{1005000,side,true},{1105000,side,false}});
+   assert(!t.rest.proven&&t.rest.over&&keys.size()==4);display_off=1;watch(t,9000000,{});assert(timer.ms==30&&!pins_open);}
+  /* every key, 50 ms, whenever it falls in the sleep: one press, one release, told within some 10 ms; spikes are none; the jack's line is heard */
+  for(unsigned k:{side,up,down,bixby})for(unsigned phase=0;phase<2100000;phase+=70000){
+   B2LInput s;begins(s,true);watch(s,6000000,{});assert(timer.ms==2000);
+   const unsigned heard=jack_looks;
+   watch(s,3000000,{{phase,k,true},{phase+50000,k,false},{phase+200000,k,true},{phase+203000,k,false},{phase+400000,jack,true},{phase+500000,jack,false}});
+   const int n=k==side?0:k==up?1:k==down?2:3;assert(keys.size()==2&&keys[0]==2*n+1&&keys[1]==2*n&&looks<110&&jack_looks>heard+3);
+   assert(s.rest.calls==1);watch(s,5000000,{});assert(timer.ms==2000);}
+  /* a key held down keeps the looks as they were: the disks and the recovery are still three seconds of two keys */
+  {B2LInput s;begins(s,true);watch(s,6000000,{});recovery_requests=0;watch(s,4000000,{{500000,up,true},{600000,down,true}});assert(recovery_requests&&timer.ms==30);recovery_requests=0;}
+  /* moved between the look and the opening: nobody tells of that, and it is seen all the same */
+  {B2LInput s;begins(s,true);static B2LInput*one;one=&s;watch(s,3990000,{});pins_between=[]{*(uint32_t*)(one->backing+0x44)&=~(1u<<4);pins_between=nullptr;};
+   watch(s,100000,{});assert(!pins_between&&keys.size()==1&&!s.rest.misses);}
+  /* an interrupt that is lost: seen by the clock, and after three the sleeps are over until the next start */
+  {B2LInput s;begins(s,true);pins_dead=true;for(unsigned i=0;i<3;++i){watch(s,6000000,{});assert(timer.ms==2000&&!s.rest.over);watch(s,6000000,{{100000,side,true},{4100000,side,false}});}
+   assert(s.rest.over&&keys.size()==6);watch(s,9000000,{});assert(timer.ms==30);}
+  /* two taps: the chip's line ends the sleep only while it listens; a chip on its way, or a line that stays down, is looked at as before */
+  {B2LInput s;begins(s,true);s.tap.never=false;s.tap.where=B2L_TT_LISTENING;watch(s,6000000,{});assert(timer.ms==2000&&(pins_open>>glass&1));
+   watch(s,50000,{{10000,glass,true}});assert(looks==2&&timer.ms==30);watch(s,9000000,{});assert(timer.ms==30);pin(s,glass,false);watch(s,9000000,{});assert(timer.ms==2000);
+   s.tap.where=B2L_TT_COMING;s.tap.never=false;watch(s,2100000,{});assert(timer.ms==10);
+   s.tap.where=B2L_TT_AWAKE;s.tap.never=true;watch(s,6000000,{});assert(timer.ms==2000&&!(pins_open>>glass&1));pin(s,glass,true);watch(s,6000000,{});assert(timer.ms==2000&&!s.rest.misses);}
+  /* a trial that is asked for, a chip to be set up: at the old pace until it is done */
+  {B2LInput s;begins(s,true);s.touch=true;gB2LTouchRestAsked=1;watch(s,9000000,{});assert(timer.ms==30);s.power.where=B2L_TP_DARK;watch(s,5000000,{});assert(timer.ms==2000);
+   gB2LTouchRestAsked=0;s.power.where=B2L_TP_POWERED;s.touch=false;s.initPending=true;s.nextInitUS=tick+30000000;watch(s,9000000,{});assert(timer.ms==30);}
+  /* left alone, or a pin that is not to be had */
+  {B2LInput s;begins(s,true);s.rest.on=false;const unsigned opened=pins_opened;watch(s,9000000,{});assert(timer.ms==30&&pins_opened==opened);}
+  display_off=0;gB2LInput=nullptr;}
  // A moving finger: 8 ms, and the CPUs told at each event; 16 ms a second after the last one.
  {B2LInput s;unsigned before=boosts;s.add(0x60,{event(1,10,20,0)});B2LInput::poll(&s,&timer);assert(timer.ms==8&&boosts==before+1);
   s.add(0x60,{event(3,10,20,0)});B2LInput::poll(&s,&timer);assert(timer.ms==8&&boosts==before+2);
@@ -334,9 +398,25 @@ int main(){
   assert(fast[0]==0x01f0ff00&&fast[1]==0x030003e0&&fast[2]==0x00210000);}
 }
 '''
+rest=(arm/'b2l_input_rest.h').read_text(encoding='utf-8')
+whole=(pre.replace('LIFTALL',lift)+body+post).replace('#include "b2l_input_rest.h"',rest)
+# round 177: each of these must be noticed
+broken=[('if(!b2l_ir_stays(&rest,now,b2l_pins_levels()))longer=0;',''),
+ ('	r->levels = levels;\n	r->moved_us = now;\n	return false;','	r->moved_us = now;\n	return false;'),
+ ('++r->misses >= B2L_IR_MISSES','false'),('	if (!r->proven) {\n		r->open = B2L_IR_SIDE;\n	} else if','	if'),
+ ('(came & B2L_IR_SIDE) != 0 && !r->proven','!r->proven'),(' | (listens ? B2L_IR_TOUCH : 0)',''),
+ ('busy||(listens&&!(rest.levels&B2L_IR_TOUCH))','busy'),('dark && !busy &&','dark &&'),
+ ('if(told_by)told_by->interruptOccurred(NULL,NULL,0);',''),('B2L_IR_KEYS             (B2L_IR_SIDE | 1u << 3 |','B2L_IR_KEYS             (B2L_IR_SIDE |')]
+def build(td,name,text):
+ p=Path(td);(p/(name+'.cpp')).write_text(text,encoding='utf-8')
+ subprocess.run(shlex.split(os.environ.get('CXX','clang++'))+['-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-parameter','-fsanitize=address,undefined','-I',str(arm),str(p/(name+'.cpp')),str(p/'parser.o'),'-o',str(p/name)],check=True)
+ try: return subprocess.run([str(p/name)],capture_output=name!='test',timeout=60).returncode
+ except subprocess.TimeoutExpired: return -1
 with tempfile.TemporaryDirectory(prefix='b2l-input-poll-') as td:
- p=Path(td);(p/'test.cpp').write_text(pre.replace('LIFTALL',lift)+body+post)
+ p=Path(td)
  subprocess.run(shlex.split(os.environ.get('CC','clang'))+['-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(arm),'-c',str(arm/'B2LSecTsParser.c'),'-o',str(p/'parser.o')],check=True)
- subprocess.run(shlex.split(os.environ.get('CXX','clang++'))+['-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(arm),str(p/'test.cpp'),str(p/'parser.o'),'-o',str(p/'test')],check=True)
- subprocess.run([str(p/'test')],check=True)
-print('actual poll + real parser: FIFO ordering, 32-record bound, 31 backlog, partial failure, cutoff, timing, display-off, finger cadence, interrupt line, 400 kHz, ten fingers PASS')
+ assert build(td,'test',whole)==0
+ for k,(old,new) in enumerate(broken):
+  assert whole.count(old)==1,old
+  assert build(td,'broken%d'%k,whole.replace(old,new))!=0,(old,new)
+print('actual poll + real parser: asleep until a pin moves (%d broken variants noticed), FIFO ordering, 32-record bound, 31 backlog, partial failure, cutoff, timing, display-off, finger cadence, interrupt line, 400 kHz, ten fingers PASS'%len(broken))

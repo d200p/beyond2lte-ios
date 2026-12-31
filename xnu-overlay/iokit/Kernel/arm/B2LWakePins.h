@@ -12,6 +12,8 @@
  *
  * Registers: the pin's function (0xf: interrupt; its level is read all the same), 0x700 the kind (1: while high), 0x900 the masks,
  * 0xa00 what is pending. Facts from Samsung's published kernel (GPL: nothing copied).
+ *
+ * Round 177: and pins that are only watched, for a driver that goes on by itself, at the end of this file.
  */
 #ifndef B2L_WAKE_PINS_H
 #define B2L_WAKE_PINS_H
@@ -39,14 +41,32 @@ wakePinHigh(unsigned pin)
 	return (*(volatile uint32_t *)(b2l_power_gpio + pin / 8 * 0x20 + 4) >> (pin % 8) & 1u) != 0;
 }
 
-/* (No lock: that word's bit is the handler's and the one thread's, which never both change it.) */
+/* Eight pins have one word, and since round 177 two threads and their interrupts have pins in the same one: a lock of its own, held
+ * for a read and a write with the interrupts off, so never long and never by whoever is interrupted here. */
+static inline void
+wakePinsMask(uint32_t pins, bool masked)
+{
+	static volatile uint32_t held;
+	const boolean_t on = ml_set_interrupts_enabled(FALSE);
+
+	while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE)) {
+	}
+	for (unsigned bank = 0; bank < B2L_WAKE_PINS / 8; bank++) {
+		const uint32_t bits = pins >> 8 * bank & 0xffu;
+		if (bits != 0) {
+			volatile uint32_t *const word = wakePinWord(B2L_WAKE_MASK, 8 * bank);
+			*word = masked ? *word | bits : *word & ~bits;
+		}
+	}
+	__builtin_arm_dsb(15);
+	__atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+	(void)ml_set_interrupts_enabled(on);
+}
+
 static inline void
 wakePinMask(unsigned pin, bool masked)
 {
-	volatile uint32_t *const word = wakePinWord(B2L_WAKE_MASK, pin);
-
-	*word = masked ? *word | 1u << pin % 8 : *word & ~(1u << pin % 8);
-	__builtin_arm_dsb(15);
+	wakePinsMask(1u << pin, masked);
 }
 
 static int
@@ -130,6 +150,119 @@ b2l_wake_pin_kick(unsigned pin)
 	if (__atomic_load_n(&p->waiting, __ATOMIC_SEQ_CST)) {
 		thread_wakeup((event_t)&p->waiting);
 	}
+}
+
+/* Whether that pin's interrupt has been seen to come: whoever waits for it may sleep for as long as it likes. */
+extern "C" bool
+b2l_wake_pin_tells(unsigned pin)
+{
+	const struct b2l_wake_pin *const p = &b2l_wake_pins[pin % B2L_WAKE_PINS];
+
+	return p->ready == 1 && __atomic_load_n(&p->came, __ATOMIC_ACQUIRE) != 0;
+}
+
+/*
+ * Round 177: pins that are only watched. B2LInput.cpp has one look at the keys, the codec's line and the touch chip's after the other;
+ * in the dark, with nothing going on, it opens them (b2l_pins_open), sleeps, and is told when one moves, either way. Each comes once:
+ * its interrupt shuts it, and it stays shut until the driver opens it again, so a wire that trembles costs one interrupt a look. What
+ * came is told by b2l_pins_shut(), with what the block has marked and nobody has taken yet. One driver, and one thread of it.
+ */
+#define B2L_WAKE_EITHER         4u              /* of the kinds: whichever way it moves */
+
+static struct {
+	void (*tell)(void *);
+	void *who;
+	volatile uint32_t open, came;
+	uint32_t pins;
+} b2l_pins_watched;
+
+static int
+watchedPinMoved(void *context, unsigned intid __unused)
+{
+	const unsigned pin = (unsigned)(uintptr_t)context;
+	const uint32_t bit = 1u << pin;
+
+	wakePinsMask(bit, true);
+	*wakePinWord(B2L_WAKE_PENDING, pin) = 1u << pin % 8;
+	__builtin_arm_dsb(15);
+	if ((__atomic_fetch_and(&b2l_pins_watched.open, ~bit, __ATOMIC_ACQ_REL) & bit) == 0) {
+		return 0;               /* nobody had asked: counted, and too many of them turn the line off (b2l_gic_spi.h) */
+	}
+	__atomic_fetch_or(&b2l_pins_watched.came, bit, __ATOMIC_ACQ_REL);
+	b2l_pins_watched.tell(b2l_pins_watched.who);
+	return 1;
+}
+
+/* Once, from a thread: `tell' is called in the interrupt. Returns the pins that can be watched; they are shut. */
+extern "C" uint32_t
+b2l_pins_watch(uint32_t pins, void (*tell)(void *), void *who)
+{
+	if (b2l_power_gpio == NULL || tell == NULL || b2l_pins_watched.tell != NULL) {
+		return 0;
+	}
+	b2l_pins_watched.who = who;
+	b2l_pins_watched.tell = tell;
+	for (unsigned pin = 0; pin < B2L_WAKE_PINS; pin++) {
+		if ((pins >> pin & 1u) == 0) {
+			continue;
+		}
+		wakePinMask(pin, true);
+		b2l_pins_rmw(wakePinWord(B2L_WAKE_KIND, pin), 0xfu << pin % 8 * 4, B2L_WAKE_EITHER << pin % 8 * 4);
+		b2l_pins_rmw((volatile uint32_t *)(b2l_power_gpio + pin / 8 * 0x20), 0xfu << pin % 8 * 4, 0xfu << pin % 8 * 4);
+		*wakePinWord(B2L_WAKE_PENDING, pin) = 1u << pin % 8;
+		__builtin_arm_dsb(15);
+		if (b2l_spi_attach(32 + 5 + pin, watchedPinMoved, (void *)(uintptr_t)pin) == KERN_SUCCESS) {
+			b2l_pins_watched.pins |= 1u << pin;
+		}
+	}
+	return b2l_pins_watched.pins;
+}
+
+/* The levels of all 32, as the wires are. */
+extern "C" uint32_t
+b2l_pins_levels(void)
+{
+	uint32_t levels = 0;
+
+	for (unsigned bank = 0; b2l_power_gpio != NULL && bank < B2L_WAKE_PINS / 8; bank++) {
+		levels |= (*(volatile uint32_t *)(b2l_power_gpio + bank * 0x20 + 4) & 0xffu) << 8 * bank;
+	}
+	return levels;
+}
+
+/* From here on what moves is told. What moved before is forgotten: the levels are to be looked at after this. */
+extern "C" void
+b2l_pins_open(uint32_t pins)
+{
+	pins &= b2l_pins_watched.pins;
+	for (unsigned bank = 0; bank < B2L_WAKE_PINS / 8; bank++) {
+		if ((pins >> 8 * bank & 0xffu) != 0) {
+			*wakePinWord(B2L_WAKE_PENDING, 8 * bank) = pins >> 8 * bank & 0xffu;
+		}
+	}
+	__builtin_arm_dsb(15);
+	if (pins != 0) {
+		__atomic_fetch_or(&b2l_pins_watched.open, pins, __ATOMIC_ACQ_REL);
+		wakePinsMask(pins, false);
+	}
+}
+
+/* No more of it; the pins that have moved since they were opened. */
+extern "C" uint32_t
+b2l_pins_shut(void)
+{
+	const uint32_t open = __atomic_exchange_n(&b2l_pins_watched.open, 0, __ATOMIC_ACQ_REL);
+	uint32_t moved = 0;
+
+	if (open != 0) {
+		wakePinsMask(open, true);
+		for (unsigned bank = 0; bank < B2L_WAKE_PINS / 8; bank++) {
+			if ((open >> 8 * bank & 0xffu) != 0) {
+				moved |= (*wakePinWord(B2L_WAKE_PENDING, 8 * bank) & open >> 8 * bank & 0xffu) << 8 * bank;
+			}
+		}
+	}
+	return moved | __atomic_exchange_n(&b2l_pins_watched.came, 0, __ATOMIC_ACQ_REL);
 }
 
 #endif

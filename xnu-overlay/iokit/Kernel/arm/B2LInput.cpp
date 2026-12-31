@@ -7,6 +7,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <arm64/b2l_early.h>
@@ -21,6 +22,7 @@ extern "C" {
 #include "b2l_touch_kinds.h"
 #include "b2l_touch_power.h"
 #include "b2l_touch_tap.h"
+#include "b2l_input_rest.h"
 }
 extern "C" int b2l_pmic_rw(uint32_t type,uint32_t reg,uint32_t func,uint8_t *v);    /* B2LMali.cpp: 0 done; func 0 read, 1 write */
 extern "C" void b2l_hid_key(int,int);
@@ -34,13 +36,18 @@ extern "C" int b2l_fb_display_is_off(void);
 extern "C" uint32_t b2l_report_apart(uint32_t seconds);  /* osfmk/arm64/b2l_persistent_log.c: rarer in a long dark */
 extern "C" void b2l_fb_answer_finger(int);       /* B2LFramebuffer.cpp: how the screen answers */
 extern "C" void b2l_cpu_touch_boost(void);      /* B2LMali.cpp: the CPUs up at once */
+extern "C" uint32_t b2l_pins_watch(uint32_t pins,void (*tell)(void *),void *who);       /* B2LWakePins.h, and the three below */
+extern "C" uint32_t b2l_pins_levels(void);
+extern "C" void b2l_pins_open(uint32_t pins);
+extern "C" uint32_t b2l_pins_shut(void);
 /* Boot 62: with the display off the touch reads went on, 50 a second at about
  * 2 ms of polled bus each (9 % of a core), through 4.4 h of standby that cost 52 %
  * of the battery. Display off: no touch reads, the keys alone. */
 /* Display on: b2l_touch_bus.h, 8 ms while a finger moves and 16 ms at rest. */
 /* Round 142: every 100 ms and two looks to believe a key, a press shorter than 100 to 200 ms was no press: the power
  * key had to be pressed twice to light the screen. Now every 30 ms, and again 8 ms after a look that found a change;
- * four registers read, no bus: 33 times a second instead of 10. */
+ * four registers read, no bus: 33 times a second instead of 10. Round 177: and once nothing goes on, asleep until one of the pins
+ * says so (b2l_input_rest.h; boot argument b2l_input_irq=0: every 30 ms, all night). */
 #define B2L_INPUT_STANDBY_MS   30
 #define B2L_INPUT_SETTLE_MS    8
 /* Round 140, b2l_touch_pace.h: how many times a second iOS is told where a moving finger is, 0 for each report as it
@@ -56,6 +63,9 @@ class B2LInput : public IOService {
     IOMemoryMap *gpioMap,*i2cMap;
     IOWorkLoop *loop;
     IOTimerEventSource *timer;
+    IOInterruptEventSource *told_by;    /* a pin that moved, or somebody who wants a look now */
+    struct b2l_input_rest rest;
+    volatile uint32_t called;           /* since the last look */
     volatile uint8_t *gpio,*i2c;
     bool cutSaved;      /* side key and volume down: this hold was seen to */
     bool stable[4],candidate[4],touch,touchResting,told;
@@ -90,6 +100,9 @@ class B2LInput : public IOService {
     uint8_t lastCommand;
     B2L_SEC_TS_TOUCHES touches;   /* round 136: every finger the panel tells of, not the first only */
     static void poll(OSObject*,IOTimerEventSource*);
+    static void pinMoved(void *self);
+    static void pinCalled(OSObject*,IOInterruptEventSource*,int);
+    void sleepUntil(IOTimerEventSource *sender,uint64_t now,bool dark,bool busy,unsigned ms);
     void initializeTouch();
     void freeBus();
     /* Round 171: what the chip said of itself in this look (b2l_touch_kinds.h); its power taken and given while it is wanted. */
@@ -164,11 +177,34 @@ class B2LInput : public IOService {
     bool writeCommand(uint8_t *data,unsigned n){lastCommand=data[0];resetController();return message(data,n,false);}
     bool command(uint8_t cmd,uint8_t *data,unsigned n){lastCommand=cmd;resetController();return message(&cmd,1,false)&&message(data,n,true);}
 public:
+    void lookNow();
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     void free() APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(B2LInput,IOService);
+/* From an interrupt or a thread: a look at once. (`called' first: two who come together may count as one there.) */
+void B2LInput::lookNow(){
+    __atomic_store_n(&called,1,__ATOMIC_SEQ_CST);
+    if(told_by)told_by->interruptOccurred(NULL,NULL,0);
+}
+void B2LInput::pinMoved(void *self){((B2LInput*)self)->lookNow();}
+void B2LInput::pinCalled(OSObject *owner,IOInterruptEventSource*,int){poll(owner,((B2LInput*)owner)->timer);}
+static B2LInput *gB2LInput;
+/* The display comes on without a key, or somebody waits for this driver's answer: it may be asleep for two seconds. */
+extern "C" void b2l_input_kick(void){B2LInput *s=__atomic_load_n(&gB2LInput,__ATOMIC_ACQUIRE);if(s)s->lookNow();}
+/* A look's end: the pins opened and a long sleep, if all is still, or the `ms' it would have been. */
+void B2LInput::sleepUntil(IOTimerEventSource *sender,uint64_t now,bool dark,bool busy,unsigned ms){
+    uint32_t longer=0;
+    const bool listens=tap.where==B2L_TT_LISTENING;
+    const uint32_t open=b2l_ir_rest(&rest,now,dark,busy||(listens&&!(rest.levels&B2L_IR_TOUCH)),listens,&longer);
+    if(open){
+        b2l_pins_open(open);
+        if(!b2l_ir_stays(&rest,now,b2l_pins_levels()))longer=0;
+    }
+    if(longer&&rest.rests==1)b2l_diag_record("B2L INPUT: nothing goes on in the dark: asleep until a key, the jack or the touch chip says so (a look every %u s)\n",longer/1000);
+    sender->setTimeoutMS(longer&&!__atomic_load_n(&called,__ATOMIC_SEQ_CST)?longer:ms);
+}
 void B2LInput::initializeTouch(){
         ++initAttempts;
         if(initAttempts>=3)slowBus=true;
@@ -236,6 +272,15 @@ bool B2LInput::start(IOService *provider){
     timer=IOTimerEventSource::timerEventSource(this,&B2LInput::poll);
     if(!timer||loop->addEventSource(timer)!=kIOReturnSuccess)return false;
     int hz=B2L_TOUCH_HZ;PE_parse_boot_argn("b2l_touch_hz",&hz,sizeof(hz));(void)b2l_touch_hz_set(hz);
+    int pins=1;PE_parse_boot_argn("b2l_input_irq",&pins,sizeof(pins));
+    if(pins){
+        told_by=IOInterruptEventSource::interruptEventSource(this,&B2LInput::pinCalled);
+        if(told_by&&loop->addEventSource(told_by)!=kIOReturnSuccess)OSSafeReleaseNULL(told_by);
+        rest.on=told_by&&b2l_pins_watch(B2L_IR_PINS,&B2LInput::pinMoved,this)==B2L_IR_PINS;
+        rest.levels=b2l_pins_levels();
+        __atomic_store_n(&gB2LInput,this,__ATOMIC_RELEASE);
+    }
+    b2l_diag_record("B2L INPUT: the pins' interrupts: %s\n",rest.on?"believed in the dark once the side key's has come":pins?"NOT to be had: looked at every 30 ms in the dark":"left alone (b2l_input_irq=0)");
     timer->setTimeoutMS(20);registerService();
     IOLog("B2L INPUT: GPIO GPA0.3/4/6 GPA2.4; active-low; Bixby=Action; sec_ts=%s\n",touch?"ready":"unavailable");
     return true;
@@ -387,6 +432,7 @@ extern "C" bool b2l_touch_rest_trial(void){
     }
     uint32_t answer=B2L_TP_ASKED;
     __atomic_store_n(&gB2LTouchRestAsked,1,__ATOMIC_RELEASE);
+    b2l_input_kick();
     for(unsigned i=0;i<300&&answer!=B2L_TP_GOOD&&answer!=B2L_TP_BAD&&answer!=B2L_TP_HUSH;++i){
         IOSleep(100);
         answer=__atomic_load_n(&gB2LTouchRestAnswer,__ATOMIC_ACQUIRE);
@@ -405,6 +451,14 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     if(s->lastPollStart && begin-s->lastPollStart>s->maxPollGapUS)
         s->maxPollGapUS=begin-s->lastPollStart;
     s->lastPollStart=begin;++s->pollCount;
+    if(s->rest.on){
+        __atomic_store_n(&s->called,0,__ATOMIC_SEQ_CST);
+        const bool off=b2l_fb_display_is_off()!=0;
+        const uint32_t levels=off||!s->rest.proven||s->rest.open?b2l_pins_levels():s->rest.levels;     /* (nothing is read for it with the display on) */
+        if(b2l_ir_look(&s->rest,begin,levels,s->rest.open?b2l_pins_shut():0,off))
+            b2l_diag_record(s->rest.over?"B2L INPUT: a pin moved three times and its interrupt did not come: looked at every 30 ms in the dark\n":
+                "B2L INPUT: the side key's interrupt gets here: the dark is for sleeping\n");
+    }
     const unsigned masks[4]={1u<<4,1u<<3,1u<<4,1u<<6};
     /* a key holds for two looks 8 ms apart or more, however often the finger is looked at */
     const bool keys=begin-s->lastKeysUS>=7000||!s->lastKeysUS;
@@ -551,10 +605,16 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
     if(!displayOff&&s->touch&&s->pace.hz&&b2l_touch_pace_any(&s->pace))sender->setTimeoutUS(b2l_touch_pace_wait(&s->pace,end));
     else if(b2l_tt_soon_ms(&s->tap)!=0||s->tap.held)sender->setTimeoutMS(10);
     else if(b2l_tp_soon_ms(&s->power,dark)!=0)sender->setTimeoutMS(b2l_tp_soon_ms(&s->power,dark));
-    else sender->setTimeoutMS(displayOff?(settling?B2L_INPUT_SETTLE_MS:B2L_INPUT_STANDBY_MS):b2l_touch_poll_ms(&s->line,B2LSecTsTouchesDown(&s->touches)!=0,s->lastEventUS,begin));
+    else{
+        /* What is on its way to somewhere is seen to at the old pace: a key that is held, the chip not yet where the dark has it. */
+        const bool busy=settling||s->stable[0]||s->stable[1]||s->stable[2]||s->stable[3]||s->initPending||
+            (s->tap.where!=B2L_TT_LISTENING&&b2l_tt_mine(&s->tap,tapWake!=0))||(s->power.where==B2L_TP_POWERED&&gB2LTouchRestAsked&&!b2l_tt_mine(&s->tap,tapWake!=0)&&s->power.answer!=B2L_TP_BAD);
+        s->sleepUntil(sender,end,displayOff,busy,displayOff?(settling?B2L_INPUT_SETTLE_MS:B2L_INPUT_STANDBY_MS):b2l_touch_poll_ms(&s->line,B2LSecTsTouchesDown(&s->touches)!=0,s->lastEventUS,begin));
+    }
 }
-void B2LInput::stop(IOService *p){if(timer)timer->cancelTimeout();if(i2c)quiesce();IOService::stop(p);}
+void B2LInput::stop(IOService *p){__atomic_store_n(&gB2LInput,(B2LInput*)NULL,__ATOMIC_RELEASE);(void)b2l_pins_shut();if(timer)timer->cancelTimeout();if(i2c)quiesce();IOService::stop(p);}
 void B2LInput::free(){
+    if(told_by&&loop)loop->removeEventSource(told_by);OSSafeReleaseNULL(told_by);
     if(timer&&loop)loop->removeEventSource(timer);OSSafeReleaseNULL(timer);OSSafeReleaseNULL(loop);
     OSSafeReleaseNULL(gpioMap);OSSafeReleaseNULL(i2cMap);OSSafeReleaseNULL(gpioDesc);OSSafeReleaseNULL(i2cDesc);IOService::free();
 }

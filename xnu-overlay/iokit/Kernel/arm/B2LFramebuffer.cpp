@@ -50,6 +50,7 @@ extern "C" void b2l_mali_picture_due(uint64_t seq, bool due);
 extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" kern_return_t b2l_spi_attach(unsigned intid, int (*handler)(void *context, unsigned intid), void *context);
 extern "C" void b2l_wake_pin_kick(unsigned pin);                /* B2LWakePins.h */
+extern "C" void b2l_input_kick(void);                           /* B2LInput.cpp: asleep in the dark until a pin moves, or this */
 extern "C" void b2l_try_end(const char *path);
 extern "C" bool b2l_try_done(const char *path);
 
@@ -1278,6 +1279,7 @@ b2l_fb_display_power(int on)
 {
 	AppleCLCD *fb = gB2LCLCD;
 	__atomic_store_n(&gB2LDisplayOff, on ? 0 : 1, __ATOMIC_RELEASE);
+	if (on) b2l_input_kick();       /* round 177: the touch chip is to be ready before the picture */
 	if (fb == NULL || fb->fBlankCall == NULL) return;
 	__atomic_store_n(&fb->fBlankWanted, on ? 0 : 1, __ATOMIC_RELEASE);
 	thread_call_enter(fb->fBlankCall);

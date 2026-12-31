@@ -26,7 +26,7 @@
 
 #define B2L_SPI_FIRST   32u
 #define B2L_SPI_LIMIT   1020u
-#define B2L_SPI_SLOTS   24u             /* round 151: with the seven processors' own timers (iokit/Kernel/arm/b2l_idle_down.h) */
+#define B2L_SPI_SLOTS   40u             /* round 151: with the seven processors' own timers (iokit/Kernel/arm/b2l_idle_down.h); 177: and nine pins */
 #define B2L_SPI_STRAYS  1000u
 
 /* Nonzero: the device was waiting for it. 0: nobody had asked. */
