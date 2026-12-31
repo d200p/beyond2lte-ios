@@ -228,7 +228,8 @@ Round 123:
 - `tests/test_kbd_library.py` inserts the library into two real programs on the build's Mac,
   one without the classes it looks for and one with them, and the build stops if they do not
   end well. Compiling never showed this;
-- the kernel leaves the library out until the next boot when 30 apps start in 20 seconds
+- the kernel leaves the library out until the next boot when one app starts 10 times in 20 seconds
+  (30 apps of any name until round 178: iOS does that by itself with the display off and a charger, boots 186 and 197)
   (`b2l_kbd_guard.h`), and the USB console has `library on|off`.
 
 ### Sleeps that end at once: Swift's 24 MHz

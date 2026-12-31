@@ -117,16 +117,16 @@ static int b2l_kbd_ready,b2l_kbd_published;
 int b2l_kbd_is_ready(void){return b2l_kbd_ready;}
 /* Round 123: the library goes into every app, so a mistake in it ends every app
  * (build 115), and they start again without an end. Two ways out that need no new
- * BOOT image: it is left out by itself when apps start in a burst, and the USB
+ * BOOT image: it is left out by itself when one app starts again and again, and the USB
  * console's "library on|off". Both until the next boot. */
 #include "b2l_kbd_guard.h"
 void b2l_kbd_set(int on){b2l_kbd_ready=on&&b2l_kbd_published;}
-int b2l_kbd_may_start(void)
+int b2l_kbd_may_start(const char *path)
 {
     struct timeval now;microuptime(&now);
-    if(!b2l_kbd_burst((uint64_t)now.tv_sec*1000+(uint64_t)now.tv_usec/1000))return 1;
-    if(b2l_kbd_ready)printf("B2L KBD: %d apps started in %d s: the library is left out until the next boot\n",
-        B2L_KBD_BURST,B2L_KBD_BURST_MS/1000);
+    if(!b2l_kbd_burst(path,(uint64_t)now.tv_sec*1000+(uint64_t)now.tv_usec/1000))return 1;
+    if(b2l_kbd_ready)printf("B2L KBD: %.90s started %d times in %d s: the library is left out until the next boot\n",
+        path,B2L_KBD_BURST,B2L_KBD_BURST_MS/1000);
     b2l_kbd_ready=0;return 0;
 }
 #ifdef B2L_HAS_KBD_PAYLOAD

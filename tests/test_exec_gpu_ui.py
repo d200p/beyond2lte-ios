@@ -54,7 +54,7 @@ const char b2l_gpu_ui_setting[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/b2l-gpu-
 static int kbd_ready;
 int b2l_kbd_is_ready(void) { return kbd_ready; }
 static int kbd_burst;
-int b2l_kbd_may_start(void) { return !kbd_burst; }
+int b2l_kbd_may_start(const char *path) { assert(path[0] == '/'); return !kbd_burst; }
 const char b2l_kbd_setting[] = "DYLD_INSERT_LIBRARIES=/usr/lib/b2l-kbd-test.dylib";
 static char launched[128];
 void b2l_launch_starts(const char *path) { strcpy(launched, path); }
@@ -115,15 +115,25 @@ int main(void) {
  }
  /* An app's start is told whatever is published; a daemon's never is. */
  ready = 0; i = setup(notes, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added && !strcmp(launched, notes)); launched[0] = 0; ready = 1;
- /* Left out while apps start in a burst; a person's starts are none. */
+ /* Left out when one app starts again and again; a person's starts are none, nor are iOS's of many apps in a row. */
  kbd_burst = 1; i = setup(notes, NULL); assert(!b2l_exec_gpu_ui(&i, 8) && !added); kbd_burst = 0;
- uint64_t now = 100000; unsigned k;
- for (k = 0; k < 200; k++) assert(!b2l_kbd_burst(now += 1000));          /* one a second */
+ uint64_t now = 0; unsigned k; char name[40];
+ for (k = 0; k < 200; k++) assert(!b2l_kbd_burst(notes, now += 2500));   /* one app, as fast as a hand closes and opens it */
  now += 60000;
- for (k = 0; k < 20; k++) assert(!b2l_kbd_burst(now += 10));             /* a start of iOS */
+ for (k = 0; k < 300; k++) {                                            /* boot 197: all the apps in a row, the display off */
+  snprintf(name, sizeof(name), "/Applications/A%u.app/A%u", k % 60, k % 60);
+  assert(!b2l_kbd_burst(name, now += 100));
+ }
  now += 60000;
- for (k = 0; k < 100 && !b2l_kbd_burst(now += 90); k++) { }             /* boot 122 */
+ for (k = 1; !b2l_kbd_burst(notes, now += 90); k++) assert(k < 100);     /* boot 122 */
  assert(k == B2L_KBD_BURST);
+ assert(!b2l_kbd_burst(apps[0], now));                                   /* (the others are not it) */
+ now += 60000; assert(!b2l_kbd_burst(notes, now));
+ for (k = 1; k < 12 * B2L_KBD_BURST; k++) {                             /* twelve fall together */
+  snprintf(name, sizeof(name), "/Applications/B%u.app/B%u", k % 12, k % 12);
+  if (b2l_kbd_burst(name, now += 8)) break;
+ }
+ assert(k >= 12 * (B2L_KBD_BURST - 1) && k < 12 * B2L_KBD_BURST);
  /* Daemons, extensions and anything outside an app bundle do not. */
  const char *not_apps[] = { "/usr/libexec/securityd", "/Applications/MobileNotes.app",
   "/Applications/Foo.app/PlugIns/Bar.appex/Bar", "/Applications/notes",
