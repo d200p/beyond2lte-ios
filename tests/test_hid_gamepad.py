@@ -463,9 +463,10 @@ def build_and_run(td, name, elements, resource, sanitize=True, quiet=False):
     cc = (os.environ.get("CC") or shutil.which("clang") or "cc").split()
     cxx = (os.environ.get("CXX") or shutil.which("clang++") or "clang++").split()
     out = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {}
-    subprocess.run([*cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", *san, "-I", str(p), str(p / (name + "1.c")), "-o", str(p / (name + "1"))], check=True, **out)
+    strict = [] if quiet else ["-Wall", "-Wextra", "-Werror"]              # a broken variant may leave something unused
+    subprocess.run([*cc, "-std=gnu11", "-O1", *strict, *san, "-I", str(p), str(p / (name + "1.c")), "-o", str(p / (name + "1"))], check=True, **out)
     good = subprocess.run([str(p / (name + "1"))], **out).returncode == 0
-    subprocess.run([*cxx, "-std=gnu++17", "-O1", "-Wall", "-Wextra", "-Werror", *san, str(p / (name + "2.cpp")), "-o", str(p / (name + "2"))], check=True, **out)
+    subprocess.run([*cxx, "-std=gnu++17", "-O1", *strict, *san, str(p / (name + "2.cpp")), "-o", str(p / (name + "2"))], check=True, **out)
     return good, subprocess.run([str(p / (name + "2"))], **out).returncode == 0
 
 

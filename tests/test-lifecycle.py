@@ -87,9 +87,9 @@ static const amfi_t b2l_amfi={1},other_amfi={2};
 static const amfi_t*amfi;
 static void amfi_interface_register(const amfi_t*t){assert(!amfi);amfi=t;++register_calls;}
 static void b2l_early_trace(const char*s,...){assert(s);++earlylogs;}
-static bool b2l_ent_string(const void*e,const char*n,const char*v){assert(e&&!strcmp(n,"com.apple.private.tcc.allow")&&!strcmp(v,"kTCCServicePhotos"));return true;}
-static bool b2l_ent_bool(const void*e,const char*n){(void)e;(void)n;return false;}
-static int b2l_ent_copy_cdhash(const void*e,uint8_t h[20],uint8_t*t){(void)e;(void)h;(void)t;return ENOENT;}
+static __attribute__((unused)) bool b2l_ent_string(const void*e,const char*n,const char*v){assert(e&&!strcmp(n,"com.apple.private.tcc.allow")&&!strcmp(v,"kTCCServicePhotos"));return true;}
+static __attribute__((unused)) bool b2l_ent_bool(const void*e,const char*n){(void)e;(void)n;return false;}
+static __attribute__((unused)) int b2l_ent_copy_cdhash(const void*e,uint8_t h[20],uint8_t*t){(void)e;(void)h;(void)t;return ENOENT;}
 static void kfree_data(void*p,size_t n){assert(n);free(p);}
 static void*b2l_ent_copy_dict(const void*e){if(e)b2l_ent_retain((void*)e);return (void*)e;}
 '''
