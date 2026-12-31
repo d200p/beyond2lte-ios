@@ -13,6 +13,7 @@
   ended, the phone going off while it plays. The microphones go on in every case.
 """
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,8 @@ ARM = ROOT / "xnu-overlay/iokit/Kernel/arm"
 sound = (ARM / "B2LSound.cpp").read_text(encoding="utf-8")
 assert sound.index('#include "B2LMic.h"') < sound.index('#include "B2LJack.h"')
 keyboard = (ARM / "hid/B2LHID.cpp").read_text(encoding="utf-8")
-assert "kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu, kHIDUsage_Csmr_PlayOrPause," in keyboard
+table = keyboard[keyboard.index("} keys[] = {"):]
+assert [w for w in re.findall(r"kHIDUsage_\w+", table[:table.index("};")])][4] == "kHIDUsage_Csmr_PlayOrPause"       # (key 4: B2LJack.h)
 assert "b2l_jack_line(!( *(volatile uint32_t*)(s->gpio+0x44)&4u));" in (ARM / "B2LInput.cpp").read_text(encoding="utf-8")
 
 TEST = HARNESS + r'''
