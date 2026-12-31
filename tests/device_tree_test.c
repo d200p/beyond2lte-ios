@@ -101,6 +101,11 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             ++software_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"buttons") && len==4 && read32(buf+off)==1);
         }
+        if (!strcmp(name,"dictation") || !strcmp(name,"offline-dictation")) {     /* round 177 */
+            ++software_properties;
+            assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
+        }
+        assert(strcmp(name,"ane-type"));        /* there is no neural engine, and the tree must not say one */
         if (strstr(name,"-button-location")) {      /* round 152: inside the picture, volume's two one below the other */
             static unsigned up_ends;
             ++software_properties;
@@ -201,7 +206,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==29 && children==3);
+        ++product_nodes; assert(nprops==31 && children==3);
     }
     if(!strcmp(path,"/arm-io/accel") || !strcmp(path,"/arm-io/gyro")) {      /* round 171: what MobileGestalt looks for by name */
         ++sensor_nodes; assert(nprops==1 && children==0);
@@ -248,7 +253,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
-    assert(maps_nodes==1 && software_properties==17 && sensor_nodes==2);
+    assert(maps_nodes==1 && software_properties==19 && sensor_nodes==2);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);

@@ -250,6 +250,17 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         b2l_u32 notch = 144;
         prop(&w, &product, "island-notch-location", &notch, sizeof(notch));
     }
+    /* Round 177: dictation (docs/dictation.md). "dictation" is the switch in
+     * Settings > General > Keyboard, "offline-dictation" MobileGestalt's
+     * OfflineDictationCapability: without it assistantd sends every word to
+     * Apple's servers, and corespeechd says that this device does no speech
+     * recognition. iOS's recognizer has a way to run its networks on the
+     * processor where there is no neural engine: there is none here, and no
+     * "ane-type" says otherwise. Dictation itself stays off until the owner
+     * turns it on; whether Apple's model for Italian runs, only the phone can
+     * say. */
+    prop(&w, &product, "dictation", &one, sizeof(one));
+    prop(&w, &product, "offline-dictation", &one, sizeof(one));
     /* Round 152: where the buttons are, for the edge that swells beside them:
      * the picture's width and height, the button's distance from the picture's
      * top, its length, and how many of these units make a millimetre (here the
@@ -301,8 +312,7 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * screen pulled down for one hand; location-reminders, a reminder at a
      * place.
      * Not here, because the phone has not got it or nobody has tried what it
-     * switches on: Face ID, NFC, the coprocessor's crash detection,
-     * dictation. */
+     * switches on: Face ID, NFC, the coprocessor's crash detection. */
     {
         struct node maps = begin(&w, &product, "maps");
         prop(&w, &maps, "navigation", &one, sizeof(one));

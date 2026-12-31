@@ -288,7 +288,9 @@ keyboard_dictation_languages(void)
  * dock rebuild its glyphs, which UIKit looks up by scanning the bundle on
  * disk. With dictation off ("Enable Dictation" in Settings, the "Dictation
  * Enabled" key of com.apple.assistant.support) the dock has no microphone and
- * nothing to follow. Logged before and after; set once.
+ * nothing to follow. Written once, where nobody has said anything yet: since
+ * round 177 the phone can do dictation by itself (docs/dictation.md), and who
+ * turns it on in Settings keeps it. The notices are limited in b2l-kbd.c.
  */
 static void
 keyboard_dictation_off(void)
@@ -301,8 +303,8 @@ keyboard_dictation_off(void)
 	if (value != NULL) {
 		CFRelease(value);
 	}
-	if (before == 0) {
-		log_line("keyboard: dictation already off");
+	if (before == 0 || before == 1) {
+		log_line("keyboard: dictation is %s, as it was left", before ? "on" : "off");
 		return;
 	}
 	CFPreferencesSetValue(key, kCFBooleanFalse, domain, user, kCFPreferencesAnyHost);

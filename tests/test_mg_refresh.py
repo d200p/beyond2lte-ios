@@ -17,7 +17,7 @@ LOADER = {
                'artwork-scale-factor artwork-display-gamut graphics-featureset-class graphics-featureset-fallbacks '
                'display-corner-radius front-cam-offset-from-center bluetooth-le car-integration iap2-protocol-supported assistant display-mirroring '
                'ui-pip ui-reachability location-reminders oled-display supports-burnin-mitigation supports-lotx '
-               'island-notch-location '
+               'island-notch-location dictation offline-dictation '
                'volume-up-button-location volume-down-button-location side-button-location ringer-button-location',
     'camera': 'flash auto-focus',
     'maps': 'navigation 3d-maps 3d-imagery adaptive-ui',
