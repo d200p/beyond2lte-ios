@@ -2,7 +2,7 @@
  * S10 port, round 136: the Exynos 9820's video codec block, between its parts:
  *   bsd/dev/b2l_mfc.c               the block switched on, its address tables, its firmware
  *   bsd/dev/b2l_mfc_dec.c           /dev/hakios-mfc: sessions, frames, the self-test
- *   bsd/dev/b2l_mfc_enc.c           /dev/b2l-mfc-enc0 and 1: pictures into H.264 (round 151)
+ *   bsd/dev/b2l_mfc_enc.c           /dev/b2l-mfc-enc0 and 1: pictures into H.264 (round 151) and HEVC (177)
  *   iokit/Kernel/arm/B2LSurface.cpp a client's IOSurface as a frame; wired memory
  *   bsd/kern/b2l_hakios_dev.h       calls b2l_mfc_init() at boot
  */
@@ -75,6 +75,7 @@ const struct mfc_io *b2l_mfc_io(void);
 int b2l_mfc_region_give(void *descriptor, uint32_t bytes);
 void b2l_mfc_region_take(uint32_t region, uint32_t bytes);
 uint32_t b2l_mfc_rows(uint32_t codec);  /* the decoder's rows are a multiple of this */
+int b2l_mfc_codec_known(uint32_t codec);        /* its decoder tested, now if not before: 0 right, EBUSY and ENOMEM ask again, else wrong */
 
 /* ---- b2l_mfc_enc.c ---- */
 void b2l_mfc_encoder_init(void);

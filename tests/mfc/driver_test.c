@@ -47,7 +47,7 @@ b2l_diag_record(const char *fmt, ...)
 }
 #define SAID(text) (strstr(talk, text) != NULL)
 
-static int arg_mfc, arg_enc, arg_ten, arg_4k, arg_recent;       /* -1: not given */
+static int arg_mfc, arg_enc, arg_ten, arg_4k, arg_recent, arg_hevc;     /* -1: not given */
 uint64_t max_mem = 7ull << 30;
 int
 PE_parse_boot_argn(const char *name, void *value, int size)
@@ -58,8 +58,9 @@ PE_parse_boot_argn(const char *name, void *value, int size)
 		*(int *)value = arg_enc;
 		return 1;
 	}
-	const struct { const char *name; int set; } more[] = { { "b2l_mfc_10bit", arg_ten }, { "b2l_mfc_4k", arg_4k }, { "b2l_mfc_recent", arg_recent } };
-	for (int i = 0; i < 3; i++) if (!strcmp(name, more[i].name)) {
+	const struct { const char *name; int set; } more[] = { { "b2l_mfc_10bit", arg_ten }, { "b2l_mfc_4k", arg_4k }, { "b2l_mfc_recent", arg_recent },
+		{ "b2l_mfc_enc_hevc", arg_hevc } };
+	for (int i = 0; i < 4; i++) if (!strcmp(name, more[i].name)) {
 		if (more[i].set >= 0) *(int *)value = more[i].set;
 		return more[i].set >= 0;
 	}
@@ -566,7 +567,7 @@ phone(const char *name)                 /* a new boot of a new phone; the file o
 	domain_fresh(true);     /* the clocks not asked for */
 	R(TOP, 0x20A8) = R(TOP, 0x20AC) = 0x200000;
 	device = encoder = NULL; node_made = nodes_made = 0; talked = 0; talk[0] = 0; order[0] = 0; arg_mfc = arg_enc = -1; file_refuses = 0; allocations = 0;
-	arg_ten = arg_4k = arg_recent = -1; rate_khz = rates_asked = 0;
+	arg_ten = arg_4k = arg_recent = arg_hevc = -1; rate_khz = rates_asked = 0;
 	snprintf(caller, sizeof(caller), "videocodecd");
 	fill_slot();
 }
@@ -874,6 +875,7 @@ main(void)
 	test_mark();
 	test_encoder();
 	test_encoder_wrong();
+	test_encoder_hevc();
 	test_ten_bits();
 	test_large();
 	printf("the video block's driver against a made-up phone: all right\n");

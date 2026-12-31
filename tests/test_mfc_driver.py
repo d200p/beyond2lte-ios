@@ -61,7 +61,7 @@ void test_reset_decoder(void)
 """
 encoder = (DEV / "b2l_mfc_enc.c").read_text(encoding="utf-8") + """
 void test_reset_encoder(void);
-void test_reset_encoder(void) { memset(places, 0, sizeof(places)); tested = UNTESTED; testing = false; sessions_said = 0; }
+void test_reset_encoder(void) { memset(places, 0, sizeof(places)); tested = UNTESTED; testing = false; sessions_said = 0; memset(&beside, 0, sizeof(beside)); hevc_tested = UNTESTED; hevc_testing = false; }
 """
 BLOCK, DECODER, ENCODER = "block", "decoder", "encoder"
 MUTANTS = [
@@ -105,6 +105,12 @@ MUTANTS = [
     ("frames of a dead block given back", DECODER, "if ((slot_has & (1u << i)) && !dead) {", "if (slot_has & (1u << i)) {"),
     ("the clocks stopped under the other client", DECODER, "if (--users == 0 && !dead) {", "if (--users >= 0 && !dead) {".replace(">= 0", "+ 1 != 0")),
     ("the page after a picture left there", BLOCK, "\tif (!there) {\n\t\ttake(at, B2L_SYSMMU_PAGE);\n", "\tif (!there) {\n"),
+    ("HEVC without its test", ENCODER, "test = hevc_testing = true;", "hevc_tested = RIGHT;"),
+    ("HEVC tried while a car's picture is encoded", ENCODER, "if (places[i].open && for_a_car(&places[i])) {", "if (0) {"),
+    ("HEVC tried over the other client's place", ENCODER, "e = self_test(true, p, &beside);", "e = self_test(true, &places[0], &places[1]);"),
+    ("a car's picture asks for a clock", ENCODER, "\tif (!for_a_car(p)) {\n\t\tb2l_mfc_worked();", "\tif (1) {\n\t\tb2l_mfc_wants(1 + place_no(p), 400000);\n\t\tb2l_mfc_worked();"),
+    ("a large film's clock never given back", ENCODER, "\t\tb2l_mfc_wants(1 + place_no(p), 0);\n", ""),
+    ("HEVC that is wrong let through", ENCODER, "hevc_tested = e == 0 ? RIGHT : WRONG;", "hevc_tested = RIGHT;"),
     ("no page after a picture", ENCODER, "\t(void)b2l_mfc_tail((uint32_t)region, f.bytes, true);\n", ""),
     ("a picture left in the CPU's cache", ENCODER, "\tb2l_mfc_out(f.memory, f.bytes);", "\t//"),
     ("the stream read from the CPU's cache", ENCODER, "\tb2l_mfc_out(stream, r.bytes);           /* the block", "\t/* the block"),

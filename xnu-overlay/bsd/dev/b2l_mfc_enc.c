@@ -19,7 +19,11 @@
  * What can go wrong later ends that session only (the client goes on with the processor); a block that does not answer is
  * stopped for the rest of the boot, as with the decoder.
  *
- * b2l_mfc_enc=0: no device. Log lines: "B2L MFC: encoder".
+ * Round 177: HEVC the same way, for the camera's films and an app's: a test of its own with a mark of its own before the first of
+ * them, and what is wrong with it leaves H.264 as it is. Films too large or too quick for the block's least clock ask for a faster one
+ * (b2l_mfc_rate.h); a car's picture never does, and nothing is tried while there is one.
+ *
+ * b2l_mfc_enc=0: no device; b2l_mfc_enc_hevc=0: no HEVC. Log lines: "B2L MFC: encoder".
  */
 #if defined(ARM64_BOARD_CONFIG_B2L)
 #include <kern/clock.h>
@@ -42,10 +46,12 @@
 #include "mfc/hakios.mfc_session.h"
 #include "mfc/b2l_mfc_enc.h"
 #include "mfc/b2l_mfc_enc_dev.h"
+#include "mfc/b2l_mfc_rate.h"
 
 #define say(...)                b2l_diag_record("B2L MFC: encoder" __VA_ARGS__)
 
 #define MARK                    "/usr/local/lib/.b2l-mfc-enc"
+#define MARK_HEVC               "/usr/local/lib/.b2l-mfc-enc-hevc"
 #define FORMAT_420V             0x34323076u
 #define FORMAT_420F             0x34323066u
 #define SESSIONS_SAID           40u
@@ -65,18 +71,25 @@ struct place {
 	uint64_t bytes, ns, since;
 };
 static struct place places[B2L_MFC_ENC_CLIENTS];
+static struct place beside;             /* the second half of a client's place, for HEVC's test, whose decoder needs one too */
+static uint32_t beside_of;
 _Static_assert(B2L_MFC_ENC_CLIENTS == B2L_MFC_ENC_PLACES, "a place for each client");
 enum { UNTESTED, RIGHT, WRONG };
 static int tested;                      /* under the lock; only forwards */
 static bool testing;                    /* somebody is writing the mark or testing: others wait for the next open */
+static int hevc_tested;                 /* the same two for HEVC, which is tested before its first session */
+static bool hevc_testing;
 static uint32_t sessions_said;
 
 /* ---- memory at a place ---- */
 
+static uint32_t place_no(const struct place *p) { return p == &beside ? beside_of : (uint32_t)(p - places); }
+static uint32_t place_from(const struct place *p) { return p == &beside ? B2L_MFC_ENC_BYTES / 2 : 0; }
+
 static uint32_t
 place_at(const struct place *p)
 {
-	return B2L_MFC_ENC_AT + (uint32_t)(p - places) * B2L_MFC_ENC_BYTES;
+	return B2L_MFC_ENC_AT + place_no(p) * B2L_MFC_ENC_BYTES + place_from(p);
 }
 
 /* the block's address `at` as the kernel sees it: only the first memory of a place is looked at */
@@ -100,6 +113,8 @@ enc_clear(void *ctx, uint32_t at, uint32_t bytes)
 static uint32_t enc_rd(void *ctx __unused, uint32_t reg) { return b2l_mfc_io()->rd(NULL, reg); }
 static void enc_wr(void *ctx __unused, uint32_t reg, uint32_t value) { b2l_mfc_io()->wr(NULL, reg, value); }
 static uint32_t enc_answer(void *ctx __unused, uint32_t ms, bool patient, uint32_t *error) { return b2l_mfc_io()->answer(NULL, ms, patient, error); }
+/* CarPlay's own: it keeps the clock and the turns it has always had */
+static bool for_a_car(const struct place *p) { return strncmp(p->who, "airplayd", sizeof(p->who)) == 0; }
 static void enc_say(void *ctx __unused, const char *text) { say(": %s\n", text); }
 
 static struct mfc_io
@@ -114,10 +129,11 @@ place_memory(struct place *p, uint32_t at, uint32_t bytes, uint8_t **seen)
 {
 	void *memory;
 
+	at += place_from(p);
 	if (bytes > B2L_MFC_ENC_BYTES || at > B2L_MFC_ENC_BYTES - bytes || (memory = b2l_mfc_memory(bytes, seen)) == NULL) {
 		return NULL;
 	}
-	if (b2l_mfc_place((uint32_t)(p - places), at, memory, bytes) != 0) {
+	if (b2l_mfc_place(place_no(p), at, memory, bytes) != 0) {
 		b2l_mfc_memory_free(memory);
 		return NULL;
 	}
@@ -143,11 +159,11 @@ place_end(struct place *p, const char *when)
 	}
 	if (!b2l_mfc_is_dead()) {
 		if (p->codec != NULL) {
-			b2l_mfc_unplace((uint32_t)(p - places), p->first_bytes, p->codec_bytes);
+			b2l_mfc_unplace(place_no(p), place_from(p) + p->first_bytes, p->codec_bytes);
 			b2l_mfc_memory_free(p->codec);
 		}
 		if (p->first != NULL) {
-			b2l_mfc_unplace((uint32_t)(p - places), 0, p->first_bytes);
+			b2l_mfc_unplace(place_no(p), place_from(p), p->first_bytes);
 			b2l_mfc_memory_free(p->first);
 		}
 		if (p->copy != NULL) {
@@ -160,6 +176,9 @@ place_end(struct place *p, const char *when)
 	p->first_at = NULL;
 	p->first_bytes = p->codec_bytes = 0;
 	bzero(&p->e, sizeof(p->e));
+	if (p != &beside) {
+		b2l_mfc_wants(1 + place_no(p), 0);
+	}
 }
 
 /* a session with settled settings; its header is at the start of the stream buffer, where the kernel can read it */
@@ -264,16 +283,16 @@ wrong_by(const uint8_t *luma, const uint8_t *chroma, uint32_t stride, uint32_t n
 }
 
 /*
- * The first place encodes, the second lends its addresses to a decoder of its own (the client's, if there is one, goes on
- * with its session: they are different instances). 0: right; ENOMEM: not known; else wrong.
+ * One place encodes, another lends its addresses to a decoder of its own (the client's, if there is one, goes on with its
+ * session: they are different instances). 0: right; ENOMEM: not known; else wrong.
  */
 static int
-self_test(void)
+self_test(bool hevc, struct place *enc, struct place *dec)
 {
-	struct place *const enc = &places[0], *const dec = &places[1];
+	const uint32_t codec = hevc ? MFC_STREAM_HEVC : MFC_STREAM_H264;
 	const struct mfc_io eio = io_of(enc), dio = io_of(dec);
 	struct mfc_enc_settings set = { .width = TEST_W, .height = TEST_H, .y_stride = TEST_W, .uv_stride = TEST_W, .bitrate = 1000000, .fps = 30,
-		.profile = MFC_ENC_HIGH, .constant = 1, .primaries = 1, .transfer = 1, .matrix = 1 };
+		.profile = MFC_ENC_HIGH, .constant = 1, .primaries = 1, .transfer = 1, .matrix = 1, .hevc = hevc };
 	struct mfc_stream_info probe = { 0 };
 	struct mfc_session *d;
 	struct test_frame *frames, source = { .region = -1 };
@@ -298,7 +317,7 @@ self_test(void)
 	    header, head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7], head[8], head[9], head[10], head[11], head[12], head[13],
 	    head[14], head[15], head[16], enc->e.dpb, enc->e.scratch >> 10);
 	/* the decoder, from the header as it was written */
-	if (mfc_stream_probe(MFC_STREAM_H264, seen_at(enc, enc->e.stream_at), header, &probe) != 0 || probe.shown_width != TEST_W ||
+	if (mfc_stream_probe(codec, seen_at(enc, enc->e.stream_at), header, &probe) != 0 || probe.shown_width != TEST_W ||
 	    probe.shown_height != TEST_H) {
 		say(": self-test: the header is not one of a %ux%u picture (%ux%u)\n", TEST_W, TEST_H, probe.shown_width, probe.shown_height);
 		e = EBADMSG;
@@ -311,8 +330,8 @@ self_test(void)
 		e = ENOMEM;
 		goto out;
 	}
-	e = mfc_session_open(d, &dio, MFC_STREAM_H264, place_at(dec), dec->first_bytes, mfc_stream_buffer_bytes(&probe));
-	if (e == 0 && (e = mfc_session_rows_of(d, b2l_mfc_rows(MFC_STREAM_H264))) == 0 && (e = mfc_session_decode_order(d)) == 0) {
+	e = mfc_session_open(d, &dio, codec, place_at(dec), dec->first_bytes, mfc_stream_buffer_bytes(&probe));
+	if (e == 0 && (e = mfc_session_rows_of(d, b2l_mfc_rows(codec))) == 0 && (e = mfc_session_decode_order(d)) == 0) {
 		memcpy(seen_at(dec, d->cpb_at), seen_at(enc, enc->e.stream_at), header);
 		bzero(seen_at(dec, d->cpb_at) + header, MFC_STREAM_PAD);
 		b2l_mfc_out(seen_at(dec, d->cpb_at), header + MFC_STREAM_PAD);
@@ -359,7 +378,7 @@ self_test(void)
 			break;
 		}
 		b2l_mfc_out(stream, r.bytes);
-		kind = mfc_enc_slice_of(stream, r.bytes);
+		kind = mfc_enc_slice_of(stream, r.bytes, hevc);
 		if (kind != (key ? 5u : 1u) || r.bytes > d->cpb_bytes - MFC_STREAM_PAD) {
 			say(": self-test: picture %u came as kind %u (the firmware's type %u) of %u bytes, where %u was due\n", n, kind, r.type, r.bytes,
 			    key ? 5 : 1);
@@ -478,7 +497,7 @@ enc_dev_open(dev_t dev, int flags __unused, int devtype __unused, struct proc *p
 	b2l_mfc_lock();
 	e = b2l_mfc_enter();
 	if (e == 0 && test) {
-		e = self_test();
+		e = self_test(false, &places[0], &places[1]);
 		if (e != ENOMEM) {
 			tested = e == 0 ? RIGHT : WRONG;
 		}
@@ -628,11 +647,78 @@ header_word(const struct b2l_mfc_enc_open *o, uint32_t word)
 	return 4 * word + 4 > o->header_bytes ? 0 : (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
 }
 
+/* may HEVC be tried now, in this client's place? Not over a session of its own, and not while a car's picture is encoded: the test holds
+ * the block for about 50 ms */
+static bool
+hevc_may(const struct place *p)
+{
+	for (uint32_t i = 0; i < B2L_MFC_ENC_CLIENTS; i++) {
+		if (places[i].open && for_a_car(&places[i])) {
+			return false;
+		}
+	}
+	return p->e.state == MFC_E_CLOSED;
+}
+
+/*
+ * Is what the block encodes as HEVC right? Tested once, before the first session that wants it, in that client's own place. 0: it is.
+ * With no lock held: the mark goes to the disk.
+ */
+static int
+hevc_ready(struct place *p)
+{
+	int e = 0;
+	bool test = false;
+
+	b2l_mfc_lock();
+	if (b2l_mfc_is_dead() || hevc_tested == WRONG) {
+		e = ENXIO;
+	} else if (hevc_tested == UNTESTED) {
+		if (hevc_testing || !hevc_may(p)) {
+			e = EBUSY;
+		} else {
+			test = hevc_testing = true;
+		}
+	}
+	b2l_mfc_unlock();
+	if (!test) {
+		return e;
+	}
+	const bool may = b2l_try_begin(MARK_HEVC);
+
+	b2l_mfc_lock();
+	if (!may) {
+		e = ENXIO;
+		hevc_tested = WRONG;
+		say(": THE LAST TRIES OF HEVC NEVER ENDED (%s): it stays with the processor\n", MARK_HEVC);
+	} else {
+		e = hevc_may(p) ? b2l_mfc_codec_known(MFC_STREAM_HEVC) : EBUSY;
+		if (e == 0) {
+			beside_of = place_no(p);
+			e = self_test(true, p, &beside);
+		}
+		if (e != ENOMEM && e != EBUSY) {
+			hevc_tested = e == 0 ? RIGHT : WRONG;
+		}
+		say(": HEVC: %s\n", e == 0 ? "RIGHT: films go to the block" : e == ENOMEM || e == EBUSY ? "not tested just now: again at the next film" :
+		    "NOT RIGHT: the processor goes on encoding it, until the next boot");
+		e = e == 0 || e == ENOMEM || e == EBUSY ? e : ENXIO;
+	}
+	hevc_testing = false;
+	b2l_mfc_unlock();
+	if (may) {
+		b2l_try_end(MARK_HEVC);
+	}
+	return e;
+}
+
 static int
 session_open(struct place *p, struct b2l_mfc_enc_open *o)
 {
-	struct mfc_enc_settings set = { .width = o->width, .height = o->height, .bitrate = o->bitrate, .fps = o->fps, .profile = o->profile,
-		.level = o->level, .constant = o->constant, .primaries = o->primaries, .transfer = o->transfer, .matrix = o->matrix };
+	struct mfc_enc_settings set = { .width = o->width, .height = o->height, .bitrate = o->bitrate, .fps = o->fps,
+		.profile = o->profile == B2L_MFC_ENC_HEVC ? MFC_ENC_MAIN : o->profile, .level = o->level, .constant = o->constant,
+		.primaries = o->primaries, .transfer = o->transfer, .matrix = o->matrix,
+		.hevc = o->profile == B2L_MFC_ENC_HEVC };
 	struct b2l_mfc_frame f;
 	int e;
 
@@ -661,12 +747,19 @@ session_open(struct place *p, struct b2l_mfc_enc_open *o)
 	p->pictures = p->keys = p->copied = 0;
 	p->bytes = p->ns = 0;
 	p->since = mach_absolute_time();
+	if (!for_a_car(p)) {
+		const struct b2l_mfc_load load = { .width = set.width, .height = set.height, .fps = set.fps, .bits = set.bitrate,
+			.frame_bytes = set.y_stride * (uint32_t)MFC_ROUND_UP(set.height, 16) * 3 / 2 };
+
+		b2l_mfc_wants(1 + place_no(p), b2l_mfc_khz_for(&load));
+	}
 	o->header_bytes = p->e.header_bytes;
 	o->stream_room = p->e.stream_bytes;
 	memcpy(o->header, seen_at(p, p->e.stream_at), p->e.header_bytes);
 	if (sessions_said < SESSIONS_SAID) {
-		say(" %u: %s: %ux%u in rows of %u, %u kbit/s (%s), %u a second, profile %u, level %u\n", (uint32_t)(p - places), p->who, set.width,
-		    set.height, set.y_stride, set.bitrate / 1000, set.constant ? "a limit" : "an average", set.fps, set.profile, set.level);
+		say(" %u: %s: %s%ux%u in rows of %u, %u kbit/s (%s), %u a second, profile %u, level %u\n", (uint32_t)(p - places), p->who,
+		    set.hevc ? "HEVC, " : "", set.width, set.height, set.y_stride, set.bitrate / 1000, set.constant ? "a limit" : "an average", set.fps,
+		    set.profile, set.level);
 		/* (how the picture's levels are to be read is in it: a car that shows it too bright, or not) */
 		say(" %u: levels %s, colours %u %u %u; its header %08x %08x %08x %08x %08x\n", (uint32_t)(p - places), set.full_range ? "0 to 255" : "16 to 235",
 		    set.primaries, set.transfer, set.matrix, header_word(o, 0), header_word(o, 1), header_word(o, 2), header_word(o, 3), header_word(o, 4));
@@ -691,6 +784,9 @@ session_frame(struct place *p, struct b2l_mfc_enc_frame *o)
 		return ENXIO;
 	}
 	begun = mach_absolute_time();
+	if (!for_a_car(p)) {
+		b2l_mfc_worked();
+	}
 	/* what a program drew with the processor to where the block reads, and what the graphics drew to where the processor does */
 	b2l_mfc_out(f.memory, f.bytes);
 	there = readable(&f, p->e.set.width, p->e.set.height, p->e.set.y_stride);
@@ -723,7 +819,7 @@ session_frame(struct place *p, struct b2l_mfc_enc_frame *o)
 	}
 	stream = seen_at(p, p->e.stream_at);
 	b2l_mfc_out(stream, r.bytes);           /* the block wrote them: the caches have the ones from before */
-	o->is_key = mfc_enc_slice_of(stream, r.bytes < 4096 ? r.bytes : 4096) == 5;
+	o->is_key = mfc_enc_slice_of(stream, r.bytes < 4096 ? r.bytes : 4096, p->e.set.hevc) == 5;
 	if ((e = copyout(stream, (user_addr_t)o->stream, r.bytes)) != 0) {
 		return e;
 	}
@@ -756,6 +852,9 @@ enc_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag __unused, struct pro
 	struct place *const p = &places[minor(dev) % B2L_MFC_ENC_CLIENTS];
 	int e;
 
+	if (cmd == B2L_MFC_ENC_OPEN && ((struct b2l_mfc_enc_open *)(void *)data)->profile == B2L_MFC_ENC_HEVC && (e = hevc_ready(p)) != 0) {
+		return e;
+	}
 	b2l_mfc_lock();
 	if (b2l_mfc_is_dead()) {
 		e = EIO;
@@ -787,13 +886,15 @@ static const struct cdevsw enc_cdevsw = {
 void
 b2l_mfc_encoder_init(void)
 {
-	int major, on = 1;
+	int major, on = 1, hevc = 1;
 
 	PE_parse_boot_argn("b2l_mfc_enc", &on, sizeof(on));
 	if (on != 1) {
 		say(": b2l_mfc_enc=%d: no device, the processor encodes\n", on);
 		return;
 	}
+	PE_parse_boot_argn("b2l_mfc_enc_hevc", &hevc, sizeof(hevc));
+	hevc_tested = hevc == 0 ? WRONG : UNTESTED;
 	major = cdevsw_add(-1, &enc_cdevsw);
 	for (uint32_t i = 0; i < B2L_MFC_ENC_CLIENTS; i++) {
 		if (major < 0 || devfs_make_node(makedev(major, i), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, B2L_MFC_ENC_NODE "%u", i) == NULL) {

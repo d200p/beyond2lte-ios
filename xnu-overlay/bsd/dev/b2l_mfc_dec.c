@@ -635,6 +635,28 @@ b2l_mfc_rest(void)
 	return result;
 }
 
+int
+b2l_mfc_codec_known(uint32_t codec)
+{
+	int e;
+
+	if (codec_state[codec] != CODEC_UNTESTED) {
+		return codec_state[codec] == CODEC_RIGHT ? 0 : EBADMSG;
+	}
+	if (S.state != MFC_S_CLOSED) {
+		return EBUSY;                   /* the test takes the client's session */
+	}
+	if (codec == MFC_STREAM_HEVC && hevc_off) {
+		return EBADMSG;
+	}
+	if (mark_write(B2L_MFC_MARK_TRYING) != 0) {
+		return EIO;
+	}
+	e = codec_test(codec);
+	(void)mark_write(B2L_MFC_MARK_DONE);
+	return e;
+}
+
 /* ---- the device ---- */
 
 static void

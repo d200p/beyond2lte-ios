@@ -192,3 +192,94 @@ test_encoder_wrong(void)
 	eclose(0); CHECK(eopen(0) == ENXIO && live() == kept && kept == 2 + 1 + 2);     /* the session's memory too */
 	snprintf(caller, sizeof(caller), "videocodecd"); CHECK(dopen() == ENXIO);
 }
+
+/* round 177: HEVC, tried by itself in the place of the client that wants it; a car's picture has the block's time before it */
+static int
+hevc_session(uint32_t n, uint32_t surface, uint32_t w, uint32_t h, uint32_t rate, uint32_t fps, struct b2l_mfc_enc_open *o)
+{
+	*o = (struct b2l_mfc_enc_open){ .abi = B2L_MFC_ENC_ABI, .surface = surface, .width = w, .height = h, .bitrate = rate, .fps = fps, .profile = B2L_MFC_ENC_HEVC,
+		.primaries = 1, .transfer = 1, .matrix = 1 };
+	return ectl(n, B2L_MFC_ENC_OPEN, o);
+}
+
+static void
+test_encoder_hevc(void)
+{
+	struct b2l_mfc_enc_open o;
+	struct b2l_mfc_enc_frame f;
+	struct hakios_mfc27_open v;
+	struct hakios_mfc27_decode d;
+	uint32_t sum;
+
+	phone("a film in HEVC"); snprintf(caller, sizeof(caller), "cameracaptured"); b2l_mfc_init(); CHECK(eopen(0) == 0 && Q.hevc_tries == 0);
+	const uint32_t film = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+	order[0] = 0;
+	CHECK(hevc_session(0, film, 1920, 1080, 8000000, 30, &o) == 0 && !strcmp(order, "hTDH") && Q.hevc_tries == 1 && Q.hevc_done == 1);
+	CHECK(SAID("encoder: self-test: 8 of 8 pictures right") && SAID("encoder: HEVC: RIGHT") && SAID("cameracaptured: HEVC, 1920x1080"));
+	CHECK(enc_inst[0].hevc && !echo.live && enc_inst[0].level == 40 && !memcmp(o.header, "\0\0\0\1\x40\1", 6) && o.header_bytes > 60 && reachable() == 0 && F.faults == 0);
+	CHECK((R(MFC, MFC_R_E_SIGNAL_TYPE) & 0x03ffffff) == 0x03010101 && rate_khz == 267000 && rates_asked == 0);
+	for (uint32_t i = 0; i < 5; i++) {
+		drawn_on(film, i + 1); sum = cpu_sum(film, 1920, 1088);
+		CHECK(enc_picture(0, film, i == 3, 0, &f) == 0 && f.bytes == 10 && f.is_key == (i == 0 || i == 3) && !memcmp(enc_out + 6, &sum, 4) && F.faults == 0);
+		CHECK(enc_out[4] == (i == 0 || i == 3 ? 0x26 : 0x02) && surfaces[film].holds == 0);
+	}
+	CHECK(ectl(0, B2L_MFC_ENC_CLOSE, NULL) == 0 && enc_reachable() == 0 && live() == 2 + 1);
+	CHECK(hevc_session(0, film, 1920, 1080, 8000000, 30, &o) == 0 && Q.hevc_tries == 1 && ectl(0, B2L_MFC_ENC_CLOSE, NULL) == 0);        /* tested once */
+	CHECK(enc_session(0, film, 1920, 1080, &o) == 0 && !enc_inst[0].hevc && ectl(0, B2L_MFC_ENC_CLOSE, NULL) == 0);
+	/* 4K asks for a quicker clock and gives it back; and the memory is not to rest while it goes on */
+	const uint32_t large = surface_make(3840, 3840, 2160, 2160, 0x34323076);
+	CHECK(hevc_session(0, large, 3840, 2160, 24000000, 30, &o) == 0 && enc_inst[0].level == 50 && rate_khz == 400000);
+	drawn_on(large, 3); sum = cpu_sum(large, 3840, 2160);
+	CHECK(enc_picture(0, large, 0, 0, &f) == 0 && !memcmp(enc_out + 6, &sum, 4) && b2l_mfc_heavy() && F.faults == 0);
+	/* beside a car's picture, which asks for nothing and is as it was */
+	snprintf(caller, sizeof(caller), "airplayd"); CHECK(eopen(1) == 0 && Q.tries == 1);
+	const uint32_t car = surface_make(1920, 1920, 640, 640, 0x34323066);
+	CHECK(enc_session(1, car, 1920, 640, &o) == 0 && enc_inst[1].live && !enc_inst[1].hevc && rate_khz == 400000);
+	drawn_on(car, 9); sum = cpu_sum(car, 1920, 640);
+	CHECK(enc_picture(1, car, 0, 0, &f) == 0 && !memcmp(enc_out + 5, &sum, 4));
+	const uint32_t asked = rates_asked;
+	eclose(0); CHECK(rate_khz == 267000 && rates_asked == asked + 1 && !b2l_mfc_heavy());
+	for (int i = 0; i < 3; i++) CHECK(enc_picture(1, car, 0, 0, &f) == 0 && rates_asked == asked + 1);
+	now_us += 3000000; CHECK(b2l_mfc_rest() == 0 && enc_picture(1, car, 0, 0, &f) == 0 && rates_asked == asked + 1);
+	eclose(1); CHECK(enc_reachable() == 0 && live() == 2 + 3 && allocations == 0);
+
+	phone("HEVC not while a car's picture goes on"); snprintf(caller, sizeof(caller), "airplayd"); b2l_mfc_init(); CHECK(eopen(0) == 0);
+	const uint32_t car2 = surface_make(1920, 1920, 640, 640, 0x34323066), film2 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+	CHECK(enc_session(0, car2, 1920, 640, &o) == 0 && enc_picture(0, car2, 0, 0, &f) == 0);
+	snprintf(caller, sizeof(caller), "videocodecd"); CHECK(eopen(1) == 0);
+	const uint32_t commands = F.commands;
+	CHECK(hevc_session(1, film2, 1920, 1080, 8000000, 30, &o) == EBUSY && F.commands == commands && Q.hevc_tries == 0);
+	CHECK(enc_picture(0, car2, 0, 0, &f) == 0 && !f.is_key);
+	eclose(0);
+	/* and over another film, with somebody's film being decoded: in the second place, and none of them is touched */
+	snprintf(caller, sizeof(caller), "cameracaptured"); CHECK(eopen(0) == 0 && enc_session(0, film2, 1920, 1080, &o) == 0 && enc_picture(0, film2, 0, 0, &f) == 0);
+	snprintf(caller, sizeof(caller), "videocodecd"); CHECK(dopen() == 0 && session(0, &v) == 0);
+	const uint32_t held = surface_make(192, 176, 144, v.rows, 0x34323076), held2 = surface_make(192, 176, 144, v.rows, 0x34323076);
+	CHECK(decode(0, 0, held, &d) == 0 && picture(held, 0));
+	CHECK(hevc_session(1, film2, 1920, 1080, 8000000, 30, &o) == EBUSY && Q.hevc_tries == 1 && Q.hevc_done == 1);          /* the decoder's HEVC is not known, and it is busy */
+	CHECK(decode(0, 1, held2, &d) == 0 && picture(held2, 1) && ctl(HAKIOS_MFC27_CLOSE, NULL) == 0);
+	CHECK(hevc_session(1, film2, 1920, 1080, 8000000, 30, &o) == 0 && enc_inst[1].hevc && Q.hevc_tries == 2);
+	drawn_on(film2, 7); sum = cpu_sum(film2, 1920, 1088);
+	CHECK(enc_picture(0, film2, 0, 0, &f) == 0 && !f.is_key && !memcmp(enc_out + 5, &sum, 4) && enc_picture(1, film2, 0, 0, &f) == 0 && f.is_key && !memcmp(enc_out + 6, &sum, 4));
+	dclose(); eclose(0); eclose(1); CHECK(F.faults == 0 && enc_reachable() == 0 && live() == 2 + 4 && allocations == 0);
+
+	phone("HEVC that comes out wrong"); snprintf(caller, sizeof(caller), "cameracaptured"); Q.hevc_wrong = true; b2l_mfc_init(); CHECK(eopen(0) == 0);
+	const uint32_t film3 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+	CHECK(hevc_session(0, film3, 1920, 1080, 8000000, 30, &o) == ENXIO && SAID("HEVC: NOT RIGHT") && Q.hevc_done == 1 && enc_reachable() == 0 && live() == 2 + 1);
+	CHECK(hevc_session(0, film3, 1920, 1080, 8000000, 30, &o) == ENXIO && Q.hevc_tries == 1 && enc_session(0, film3, 1920, 1080, &o) == 0 && enc_picture(0, film3, 0, 0, &f) == 0);
+	eclose(0);
+	for (uint32_t k = 1; k <= 8; k++) {
+		phone("no memory for HEVC's test"); snprintf(caller, sizeof(caller), "cameracaptured"); b2l_mfc_init(); CHECK(eopen(0) == 0);
+		const uint32_t film4 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+		memory_refuse = k; CHECK(hevc_session(0, film4, 1920, 1080, 8000000, 30, &o) == ENOMEM && live() == 2 + 1 && enc_reachable() == 0 && reachable() == 0 && allocations == 0);
+		memory_refuse = 0; CHECK(hevc_session(0, film4, 1920, 1080, 8000000, 30, &o) == 0); eclose(0);
+	}
+	phone("HEVC's last tries never ended"); snprintf(caller, sizeof(caller), "cameracaptured"); Q.hevc_never = true; b2l_mfc_init(); CHECK(eopen(0) == 0);
+	const uint32_t film5 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+	CHECK(hevc_session(0, film5, 1920, 1080, 8000000, 30, &o) == ENXIO && SAID("NEVER ENDED") && Q.hevc_done == 0 && enc_session(0, film5, 1920, 1080, &o) == 0);
+	eclose(0); Q.hevc_never = false;
+	phone("b2l_mfc_enc_hevc=0"); snprintf(caller, sizeof(caller), "cameracaptured"); arg_hevc = 0; b2l_mfc_init(); CHECK(eopen(0) == 0);
+	const uint32_t film6 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+	CHECK(hevc_session(0, film6, 1920, 1080, 8000000, 30, &o) == ENXIO && Q.hevc_tries == 0 && enc_session(0, film6, 1920, 1080, &o) == 0);
+	eclose(0);
+}

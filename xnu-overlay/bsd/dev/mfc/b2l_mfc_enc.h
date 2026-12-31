@@ -16,6 +16,10 @@
  * Key pictures come when asked for: the firmware's own interval is as long as it goes. The stream buffer is the session's,
  * not the client's: the driver copies out what the firmware wrote.
  *
+ * Round 177: HEVC (Main) too. The commands are the same; the notes, the codec's own settings and the buffer for motion are not.
+ * Its choices are those Samsung's own library for Android makes for a phone's camera (LineageOS, hardware/samsung_slsi openmax,
+ * Apache-2.0: facts). For H.264 not one register is written otherwise than before, nor in another order.
+ *
  * tests/test_mfc_enc.py runs it against a made-up firmware that checks every rule here.
  */
 #ifndef B2L_MFC_ENC_H
@@ -82,8 +86,14 @@
 #define MFC_R_E_NUM_T_LAYER     0xFBAC
 #define MFC_R_E_LAYER_QP0       0xFBB0
 #define MFC_R_E_LAYER_RATE0     0xFD18
+#define MFC_R_E_HEVC_OPTIONS_2  0xFDC4
+#define MFC_R_E_HEVC_OPTIONS    0xFDD4
+#define MFC_R_E_HEVC_REFRESH    0xFDD8
+#define MFC_R_E_HEVC_LF_BETA    0xFDE0
+#define MFC_R_E_HEVC_LF_TC      0xFDE4
 
 #define MFC_FW_CODEC_H264_ENC   20u
+#define MFC_FW_CODEC_HEVC_ENC   26u
 #define MFC_FW_CLEAR_CONTEXT    (1u << 16)      /* with the codec: the firmware clears its notes itself too */
 #define MFC_R2H_BUFFER_FULL     16
 
@@ -91,6 +101,7 @@
 #define MFC_ENC_MAIN            1u
 #define MFC_ENC_HIGH            2u
 #define MFC_ENC_CONTEXT         0x19000u        /* the firmware's notes for an H.264 encoder: 100 KB */
+#define MFC_ENC_CONTEXT_HEVC    0xC800u         /* for an HEVC one, at the same place */
 #define MFC_ENC_DPB_MAX         16u
 #define MFC_ENC_SCRATCH_MAX     (16u << 20)
 #define MFC_ENC_NEVER           0x3FFFFFFFu     /* pictures between two key pictures of the firmware's own: the most it takes */
@@ -110,6 +121,8 @@ struct mfc_enc_settings {
 	uint32_t constant;              /* 1: the rate is a limit to keep to; 0: an average, a busy picture may have more */
 	uint32_t full_range;            /* the samples go from 0 to 255 */
 	uint32_t primaries, transfer, matrix;   /* the standard's numbers; 0: not said */
+	bool hevc;                      /* HEVC, Main: `profile` is not looked at */
+	uint32_t tier;                  /* HEVC: 1: the level's high tier, for its larger rates (mfc_enc_settle) */
 };
 
 enum mfc_enc_state {
@@ -167,6 +180,29 @@ mfc_enc_level_of(const struct mfc_enc_settings *s)
 	return 0;
 }
 
+/* The same for HEVC (its tables A.8 and A.9): the least level in the main tier; only a rate that none has there takes the high one. */
+static inline uint32_t
+mfc_enc_hevc_level_of(const struct mfc_enc_settings *s, uint32_t *tier)
+{
+	static const struct { uint32_t level, picture, second, kbits[2]; } table[] = {
+		{ 10, 36864, 552960, { 128, 0 } }, { 20, 122880, 3686400, { 1500, 0 } }, { 21, 245760, 7372800, { 3000, 0 } },
+		{ 30, 552960, 16588800, { 6000, 0 } }, { 31, 983040, 33177600, { 10000, 0 } }, { 40, 2228224, 66846720, { 12000, 30000 } },
+		{ 41, 2228224, 133693440, { 20000, 50000 } }, { 50, 8912896, 267386880, { 25000, 100000 } },
+		{ 51, 8912896, 534773760, { 40000, 160000 } }, { 52, 8912896, 1069547520, { 60000, 240000 } },
+	};
+	const uint64_t across = MFC_ROUND_UP(s->width, 8), down = MFC_ROUND_UP(s->height, 8), samples = across * down;
+
+	for (*tier = 0; *tier < 2; ++*tier) {
+		for (uint32_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+			if (samples <= table[i].picture && samples * s->fps <= table[i].second && s->bitrate / 1000 <= table[i].kbits[*tier] &&
+			    across * across <= 8ull * table[i].picture && down * down <= 8ull * table[i].picture) {
+				return table[i].level;
+			}
+		}
+	}
+	return 0;
+}
+
 /* the settings made whole (a level, the rates inside what is taken); false: not a picture for the block */
 static inline bool
 mfc_enc_settle(struct mfc_enc_settings *s)
@@ -176,13 +212,13 @@ mfc_enc_settle(struct mfc_enc_settings *s)
 	if (s->width < MFC_ENC_SIDE_MIN || s->height < MFC_ENC_SIDE_MIN || s->width > MFC_STREAM_MAX_SIDE || s->height > MFC_STREAM_MAX_SIDE ||
 	    ((s->width | s->height) & 1) != 0 || (uint64_t)s->width * s->height > 4096ull * 2304 || s->y_stride != s->uv_stride ||
 	    s->y_stride < MFC_ROUND_UP(s->width, 16) || (s->y_stride & 15) != 0 || s->y_stride > 8192 ||
-	    (s->profile != MFC_ENC_BASELINE && s->profile != MFC_ENC_MAIN && s->profile != MFC_ENC_HIGH) || s->full_range > 1 ||
+	    (!s->hevc && s->profile != MFC_ENC_BASELINE && s->profile != MFC_ENC_MAIN && s->profile != MFC_ENC_HIGH) || s->full_range > 1 ||
 	    s->constant > 1 || s->primaries > 255 || s->transfer > 255 || s->matrix > 255) {
 		return false;
 	}
 	s->fps = s->fps == 0 ? 30 : s->fps > 240 ? 240 : s->fps;
 	s->bitrate = s->bitrate < MFC_ENC_RATE_MIN ? MFC_ENC_RATE_MIN : s->bitrate > MFC_ENC_RATE_MAX ? MFC_ENC_RATE_MAX : s->bitrate;
-	least = mfc_enc_level_of(s);
+	least = s->hevc ? mfc_enc_hevc_level_of(s, &s->tier) : mfc_enc_level_of(s);
 	if (least == 0) {
 		return false;
 	}
@@ -238,6 +274,23 @@ mfc_enc_stream_buffer(const struct mfc_enc *e, const struct mfc_io *io)
 	io->wr(io->ctx, MFC_R_E_STREAM_OFFSET, 0);
 }
 
+/* the codec's own settings, HEVC; between those that are the same for both */
+static inline void
+mfc_enc_write_hevc(const struct mfc_enc_settings *s, const struct mfc_io *io)
+{
+	io->wr(io->ctx, MFC_R_E_PROFILE, s->tier << 16 | s->level << 8);        /* Main is 0; eight bits */
+	/*
+	 * The device tree's first value, less a second reference (2: half as fast) and P pictures written as B ones (13): blocks
+	 * down to 8 x 8 (0), a key picture is an IDR one (3, 4: 2), the loop filter on, also across slices (9), layers' numbers
+	 * may nest (14), strong smoothing (15), five candidates for motion (18 to 20). 30, 32 x 32 transforms, would halve the speed.
+	 */
+	io->wr(io->ctx, MFC_R_E_HEVC_OPTIONS, 0x8050D211);
+	io->wr(io->ctx, MFC_R_E_HEVC_REFRESH, 0);
+	io->wr(io->ctx, MFC_R_E_HEVC_LF_BETA, 0);
+	io->wr(io->ctx, MFC_R_E_HEVC_LF_TC, 0);
+	io->wr(io->ctx, MFC_R_E_HEVC_OPTIONS_2, 0);             /* nothing said of the light: these are pictures of eight bits */
+}
+
 static inline void
 mfc_enc_write_settings(const struct mfc_enc_settings *s, const struct mfc_io *io)
 {
@@ -271,23 +324,29 @@ mfc_enc_write_settings(const struct mfc_enc_settings *s, const struct mfc_io *io
 	/* a P picture leans on the one before; no B; key pictures when asked for */
 	io->wr(io->ctx, MFC_R_E_GOP_CONFIG, 1u << 19 | (MFC_ENC_NEVER & 0xffff));
 	io->wr(io->ctx, MFC_R_E_GOP_CONFIG2, MFC_ENC_NEVER >> 16);
-	io->wr(io->ctx, MFC_R_E_PROFILE, s->level << 8 | s->profile);
-	/*
-	 * CABAC (bit 0) outside baseline and 8 x 8 transforms (12, 13) in high; the loop filter on (1, 2: 0); progressive (3),
-	 * closed groups (4), one reference (7); 26, in baseline: the header says that any baseline decoder can read this; 30: it
-	 * says that no picture has to wait for its turn, so a decoder shows each at once.
-	 */
-	io->wr(io->ctx, MFC_R_E_H264_OPTIONS, (s->profile != MFC_ENC_BASELINE ? 1u : 0) | (high ? 3u << 12 : 0) |
-	    (s->profile == MFC_ENC_BASELINE ? 1u << 26 : 0) | 1u << 30);
-	io->wr(io->ctx, MFC_R_E_H264_LF_ALPHA, 0);
-	io->wr(io->ctx, MFC_R_E_H264_LF_BETA, 0);
+	if (s->hevc) {
+		mfc_enc_write_hevc(s, io);
+	} else {
+		io->wr(io->ctx, MFC_R_E_PROFILE, s->level << 8 | s->profile);
+		/*
+		 * CABAC (bit 0) outside baseline and 8 x 8 transforms (12, 13) in high; the loop filter on (1, 2: 0); progressive
+		 * (3), closed groups (4), one reference (7); 26, in baseline: the header says that any baseline decoder can read
+		 * this; 30: it says that no picture has to wait for its turn, so a decoder shows each at once.
+		 */
+		io->wr(io->ctx, MFC_R_E_H264_OPTIONS, (s->profile != MFC_ENC_BASELINE ? 1u : 0) | (high ? 3u << 12 : 0) |
+		    (s->profile == MFC_ENC_BASELINE ? 1u << 26 : 0) | 1u << 30);
+		io->wr(io->ctx, MFC_R_E_H264_LF_ALPHA, 0);
+		io->wr(io->ctx, MFC_R_E_H264_LF_BETA, 0);
+	}
 	io->wr(io->ctx, MFC_R_E_RC_QP_BOUND, 50u << 8 | 8);
 	io->wr(io->ctx, MFC_R_E_RC_QP_BOUND_PB, 50u << 24 | 8u << 16 | 50u << 8 | 8);
 	io->wr(io->ctx, MFC_R_E_FIXED_QP, 32u << 16 | 30u << 8 | 29);
-	io->wr(io->ctx, MFC_R_E_ASPECT_RATIO, 0);
-	io->wr(io->ctx, MFC_R_E_EXTENDED_SAR, 0);
-	io->wr(io->ctx, MFC_R_E_H264_REFRESH, 0);
-	io->wr(io->ctx, MFC_R_E_H264_OPTIONS_2, 0);
+	if (!s->hevc) {
+		io->wr(io->ctx, MFC_R_E_ASPECT_RATIO, 0);
+		io->wr(io->ctx, MFC_R_E_EXTENDED_SAR, 0);
+		io->wr(io->ctx, MFC_R_E_H264_REFRESH, 0);
+		io->wr(io->ctx, MFC_R_E_H264_OPTIONS_2, 0);
+	}
 	io->wr(io->ctx, MFC_R_E_NUM_T_LAYER, 7u << 4);          /* no layers */
 	for (uint32_t i = 0; i < 7; i++) {
 		io->wr(io->ctx, MFC_R_E_LAYER_QP0 + 4 * i, 0);
@@ -295,7 +354,9 @@ mfc_enc_write_settings(const struct mfc_enc_settings *s, const struct mfc_io *io
 	}
 	io->wr(io->ctx, MFC_R_E_SIGNAL_TYPE, 1u << 31 | s->full_range << 25 |
 	    (s->primaries != 0 && s->transfer != 0 && s->matrix != 0 ? 1u << 24 | s->primaries << 16 | s->transfer << 8 | s->matrix : 0));
-	io->wr(io->ctx, MFC_R_E_H264_FMO_GROUPS, 0);
+	if (!s->hevc) {
+		io->wr(io->ctx, MFC_R_E_H264_FMO_GROUPS, 0);
+	}
 }
 
 /*
@@ -324,9 +385,9 @@ mfc_enc_open(struct mfc_enc *e, const struct mfc_io *io, const struct mfc_enc_se
 	e->stream_bytes = mfc_enc_stream_bytes(set);
 	io->clear(io->ctx, at, MFC_ENC_CONTEXT);
 	io->wr(io->ctx, MFC_R_CODEC_CONTROL, io->rd(io->ctx, MFC_R_CODEC_CONTROL) & ~(7u << 1));
-	io->wr(io->ctx, MFC_R_CODEC_TYPE, MFC_FW_CODEC_H264_ENC | MFC_FW_CLEAR_CONTEXT);
+	io->wr(io->ctx, MFC_R_CODEC_TYPE, (set->hevc ? MFC_FW_CODEC_HEVC_ENC : MFC_FW_CODEC_H264_ENC) | MFC_FW_CLEAR_CONTEXT);
 	io->wr(io->ctx, MFC_R_CONTEXT_MEM_ADDR, at);
-	io->wr(io->ctx, MFC_R_CONTEXT_MEM_SIZE, MFC_ENC_CONTEXT);
+	io->wr(io->ctx, MFC_R_CONTEXT_MEM_SIZE, set->hevc ? MFC_ENC_CONTEXT_HEVC : MFC_ENC_CONTEXT);
 	if ((r = mfc_enc_expect(e, io, MFC_H2R_OPEN_INSTANCE, MFC_R2H_OPEN_INSTANCE, &error)) != 0) {
 		return r;
 	}
@@ -351,6 +412,11 @@ mfc_enc_open(struct mfc_enc *e, const struct mfc_io *io, const struct mfc_enc_se
 	e->luma = plane + 64;
 	e->chroma = plane / 2 + 64;
 	e->me = (uint32_t)MFC_ROUND_UP((across + 3) * (down + 3) * 8 + (across * down + 63) / 64 * 32 + (down * 64 + 2304) * (across + 7) / 8, 256);
+	if (set->hevc) {        /* counted in blocks of 32 x 32 */
+		const uint32_t wide = (set->width + 31) / 32, high = (set->height + 31) / 32;
+
+		e->me = (uint32_t)MFC_ROUND_UP((wide + 3) * (high + 3) * 32 + (high * 128 + 2304) * (wide + 3) / 4, 256);
+	}
 	e->scratch = (uint32_t)MFC_ROUND_UP(e->scratch, 256);
 	e->codec_bytes = e->scratch + e->dpb * (e->luma + e->chroma + e->me);
 	return 0;
@@ -381,7 +447,7 @@ mfc_enc_buffers(struct mfc_enc *e, const struct mfc_io *io, uint32_t at)
 	for (uint32_t i = 0; i < e->dpb; i++, at += e->me) {
 		io->wr(io->ctx, MFC_R_E_ME_BUFFER + 4 * i, at);
 	}
-	io->wr(io->ctx, MFC_R_E_TMV_BUFFER0, at);               /* H.264 has none: nothing is written there */
+	io->wr(io->ctx, MFC_R_E_TMV_BUFFER0, at);               /* neither codec has one: nothing is written there */
 	io->wr(io->ctx, MFC_R_E_TMV_BUFFER1, at);
 	io->wr(io->ctx, MFC_R_INSTANCE_ID, e->inst);
 	if ((r = mfc_enc_expect(e, io, MFC_H2R_INIT_BUFFERS, MFC_R2H_INIT_BUFFERS, &error)) != 0) {
@@ -467,15 +533,18 @@ mfc_enc_close(struct mfc_enc *e, const struct mfc_io *io)
 	return 0;
 }
 
-/* The kind of the first slice in Annex B bytes: 5 a key picture (IDR), 1 any other, 0 no slice at all. */
+/* The kind of the first slice in Annex B bytes: 5 a key picture (H.264: IDR; HEVC: IDR, BLA, CRA), 1 any other, 0 no slice at all. */
 static inline uint32_t
-mfc_enc_slice_of(const uint8_t *stream, uint32_t bytes)
+mfc_enc_slice_of(const uint8_t *stream, uint32_t bytes, bool hevc)
 {
 	for (uint32_t i = 0; i + 3 < bytes; i++) {
 		if (stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1) {
-			const uint32_t type = stream[i + 3] & 31;
+			const uint32_t type = hevc ? stream[i + 3] >> 1 & 63 : stream[i + 3] & 31;
 
-			if (type >= 1 && type <= 5) {
+			if (hevc && type < 32) {
+				return type >= 16 && type <= 21 ? 5 : 1;
+			}
+			if (!hevc && type >= 1 && type <= 5) {
 				return type;
 			}
 			i += 3;
