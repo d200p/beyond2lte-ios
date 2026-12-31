@@ -137,6 +137,7 @@ python3 tests/test_gpu_power.py
 python3 tests/test_guard.py
 python3 tests/test_charge.py
 python3 tests/test_pad.py
+python3 tests/test_sd.py
 python3 tests/test_bus_free.py
 python3 tests/test_panel_meter.py
 python3 tests/test_touch_power.py

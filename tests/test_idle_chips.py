@@ -43,5 +43,5 @@ part = torch[torch.index("B2LTorch::restIdleChips()\n{"):]
 part = part[:part.index("\n}\n")]
 # nothing but what is on is written, and nothing at all with b2l_idle_chips=1
 assert len(re.findall(r"how >= 2", part)) == 3 and part.count("store(") == 1 and "b2l_idle_grip_may(B2L_IDLE_GRIP_REG, off) && lockBus()" in part
-assert "b2l_tp_may_write(reg, v) || b2l_idle_card_may(reg, v);" in (ARM / "B2LMali.cpp").read_text(encoding="utf-8")
+assert "b2l_tp_may_write(reg, v) || b2l_idle_card_may(reg, v)" in (ARM / "B2LMali.cpp").read_text(encoding="utf-8")
 print("test_idle_chips: PASS")

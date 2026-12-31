@@ -49,6 +49,7 @@ extern void IOSleep(unsigned milliseconds);
 extern void b2l_mfc_init(void);                                          /* bsd/dev/b2l_mfc.c */
 extern void b2l_haptic_init(void);                                       /* bsd/dev/b2l_haptic.c */
 extern void b2l_nfc_init(void);                                          /* bsd/dev/b2l_nfc.c */
+extern void b2l_sd_init(void);                                           /* bsd/dev/b2l_sd.c */
 extern void b2l_shub_init(void);                                         /* bsd/dev/b2l_shub.c */
 extern void b2l_camera_init(void);                                       /* bsd/dev/b2l_camera.c */
 extern int b2l_camera_read(struct uio *uio);                             /* ENODEV: the test pattern is to be given */
@@ -255,6 +256,7 @@ b2l_hakios_seed(vfs_context_t ctx)
 	}
 	b2l_mfc_init();         /* /dev/hakios-mfc (bsd/dev/b2l_mfc.c): the block itself is not touched before a program opens it */
 	b2l_nfc_init();         /* the NFC controller: switched off, and asked who it is once by each build (bsd/dev/b2l_nfc.c) */
+	b2l_sd_init();          /* the memory card: its disks, and a thread that looks into the tray a minute later (bsd/dev/b2l_sd.c) */
 	b2l_shub_init();        /* /dev/hakios-orientation, and the sensor hub's thread, which starts the hub 40 s later */
 	int on = 1;
 	PE_parse_boot_argn("b2l_audio_ios", &on, sizeof(on));

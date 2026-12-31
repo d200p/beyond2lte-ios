@@ -107,7 +107,7 @@ int main() {
  gB2LMaliPresent = &one;
  assert(b2l_pmic_rw(1, 0x57, 1, &v) == 0 && calls == 1 && last[0] == 0x157 && last[1] == 0xe801 && v == 0xe8 && !waited);
  assert(b2l_pmic_rw(1, 0x57, 0, &v) == 0 && calls == 2 && last[1] == 0 && v == 0xab);
- for (unsigned reg = 0; reg < 0x200; reg++) { v = 0x28; const unsigned was = calls; const bool may = reg == 0x57 || reg == 0x61 /* round 171: the secure element's, off */; assert((b2l_pmic_rw(1, reg, 1, &v) == 0) == may); assert(calls == was + may); }
+ for (unsigned reg = 0; reg < 0x200; reg++) { v = 0x28; const unsigned was = calls; const bool may = reg == 0x57 || reg == 0x61 /* round 171: the secure element's, off */ || reg == 0x47 || reg == 0x54 /* round 177: the memory card's, 2.8 V, off */; assert((b2l_pmic_rw(1, reg, 1, &v) == 0) == may); assert(calls == was + may); }
  for (unsigned x = 0; x < 256; x++) { v = (uint8_t)x; assert((b2l_pmic_rw(1, 0x61, 1, &v) == 0) == (x < 0x40)); }
  /* round 151: and the NFC controller's, on or off, at 1.8 V and nothing else */
  for (unsigned x = 0; x < 256; x++) { v = (uint8_t)x; assert((b2l_pmic_rw(1, 0x5b, 1, &v) == 0) == ((x & 63) == 44)); }
