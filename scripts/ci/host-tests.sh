@@ -216,6 +216,7 @@ python3 tests/test_miss.py
 python3 tests/test_ycc.py
 python3 tests/test_pass_clock.py
 python3 tests/test_ra_forget.py #52
+python3 tests/test_live_lists.py
 python3 tests/test_written.py
 python3 tests/test_surface_at.py
 python3 tests/test_kernel_room.py
