@@ -9,7 +9,7 @@ constants=s[s.index('static const char manifest_path'):s.index('static bool root
 xml=''.join(ast.literal_eval(x)for x in re.findall(r'"(?:[^"\\]|\\.)*"',constants[constants.index('static const char initial_manifest'):]))
 assert plistlib.loads(xml.encode())==dict(UsePersonaManifestVersion=1,UsePersonaGenerationID=1,UserPersonaDictionary={})
 actual=s[s.index('static int sync_seed'):s.index('static int publish_seed')]
-actual+=s[s.index('void b2l_persona_before_init'):]
+actual+=s[s.index('static void b2l_persona_manifest(void);'):]
 pre=r"""
 #define B2L_PERSONA_HOST_TEST 1
 #include <assert.h>

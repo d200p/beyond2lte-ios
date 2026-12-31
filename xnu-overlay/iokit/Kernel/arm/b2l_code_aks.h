@@ -329,7 +329,7 @@ code_answer(const struct b2l_aks_caller *who, const struct b2l_aks_call *c, stru
 	case 105:                               /* a change is over: all of it was in 5 */
 		return true;
 	case 31:
-		if (c->scalar_input_count != 1 || c->scalar_output_capacity != 0) {
+		if (c->scalar_input_count != 1) {
 			*result = B2L_AKS_BAD_ARGUMENT;
 			return true;
 		}

@@ -98,7 +98,8 @@ face, a finger or a watch is not supported. It has been missing until now: corea
 - **CarPlay, Wi-Fi, Bluetooth**: what is in the keychain for them is of the class "after first unlock" or older than the code: it is there while the phone is
   locked. **After a restart it is not until the first code**, as on an iPhone: Wi-Fi networks joined since the code was set, and a car paired since,
   wait for it. What was there before opens at once.
-- **Alarms, calls, the camera from the lock screen** do not ask the key store for anything that is shut.
+- **Alarms, calls, the camera from the lock screen**: as on an iPhone they work while it is locked, and nothing was found that would ask the key store for
+  something that is shut. Not tried.
 - **At an ear, on a call**, the display is off and nothing is locked: `b2l-code-lock.h` looks whether the lock screen is up.
 
 ## From the PC
