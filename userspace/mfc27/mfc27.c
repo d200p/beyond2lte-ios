@@ -13,7 +13,7 @@
  * ("org.scion.videodecoder.avc.exynos-mfc", "H.264 (Exynos MFC)", and ".hevc."/"HEVC": not stand-ins for Apple's
  * hardware decoder, whose name they do not take) and marked hardware accelerated, which is what puts them before the
  * software decoders in VideoToolbox's order. The software decoders stay registered behind them, untouched. HEVC is
- * 8 bits, 4:2:0 only (Main): Main 10, the alpha layer and Dolby Vision get the reader's verdict and stay in software.
+ * 4:2:0 only, 8 bits (Main) or 10 (round 177 below): the alpha layer and what is not 4:2:0 stay in software.
  * An HEVC stream joined at a CRA or BLA picture (a session's start, a seek) has its RASL pictures dropped here, as the
  * standard has a decoder do (drivers/media/mfc/hakios.mfc_nal.h).
  *
@@ -22,7 +22,7 @@
  * next decoder in its order, the software one:
  *   - the device is not there (the switch is off), the block could not be started or failed its self-test, it has its
  *     one client already, or it has stopped answering;
- *   - the kernel's reader of the parameter sets leaves the stream (more than 8 bits, not 4:2:0, fields, a crop at the
+ *   - the kernel's reader of the parameter sets leaves the stream (more bits than it takes, not 4:2:0, fields, a crop at the
  *     top or left, too large for the block's memory or for the frames' allowance): its verdict is said;
  *   - the firmware and the reader disagree about the picture, or the picture is not the size the format says;
  *   - the pixel-buffer pool's surfaces are not frames the block can write to (the kernel looks at one: memory in one
@@ -46,6 +46,11 @@
  * firmware's is refused by the kernel, and the stream is software's), and a frame's memory may be any.
  * Round 162: H.264 of more than eight bits a sample, or 4:2:2, is decoded here in software (userspace/b2l_h264.h): the block
  * takes neither, and iOS's own decoder in software cannot give such pictures at all. The device is not asked for it.
+ * Round 177: HEVC of ten bits a sample (Main 10), in CoreVideo's 'x420' or 'xf20', which is how the block writes them; the
+ * colours go on as the stream's description has them (HDR10, HLG), and what only the stream itself says of its light is read
+ * here (userspace/b2l_video_facts.h). The kernel is told how many pictures a second the film has, for the block's clock, and
+ * says how many shown frames to keep: up to 20 (Scion's PR 1128: with six, the pool of a small film gave a frame out again
+ * before the player had shown it).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -68,6 +73,7 @@
 #include "hakios.mfc_nal.h"
 #include "b2l_h264.h"
 #include "b2l_h264_two.h"
+#include "b2l_video_facts.h"
 
 #define PROGRAM                 "videocodecd"
 #define ERR_COULD_NOT_FIND      (-12906)        /* kVTCouldNotFindVideoDecoderErr */
@@ -76,7 +82,7 @@
 #define INFO_ASYNCHRONOUS       1u              /* kVTDecodeInfo_Asynchronous */
 #define INFO_DROPPED            2u              /* kVTDecodeInfo_FrameDropped */
 #define PENDING_MAX             64
-#define RECENT_FRAMES           6
+#define RECENT_FRAMES           20              /* the most; how many of them, the kernel says (o.recent) */
 #define SLOTS                   32
 
 /* VideoToolbox's and CoreMedia's private functions: looked up, none of them is in the SDK's stubs (mfc27_register) */
@@ -106,7 +112,11 @@ struct mfc_decoder {
 	CVPixelBufferRef slot[SLOTS];   /* the frames the block holds, by the kernel's slot: ours to keep from the pool until it lets go */
 	CFTypeRef matrix, primaries, transfer;
 	CVPixelBufferRef recent[RECENT_FRAMES]; /* the last frames emitted, kept a little (see emit) */
-	unsigned recent_at;
+	unsigned recent_at, recent_most;
+	struct video_pace pace;
+	uint32_t fps;
+	struct video_light light;       /* of the stream's own messages; `lit`: which of them the format says already */
+	uint32_t lit;
 	CVPixelBufferRef spare;         /* a frame from the pool that nothing was decoded into */
 	uint32_t next_tag;
 	void *pending[PENDING_MAX];     /* frameRefCons not yet shown, by tag % PENDING_MAX */
@@ -189,7 +199,7 @@ static const char *
 verdict_text(uint32_t verdict)
 {
 	/* enum mfc_verdict of drivers/media/mfc/hakios.mfc_stream.h, in its order */
-	static const char *const text[] = { "taken", "more than 8 bits a sample", "not 4:2:0", "too large a picture",
+	static const char *const text[] = { "taken", "more bits a sample than the block is given (ten, in HEVC)", "not 4:2:0", "too large a picture",
 		"a session does not fit the block's memory", "a crop at the top or left", "fields may follow",
 		"its frames would take too much memory" };
 
@@ -221,6 +231,7 @@ open_block(struct mfc_decoder *d, struct hakios_mfc27_open *o)
 	d->opened = true;
 	d->drained = false;
 	d->stream_room = o->stream_room;
+	d->recent_most = o->recent < 1 ? 1 : o->recent > RECENT_FRAMES ? RECENT_FRAMES : o->recent;
 	mfc_au_gate_start(&d->gate);
 	return true;
 }
@@ -263,7 +274,7 @@ static bool
 frame_will_do(struct mfc_decoder *d, CVPixelBufferRef image)
 {
 	static const char *const why[] = { "", "the kernel finds no such surface",
-		"it is not two planes of 8-bit 4:2:0",
+		"it is not two planes of 4:2:0 with the stream's bits a sample",
 		"its memory could not be held", "its rows or planes are not the firmware's shape" };
 	IOSurfaceRef surface = CVPixelBufferGetIOSurface(image);
 	struct hakios_mfc27_check check = { .surface = surface != NULL ? IOSurfaceGetID(surface) : 0, .why = 0 };
@@ -295,20 +306,24 @@ number(int32_t value)
  * planes on 256 bytes, and below the picture the rows the firmware may write past it (BELOW). BLOCK: for the block to write.
  */
 static bool
-ask_for_frames(struct mfc_decoder *d, CMVideoFormatDescriptionRef format, CMVideoDimensions size, int32_t below, bool block)
+ask_for_frames(struct mfc_decoder *d, CMVideoFormatDescriptionRef format, CMVideoDimensions size, int32_t below, bool block, bool ten)
 {
 	d->width = size.width;
 	d->height = size.height;
 
 	CFBooleanRef full = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
-	int32_t pixel = (full != NULL && CFGetTypeID(full) == CFBooleanGetTypeID() && CFBooleanGetValue(full)) ?
-	    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	const bool whole = full != NULL && CFGetTypeID(full) == CFBooleanGetTypeID() && CFBooleanGetValue(full);
+	int32_t pixel = ten ? (whole ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) :
+	    whole ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
 #define KEEP(to, key) do { CFTypeRef v = CMFormatDescriptionGetExtension(format, key); d->to = v != NULL ? CFRetain(v) : NULL; } while (0)
 	KEEP(matrix, kCMFormatDescriptionExtension_YCbCrMatrix);
 	KEEP(primaries, kCMFormatDescriptionExtension_ColorPrimaries);
 	KEEP(transfer, kCMFormatDescriptionExtension_TransferFunction);
 #undef KEEP
+	d->lit = (CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_MasteringDisplayColorVolume) != NULL ? LIGHT_MASTERING : 0) |
+	    (CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ContentLightLevelInfo) != NULL ? LIGHT_CONTENT : 0) |
+	    (CMFormatDescriptionGetExtension(format, CFSTR("AmbientViewingEnvironment")) != NULL ? LIGHT_AMBIENT : 0);
 	CFNumberRef pixel_n = number(pixel), width_n = number(size.width), height_n = number(size.height), one_n = number(1),
 	    align_row_n = number(64), align_plane_n = number(256), extra_n = number(below);
 	const void *surface_keys[] = { CFSTR(HAKIOS_MFC_FRAME_KEY) };
@@ -362,11 +377,12 @@ soft_begin(struct mfc_decoder *d, CMVideoFormatDescriptionRef format, CMVideoDim
 		}
 	}
 	if (h == NULL || (h->depth == 8 && h->chroma == 1) || h->width != size.width || h->height != size.height || ((h->width | h->height) & 1) ||
-	    !h264_ready(h) || !ask_for_frames(d, format, size, 0, false)) {
+	    !h264_ready(h) || !ask_for_frames(d, format, size, 0, false, false)) {
 		h264_free(h);
 		return false;
 	}
 	d->soft = h;
+	d->recent_most = 6;
 	if (pthread_attr_init(&attributes) == 0) {
 		(void)pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INITIATED, 0);
 		two = h264_two_begin(&d->two, h, &attributes);
@@ -421,7 +437,7 @@ start_session(void *decoder, void *session, CMVideoFormatDescriptionRef format)
 		close_block(d);
 		return ERR_COULD_NOT_FIND;
 	}
-	if (!ask_for_frames(d, format, size, (int32_t)(o.rows - o.height), true)) {
+	if (!ask_for_frames(d, format, size, (int32_t)(o.rows - o.height), true, o.depth == 10)) {
 		close_block(d);
 		return ERR_COULD_NOT_FIND;
 	}
@@ -434,10 +450,23 @@ start_session(void *decoder, void *session, CMVideoFormatDescriptionRef format)
 		}
 		d->checked = true;
 	}
-	say("an %s session of %dx%d on the block: %zu parameter sets, %u slots, frames of %u bytes a row and %u rows%s",
-	    d->codec == HAKIOS_MFC_CODEC_HEVC ? "HEVC" : "H.264", size.width, size.height, count, o.slots, o.stride, o.rows,
+	say("an %s session of %dx%d on the block: %zu parameter sets, %u slots, frames of %u bytes a row and %u rows, %u shown ones kept%s",
+	    d->codec != HAKIOS_MFC_CODEC_HEVC ? "H.264" : o.depth == 10 ? "HEVC 10-bit" : "HEVC", size.width, size.height, count, o.slots, o.stride, o.rows,
+	    d->recent_most,
 	    d->checked ? "" : " (no pool yet: its frames are looked at with the first one)");
 	return noErr;
+}
+
+/* what the stream itself says of its light (video_light_read), on a picture */
+static void
+light_attach(CVPixelBufferRef image, CFStringRef key, const uint8_t *from, CFIndex bytes, uint32_t has)
+{
+	CFDataRef data = has != 0 ? CFDataCreate(NULL, from, bytes) : NULL;
+
+	if (data != NULL) {
+		CVBufferSetAttachment(image, key, data, kCVAttachmentMode_ShouldPropagate);
+		CFRelease(data);
+	}
 }
 
 /* a frame, or a dropped one (no image), goes back to VideoToolbox: its frameRefCon by its tag */
@@ -465,6 +494,11 @@ emit(struct mfc_decoder *d, uint32_t tag, CVPixelBufferRef image)
 	if (d->transfer != NULL) {
 		CVBufferSetAttachment(image, kCVImageBufferTransferFunctionKey, d->transfer, kCVAttachmentMode_ShouldPropagate);
 	}
+	if (d->light.has != 0) {
+		light_attach(image, kCVImageBufferMasteringDisplayColorVolumeKey, d->light.mastering, sizeof(d->light.mastering), d->light.has & LIGHT_MASTERING);
+		light_attach(image, kCVImageBufferContentLightLevelInfoKey, d->light.content, sizeof(d->light.content), d->light.has & LIGHT_CONTENT);
+		light_attach(image, kCVImageBufferAmbientViewingEnvironmentKey, d->light.ambient, sizeof(d->light.ambient), d->light.has & LIGHT_AMBIENT);
+	}
 	d->n_out++;
 	VTDecoderSessionEmitDecodedFrame_(d->session, d->pending[i], noErr, 0, image);
 	/*
@@ -477,7 +511,7 @@ emit(struct mfc_decoder *d, uint32_t tag, CVPixelBufferRef image)
 		CVPixelBufferRelease(d->recent[d->recent_at]);
 	}
 	d->recent[d->recent_at] = image;
-	d->recent_at = (d->recent_at + 1) % RECENT_FRAMES;
+	d->recent_at = (d->recent_at + 1) % d->recent_most;
 }
 
 /*
@@ -511,7 +545,7 @@ decode_unit(struct mfc_decoder *d, const uint8_t *stream, size_t bytes, uint32_t
 	request.bytes = (uint32_t)bytes;
 	request.tag = tag;
 	request.surface = surface != NULL ? IOSurfaceGetID(surface) : 0;
-	request.flags = (stream == NULL ? HAKIOS_MFC_DRAIN : 0) | (sync ? HAKIOS_MFC_SYNC : 0);
+	request.flags = (stream == NULL ? HAKIOS_MFC_DRAIN : 0) | (sync ? HAKIOS_MFC_SYNC : 0) | HAKIOS_MFC_FPS(d->fps);
 	if (ioctl(d->fd, HAKIOS_MFC27_DECODE, &request) != 0) {
 		int why = errno;
 
@@ -615,6 +649,10 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 		}
 		if (unit > 0) {
 			au |= mfc_nal_flags(d->codec, source[at]);
+			if (d->codec == HAKIOS_MFC_CODEC_HEVC) {
+				(void)video_light_read(&d->light, source + at, unit);
+				d->light.has &= ~d->lit;        /* VideoToolbox gives those on itself */
+			}
 		}
 		if (!append(&d->stream, &out, &room, source + at, unit)) {
 			break;
@@ -650,7 +688,10 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 		const CMTime when = CMSampleBufferGetPresentationTimeStamp(sample);
 		const bool known = (when.flags & kCMTimeFlags_Valid) != 0 && when.timescale > 0;
 
-		mfc_au_gate_stamp(&d->gate, au, known, known ? (int64_t)((double)when.value * 1000000.0 / when.timescale) : 0);
+		const int64_t at_us = known ? (int64_t)((double)when.value * 1000000.0 / when.timescale) : 0;
+
+		mfc_au_gate_stamp(&d->gate, au, known, at_us);
+		d->fps = video_pace_next(&d->pace, known, at_us, now_ns() / 1000);
 	}
 	if (!mfc_au_gate_take(&d->gate, au)) {
 		/* HEVC: a RASL picture after the CRA or BLA picture this session began at or a seek landed on (or after an error): its references are gone */
