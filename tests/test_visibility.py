@@ -75,8 +75,8 @@ struct b2l_mtl_device {
 	struct pipe_query *asking, *free_asks[2][64];
 	unsigned num_free_asks[2], seen_said;
 };
-static int getpid(void) { return 1; }
-static const char *getprogname(void) { return "test"; }
+#define getpid() 1              /* a Mac has both already */
+#define getprogname() "test"
 static unsigned said;
 static void b2l_drm_note(const char *f, ...) { (void)f; said++; }
 """
