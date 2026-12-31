@@ -52,3 +52,8 @@ through the hub's own store is what is left. Woken by nobody: the log says by wh
 
 Tests: `tests/test_raise.py` (the rule, and SpringBoard's side on a made-up runtime), `tests/test_shub.py` (the driver on a made-up
 hub, scenes `raise*`).
+
+The switch is written on the main queue, not while the library is loaded: Foundation is not ready there yet, and the string a written
+preference needs calls itself for ever. That was boot 194, a SpringBoard that fell at every start. Since then a SpringBoard that finds
+a start before it that never went well starts without what is ours (`userspace/b2l-safe-start.h`, `kern.b2l_home_start`,
+`tests/test_safe_start.py`; `B2L SB SAFE` in the log; `b2l_sb_safe=0`).
