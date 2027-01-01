@@ -1231,7 +1231,7 @@ def main():
     taken = 'memset(remote.code, 0, sizeof(remote.code));\n\t\t\tif (!taken) {'
     for old, new in ((either, 'act->kind == B2L_REMOTE_TOUCH && b2l_code_asked_for()'), (either, 'act->kind == B2L_REMOTE_SCREEN && b2l_code_asked_for()'),
                      ('b2l_code_asked_for() ? "the phone is locked" : ', ''), (taken, 'if (!taken) {'),
-                     ('{ "off", "on", "chip" }', '{ "on", "off", "chip" }'), ("const bool number = *arg >= '0' && *arg <= '9';", 'const bool number = true;')):
+                     ('{ "off", "on", "chip" }', '{ "on", "off", "chip" }')):
         assert driver.count(old) == 1, old
         assert run(driver.replace(old, new), quiet=True).returncode != 0, 'not noticed: ' + new
 

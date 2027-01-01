@@ -1702,7 +1702,6 @@ console_sleep(char *arg)
 		}
 		return;
 	}
-	const bool number = *arg >= '0' && *arg <= '9';
 	while (*arg >= '0' && *arg <= '9' && seconds < 100000) {
 		seconds = seconds * 10 + (uint32_t)(*arg++ - '0');
 	}
@@ -1710,7 +1709,7 @@ console_sleep(char *arg)
 		arg++;
 	}
 	const bool chip = strcmp(arg, "chip") == 0;
-	if (!number || (*arg != 0 && !chip) || (seconds != 0 && seconds < 20)) {
+	if ((*arg != 0 && !chip) || (seconds != 0 && seconds < 20)) {
 		say("sleep: sleep [on | chip | off], or once: sleep SECONDS (20 or more; 0: as iOS wants) [chip]\n");
 		return;
 	}
