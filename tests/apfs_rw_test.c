@@ -1640,6 +1640,108 @@ case_mapped(void)
 	vnode_put(one);
 }
 
+/* Round 179: two files are one and the same only while all their bytes are; and what else iOS asked in vain */
+static uint64_t
+twin_of(vnode_t vp)
+{
+	struct rw_twin t = { 9, 9 };
+
+	CHECK(ioctl_it(vp, RW_APFSIOC_TWIN, &t) == 0 && (t.flags == RW_TWIN || (t.flags == 0 && t.number == NODE(vp)->n_id)));
+	return t.flags == 0 ? 0 : t.number;
+}
+
+static int64_t
+seek_to(vnode_t dir, const char *name)
+{
+	fsioc_dirlseek_t dl = { .nameptr = (char *)(uintptr_t)name, .namelen = strlen(name), .offset = -7 };
+	const int error = ioctl_it(dir, FSIOC_DIRLSEEK, &dl);
+
+	return error == 0 ? dl.offset : -error;
+}
+
+struct walked {
+	char     after[40];             /* the entry whose follower is looked for */
+	char     names[700][40];
+	uint64_t next[700];
+	int      n;
+};
+
+static int
+walked_cb(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+{
+	struct walked *w = ctx;
+
+	(void)id;
+	(void)dtype;
+	CHECK(w->n < 700 && len < 40);
+	memcpy(w->names[w->n], name, len);
+	w->names[w->n][len] = 0;
+	w->next[w->n++] = next;
+	return 0;
+}
+
+static void
+case_twins(void)
+{
+	static struct walked all, rest;
+	vnode_t one = opened(root, "one", VREG), two = NULLVP, three = NULLVP, same = opened(root, "same", VREG), dir = opened(root, "dir", VDIR), vp;
+	fsioc_get_graft_info_t gi = { .ggi_count = 5, .ggi_graft_index = 5, .ggi_is_in_graft = 5 };
+	uint64_t id, zero[4] = { 0 }, made;
+	uint8_t byte = 99;
+	char name[40];
+
+	CHECK(twin_of(one) == 0 && twin_of(root) == 0);                         /* (no block, and no file) */
+	CHECK(put_bytes(one, 0, bytes, 40 * DB + 9, 0) == 0 && put_bytes(one, 90 * DB, bytes, 20 * DB, 0) == 0);
+	CHECK(put_bytes(same, 0, bytes, 40 * DB + 9, 0) == 0 && put_bytes(same, 90 * DB, bytes, 20 * DB, 0) == 0);
+	CHECK(twin_of(one) == 0);
+	share_on();
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(clone_name(one, root, "two", &two) == 0 && clone_name(two, root, "three", &three) == 0);
+	id = twin_of(one);
+	CHECK(id != 0 && twin_of(two) == id && twin_of(three) == id && twin_of(same) == 0);
+	/* one byte of the last block, still in memory: the blocks are as they were, and the file is not */
+	CHECK(put_bytes(two, 109 * DB + 5, &byte, 1, 0) == 0);
+	CHECK(twin_of(two) == 0 && twin_of(one) == id && twin_of(three) == id);
+	/* the same blocks and another length */
+	CHECK(set_size(three, 109 * DB + 100) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(twin_of(three) != id);
+	CHECK(unlink_name(root, "three") == 0);
+	vnode_put(three);
+	apfs_rw_clone_map = 0;
+	CHECK(ioctl_it(one, RW_APFSIOC_TWIN, zero) == ENOTTY);
+	apfs_rw_clone_map = 1;
+	zero[0] = zero[1] = 0;
+
+	/* after a name of a directory: what the walk gives after it, and nothing twice */
+	for (int i = 0; i < 600; i++) {
+		(void)snprintf(name, sizeof(name), "n%d", i * 7919);
+		vp = opened(dir, name, VREG);
+		vnode_put(vp);
+	}
+	CHECK(apfs_fs_readdir(&VOLUME->rm_v, NODE(dir)->n_id, APFS_COOKIE_FIRST, walked_cb, &all) == 0 && all.n == 600);
+	for (int i = 0; i < 600; i += 37) {
+		const int64_t at = seek_to(dir, all.names[i]);
+
+		CHECK(at > 0 && (uint64_t)at == all.next[i]);
+		rest.n = 0;
+		CHECK(apfs_fs_readdir(&VOLUME->rm_v, NODE(dir)->n_id, (uint64_t)at, walked_cb, &rest) == 0 && rest.n == 599 - i);
+		CHECK(rest.n == 0 || strcmp(rest.names[0], all.names[i + 1]) == 0);
+	}
+	CHECK(seek_to(dir, ".") == 1 && seek_to(dir, "..") == APFS_COOKIE_FIRST);
+	CHECK(seek_to(dir, "nobody") == -ENOENT && seek_to(one, "one") == -ENOTDIR);
+
+	CHECK(ioctl_it(one, FSIOC_GET_GRAFT_INFO, &gi) == 0 && gi.ggi_is_in_graft == 0 && gi.ggi_count == 0 && gi.ggi_graft_index == 0);
+	CHECK(ioctl_it(one, RW_APFSIOC_PURGEABLE_FLAGS, zero) == 0 && zero[0] == 0);
+	CHECK(ioctl_it(root, RW_APFSIOC_UNMARK_BELOW, zero) == 0 && ioctl_it(root, RW_APFSIOC_SYNC_ROOT, zero) == 0);
+	CHECK(ioctl_it(root, RW_APFSIOC_SYNC_ROOT_ABOVE, zero) == 0 && zero[0] == 0 && zero[1] == 0 && zero[2] == 0 && zero[3] == 0);
+	CHECK(ioctl_it(one, F_ASSERT_BG_ACCESS, zero) == 0 && ioctl_it(one, F_RELEASE_BG_ACCESS, NULL) == 0);
+	CHECK(ioctl_it(root, RW_HFSIOC_CREATED, &made) == 0 && made <= VOLUME->rm_mount_time && made > 1500000000);
+	vnode_put(dir);
+	vnode_put(same);
+	vnode_put(two);
+	vnode_put(one);
+}
+
 static void
 case_shared(void)
 {
@@ -3036,7 +3138,7 @@ main(int argc, char **argv)
 		{ "packed", case_packed }, { "unpacked", case_unpacked },
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
-		{ "clone", case_clone }, { "mapped", case_mapped }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
+		{ "clone", case_clone }, { "mapped", case_mapped }, { "twins", case_twins }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
 		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep }, { "sums", case_sums },
 	};

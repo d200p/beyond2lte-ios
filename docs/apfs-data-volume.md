@@ -188,6 +188,26 @@ The system starts from APFS (25 December 2026, boot 163). Its log had four thing
 
 What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Snapshots: there are none, and the list of them is empty (`fs_snapshot_list`, `patches/0118`, round 179).
 
+**Round 179: every question of the last boots.** All the calls of `fcntl`, `fsctl` and `ioctl` of iOS's libraries and of 593 of its programs were
+read beside that count. Answered now:
+
+| Asked by | Question | Answer |
+|---|---|---|
+| CacheDelete, a thousand times a day | is this file a clone, and of which group? (`0x40104a0e`) | yes when every block it has belongs to another file too, and the same number for the files that have the same blocks. What it still has in memory goes out first, or a file just copied and changed would pass for a copy |
+| CacheDelete, SpringBoard | may the system throw this file away? (`0x40084a47`; `0xc0204a49` to take the mark off below a folder) | no file has the mark |
+| Files' providers | the root of a synchronised folder (`0x40044a48`, `0x40084a4a`) | there is none |
+| deleted, routined | when was the volume made? (`0x40086804`, and `f_create_time`) | the birth of its root folder; it was the time of the mount |
+| Journal, routined, Health, Mail, Spotlight | `F_ASSERT_BG_ACCESS`, `F_RELEASE_BG_ACCESS`: I shall read a closed file in the background | yes: no class of files is closed here |
+| LaunchServices | is this folder a graft? | no |
+| Files' providers | `F_DIRLSEEK`: go on in the folder after the entry of this name | the place after it: a page of a long folder no longer begins again |
+| runningboardd | several pieces to be read ahead in one call (`fcntl` 116, `patches/0119`) | each goes the way `F_SPECULATIVE_READ` goes |
+
+`case_twins` of `tests/apfs_rw_test.c` holds the first and the last but one. Left without an answer, each followed to who asks: the preboot and xART volumes
+(launchd and dyld go on without), keys of single files, the kernel's own authentication of the system, snapshots' sizes, statistics, defragmentation.
+Not written and worth it one day: holes (`F_PUNCHHOLE`, `SEEK_HOLE`, `SEEK_DATA`: disk images and sparse copies are only slower), the identity of a
+document that an app saves by replacing it (`0x80046820`, `0xc0104a5d`: the earlier versions of a document that was moved), and files that are
+only in somebody's cloud (the third-party providers of Files).
+
 ## Round 154: Files stood still on a tap (boot 164)
 
 Touching an `.ipa` in Files froze it. FileProvider's helper, ResolverService, ended each time Files asked it for the document, and Files asked again

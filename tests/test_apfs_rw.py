@@ -27,7 +27,7 @@ spec = importlib.util.spec_from_file_location('b2l_data_volume', TOOLS / 'data-v
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
-CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone', 'mapped', 'shared', 'apart', 'settled',
+CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone', 'mapped', 'twins', 'shared', 'apart', 'settled',
          'refused', 'emptied', 'classes', 'swap', 'marks', 'spared', 'listed', 'deep', 'sums')
 # The driver as it must not be, each found by one case: (name, the case, what is there, what is put there)
 BROKEN = (
@@ -35,6 +35,8 @@ BROKEN = (
     ('packed', 'sums', 'st.alloced - st.sparse + blocks * 4096', 'st.alloced - st.sparse'),
     ('users', 'mapped', 'VATTR_RETURN(vap, va_clone_refcnt, users);', 'VATTR_RETURN(vap, va_clone_refcnt, 1);'),
     ('none', 'mapped', 'ap->a_data)->filled = 0;\n\t\treturn 0;\n\tcase RW_APFSIOC_PURGEABLE_TAGGED', 'ap->a_data)->filled += 0;\n\t\treturn 0;\n\tcase RW_APFSIOC_PURGEABLE_TAGGED'),
+    ('unsent', 'twins', 'if (i == 0 && !rw_push_file(vp)) {', 'if (false) {'),
+    ('before', 'twins', 'dl->offset = (off_t)at;', 'dl->offset = (off_t)at - 1;'),
     ('rest', 'ahead', 'now = VQ_IDLE_PURGE_NOTIFY;', 'now = 0;'),
     ('batch', 'sums', 's->next = APFS_COOKIE_FIRST;\n\t\twhile (error == 0 && more) {', 'while (error == 0 && more) {\n\t\t\ts->next = APFS_COOKIE_FIRST;'),
 )

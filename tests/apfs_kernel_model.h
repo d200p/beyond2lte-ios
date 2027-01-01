@@ -992,6 +992,10 @@ typedef struct {
 } fspecread_t;
 struct fsioc_cas_bsdflags { uint32_t expected_flags, new_flags, actual_flags; };
 #define FSIOC_CAS_BSDFLAGS _IOWR('A', 20, struct fsioc_cas_bsdflags)
+typedef struct { char *nameptr; size_t namelen; unsigned int flags; int64_t offset; } fsioc_dirlseek_t;
+#define FSIOC_DIRLSEEK _IOWR('A', 28, fsioc_dirlseek_t)
+typedef struct { uint16_t ggi_count, ggi_graft_index; uint8_t ggi_is_in_graft, ggi_padding[3]; uint64_t ggi_buffer; } fsioc_get_graft_info_t;
+#define FSIOC_GET_GRAFT_INFO _IOWR('J', 102, fsioc_get_graft_info_t)
 #define SPOTLIGHT_IOC_GET_MOUNT_TIME 0x40047802u
 #define SPOTLIGHT_IOC_GET_LAST_MTIME 0x40047803u
 #define PE_parse_boot_argn(n, p, s) ((void)(p), 0)

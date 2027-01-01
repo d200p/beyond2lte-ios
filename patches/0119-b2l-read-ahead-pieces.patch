@@ -1,0 +1,73 @@
+S10 port, round 179: fcntl(116), iOS 27.2.1's read-ahead of several pieces of a file at once.
+
+runningboardd keeps what each app reads of its own files at its starts (/private/var/root/Library/Caches/com.apple.runningboardd/DynamicPrefetching)
+and asks for all of it before the app wants it. The published source ends at F_DIRLSEEK (114). Refused, it read the pages by touching them, one after
+the other. The shape was read from DynamicPrefetching's own code.
+
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -3613,6 +3613,64 @@
+ 
+ 		goto outdrop;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	case 116: {
++		/*
++		 * iOS 27.2.1's, not in the published source: F_SPECULATIVE_READ of several pieces at once. runningboardd sends with it the
++		 * pages an app was seen to read at its starts, before it touches them one by one. {flags, how many, where}, and there
++		 * {offset, length} of each, in bytes.
++		 */
++		struct {
++			uint32_t flags, count;
++			user64_addr_t pieces;
++		} args;
++		struct {
++			int64_t offset, length;
++		} part[16];
++		int64_t end;
++
++		if (fp->f_type != DTYPE_VNODE) {
++			error = EBADF;
++			goto out;
++		}
++		vp = (struct vnode *)fp_get_data(fp);
++		proc_fdunlock(p);
++
++		if ((error = copyin(argp, (caddr_t)&args, sizeof(args)))) {
++			goto outdrop;
++		}
++		if (args.count > 4096) {
++			error = EINVAL;
++			goto outdrop;
++		}
++		if ((error = vnode_getwithref(vp))) {
++			goto outdrop;
++		}
++		for (uint32_t i = 0; i < args.count && error == 0; i++) {
++			if (i % 16 == 0) {
++				error = copyin(CAST_USER_ADDR_T(args.pieces + i * sizeof(part[0])), part,
++				    MIN(args.count - i, 16) * sizeof(part[0]));
++				if (error) {
++					break;
++				}
++			}
++			const int64_t from = part[i % 16].offset, length = part[i % 16].length;
++			fspecread_t one = { .fsr_offset = from & ~(off_t)PAGE_MASK };
++
++			if (from < 0 || length < 0 || os_add_overflow(from, length, &end)) {
++				error = EINVAL;
++				break;
++			}
++			one.fsr_length = end - one.fsr_offset;
++			error = VNOP_IOCTL(vp, F_SPECULATIVE_READ, (caddr_t)&one, 0, &context);
++			if (error == EFBIG) {
++				error = 0;      /* the file is shorter now: nothing to read there, and the next piece may be before */
++			}
++		}
++		(void)vnode_put(vp);
++		goto outdrop;
++	}
++#endif
+ 	case F_ATTRIBUTION_TAG: {
+ 		fattributiontag_t args;
+ 

@@ -827,6 +827,57 @@ apfs_fs_readdir(struct apfs_wvol *v, uint64_t dir, uint64_t cookie, apfs_fs_dire
 	return err == -1 ? 0 : err;
 }
 
+struct dirseek {
+	uint64_t hash, id;
+	uint64_t found;
+};
+
+static int
+dirseek_cb(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+{
+	struct dirseek *ds = ctx;
+
+	(void)name;
+	(void)len;
+	(void)dtype;
+	if (next - APFS_COOKIE_FIRST > ((ds->hash << 16) | 0xffff)) {
+		return 1;               /* (past all of its hash) */
+	}
+	if (id == ds->id) {
+		ds->found = next;
+		return 1;
+	}
+	return 0;
+}
+
+int
+apfs_fs_dirseek(struct apfs_wvol *v, uint64_t dir, const char *name, size_t len, uint64_t *cookie)
+{
+	uint8_t key[DREC_KEY_MAX];
+	uint32_t klen = drec_key(v, dir, name, len, key), nlh;
+	struct dirseek ds = { 0 };
+	struct drec d;
+	int err;
+
+	if (klen == 0) {
+		return len > 255 ? ENAMETOOLONG : ENOENT;
+	}
+	if ((err = drec_find(v, key, &klen, &d)) != 0) {
+		return err;
+	}
+	memcpy(&nlh, key + 8, 4);
+	ds.hash = nlh & ~(uint32_t)APFS_J_DREC_LEN_MASK;
+	ds.id = d.id;
+	if ((err = apfs_fs_readdir(v, dir, APFS_COOKIE_FIRST + (ds.hash << 16), dirseek_cb, &ds)) != 0 && err != 1) {
+		return err;
+	}
+	if (ds.found == 0) {
+		return ENOENT;
+	}
+	*cookie = ds.found;
+	return 0;
+}
+
 /* ---- siblings: the names of an inode with several ---- */
 
 static int
@@ -1897,6 +1948,71 @@ apfs_fs_clone(struct apfs_wvol *v, uint64_t id, uint64_t *clone, uint32_t *users
 		*users = (uint32_t)r.refs;
 	}
 	return err;
+}
+
+/* FNV-1a, 64 bits: of the blocks a file is made of */
+static uint64_t
+twin_mix(uint64_t h, uint64_t n)
+{
+	for (unsigned i = 0; i < 8; i++) {
+		h = (h ^ (uint8_t)(n >> (8 * i))) * 0x100000001b3ull;
+	}
+	return h;
+}
+
+#define TWIN_MOST 4096u         /* pieces: a file of more is said to be none, rather than walked through */
+
+int
+apfs_fs_twin(struct apfs_wvol *v, uint64_t id, uint64_t *number)
+{
+	struct apfs_fs_inode st;
+	const uint32_t bs = v->w->bs;
+	uint64_t h = 0xcbf29ce484222325ull, at = 0, blocks;
+	bool any = false;
+	int err = apfs_fs_stat(v, id, &st);
+
+	*number = 0;
+	if (err != 0) {
+		return err;
+	}
+	blocks = (st.size + bs - 1) / bs;
+	h = twin_mix(h, st.size);
+	for (uint32_t n = 0; at < blocks; n++) {
+		uint64_t p, run;
+		struct phys r;
+
+		if (n == TWIN_MOST) {
+			return 0;
+		}
+		if ((err = apfs_fs_map(v, id, at, blocks - at, false, &p, &run)) != 0) {
+			return err;
+		}
+		if (run == 0) {
+			return 0;
+		}
+		run = MIN(run, blocks - at);
+		if (p != 0) {
+			if (apfs_w_not_lone(v->w, p, 1) == 0) {
+				return 0;
+			}
+			if ((err = phys_at(v, p, &r)) != 0) {
+				return err;
+			}
+			if (r.refs < 2) {
+				return 0;
+			}
+			run = MIN(run, r.at + r.blocks - p);
+			any = true;
+		}
+		/* (one block at a time would be the same number however the pieces lie, but slow: a piece goes on where the last ended) */
+		h = twin_mix(twin_mix(h, at), p);
+		h = twin_mix(h, run);
+		at += run;
+	}
+	if (any) {
+		*number = h != 0 ? h : 1;
+	}
+	return 0;
 }
 
 /* The records of the extent-reference tree with more than one user, their blocks added up */

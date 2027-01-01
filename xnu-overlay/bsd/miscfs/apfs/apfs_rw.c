@@ -3381,6 +3381,32 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RW_APFSIOC_FETCHED_AHEAD        0xc0f84a7eu
 /* deleted, when it starts: "say so when more than this is purgeable" {1, bytes}. Heard: nothing here ever is, so there is never anything to say. */
 #define RW_APFSIOC_PURGEABLE_ABOVE      0xc0104a84u
+/*
+ * Round 179: what iOS 27.2.1 asked in vain from boot 190 to 197, and what its code asks in cases nobody has come to yet.
+ *   TWIN        is this file a clone of another, and of which: PhotoLibraryServices calls it "get clone info" in its message.
+ *               CacheDelete asks it of each file of an app (a thousand times a day), Settings' sizes, Voice Memos and the archives
+ *               use it to take two files for one: so only of a file that shares all it has does this say yes (apfs_fs_twin).
+ *   PURGEABLE_FLAGS, UNMARK_BELOW: what may be purged, and no more of that below here: nothing ever is.
+ *   SYNC_ROOT, SYNC_ROOT_ABOVE: is this directory the root of something kept in a cloud, and which one above is: none. (To make one
+ *               of it is refused as before: nobody here would keep it.)
+ *   CREATED     when the volume was made, in seconds: how many days old the phone is, for the times apps take to open.
+ */
+#define RW_APFSIOC_TWIN                 0x40104a0eu
+#define RW_APFSIOC_PURGEABLE_FLAGS      0x40084a47u
+#define RW_APFSIOC_UNMARK_BELOW         0xc0204a49u
+#define RW_APFSIOC_SYNC_ROOT            0x40044a48u
+#define RW_APFSIOC_SYNC_ROOT_ABOVE      0x40084a4au
+#define RW_HFSIOC_CREATED               0x40086804u
+#define RW_TWIN                         2u      /* what each of them compares the first word with */
+struct rw_twin {
+	uint64_t flags, number;
+};
+/* Whoever wants a file while the phone is locked says so first and takes it back after: Health, Mail, the places one goes to, the Journal. Here
+ * no file shuts (docs/vault.md: nor with a code), so there is nothing to hold; refused, the Journal and others let their work go. */
+#ifndef F_ASSERT_BG_ACCESS
+#define F_ASSERT_BG_ACCESS              108
+#define F_RELEASE_BG_ACCESS             109
+#endif
 struct rw_purgeable_above {
 	uint64_t what, bytes;
 };
@@ -3675,6 +3701,56 @@ rw_set_room(struct apfs_rwmount *rm, int which, uint32_t blocks, vfs_context_t c
 	return 0;
 }
 
+/* When the volume was made: its maker's own date, or its root directory's; of a volume that has neither, when it was mounted */
+static struct timespec
+rw_made(struct apfs_rwmount *rm)
+{
+	struct apfs_fs_inode st;
+	struct timespec ts = { (time_t)rm->rm_mount_time, 0 };
+	int error;
+
+	rw_lock_shared(rm);
+	error = apfs_fs_stat(&rm->rm_v, APFS_ROOT_DIR_INO_NUM, &st);
+	rw_unlock_shared(rm);
+	if (error == 0 && st.btime / NSEC_PER_SEC > 1500000000ull && st.btime / NSEC_PER_SEC <= rm->rm_mount_time) {
+		ts = ts_of(st.btime);
+	}
+	return ts;
+}
+
+/* RW_APFSIOC_TWIN. What a program wrote to a clone and is still in memory has no blocks of its own yet: sent out first, and asked again */
+static int
+rw_twin_of(vnode_t vp, struct rw_twin *t)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	uint64_t number = 0;
+	int error = 0;
+
+	t->flags = 0;
+	t->number = node->n_id;
+	if (apfs_rw_clone_map == 0) {
+		return ENOTTY;
+	}
+	if (node->n_type != VREG || vnode_isswap(vp)) {
+		return 0;
+	}
+	for (int i = 0; i < 2; i++) {
+		rw_lock_shared(rm);
+		error = apfs_fs_twin(&rm->rm_v, node->n_id, &number);
+		rw_unlock_shared(rm);
+		if (error != 0 || number == 0) {
+			return error;
+		}
+		if (i == 0 && !rw_push_file(vp)) {
+			return 0;               /* (something could not go out: what the blocks say is not all) */
+		}
+	}
+	t->flags = RW_TWIN;
+	t->number = number;
+	return 0;
+}
+
 static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 {
@@ -3690,10 +3766,58 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	case RW_APFSIOC_DIR_COUNTED:
 	case RW_APFSIOC_GET_PURGEABLE:
 	case RW_APFSIOC_PURGE_AFTER:
+	case RW_APFSIOC_PURGEABLE_FLAGS:
+	case RW_APFSIOC_UNMARK_BELOW:
+	case RW_APFSIOC_SYNC_ROOT:
+	case RW_APFSIOC_SYNC_ROOT_ABOVE:
+	case F_ASSERT_BG_ACCESS:
+	case F_RELEASE_BG_ACCESS:
 	case F_SETSTATICCONTENT:
 	case F_SET_GREEDY_MODE:
 	case F_SETIOTYPE:
 		return 0;
+	case RW_APFSIOC_TWIN:
+		return rw_twin_of(ap->a_vp, (struct rw_twin *)(void *)ap->a_data);
+	case RW_HFSIOC_CREATED:
+		*(uint64_t *)(void *)ap->a_data = (uint64_t)rw_made(rm).tv_sec;
+		return 0;
+#ifdef FSIOC_GET_GRAFT_INFO
+	case FSIOC_GET_GRAFT_INFO: {
+		/* (round 179: is this file part of another volume hung in here: LaunchServices asks it of each app. There are none.) */
+		fsioc_get_graft_info_t *gi = (fsioc_get_graft_info_t *)(void *)ap->a_data;
+
+		gi->ggi_count = 0;
+		gi->ggi_graft_index = 0;
+		gi->ggi_is_in_graft = 0;
+		return 0;
+	}
+#endif
+#ifdef FSIOC_DIRLSEEK
+	case FSIOC_DIRLSEEK: {
+		/* (round 179, the kernel's own, for F_DIRLSEEK: Files goes on with a directory after the last name of a page; the offset is
+		 * the one that came with that name, d_seekoff) */
+		fsioc_dirlseek_t *dl = (fsioc_dirlseek_t *)(void *)ap->a_data;
+		uint64_t at = 0;
+
+		if (node->n_type != VDIR) {
+			return ENOTDIR;
+		}
+		if (dl->flags != 0) {
+			return EINVAL;
+		}
+		if (strcmp(dl->nameptr, ".") == 0 || strcmp(dl->nameptr, "..") == 0) {
+			dl->offset = (off_t)dl->namelen;
+			return 0;
+		}
+		rw_lock_shared(rm);
+		error = apfs_fs_dirseek(&rm->rm_v, node->n_id, dl->nameptr, dl->namelen, &at);
+		rw_unlock_shared(rm);
+		if (error == 0) {
+			dl->offset = (off_t)at;
+		}
+		return error;
+	}
+#endif
 	case RW_APFSIOC_COUNT_DIR:
 		return rw_dir_stats(ap->a_vp, (struct rw_dir_stats *)(void *)ap->a_data);
 	case F_RDADVISE: {
@@ -4689,9 +4813,10 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_create_time) || VFSATTR_IS_ACTIVE(fsap, f_modify_time) ||
 	    VFSATTR_IS_ACTIVE(fsap, f_access_time) || VFSATTR_IS_ACTIVE(fsap, f_backup_time)) {
-		struct timespec t = { (time_t)rm->rm_mount_time, 0 }, z = { 0, 0 };
+		/* (round 179: made when it was made: until here it was as old as the last start) */
+		struct timespec t = { (time_t)rm->rm_mount_time, 0 }, made = rw_made(rm), z = { 0, 0 };
 
-		VFSATTR_RETURN(fsap, f_create_time, t);
+		VFSATTR_RETURN(fsap, f_create_time, made);
 		VFSATTR_RETURN(fsap, f_modify_time, t);
 		VFSATTR_RETURN(fsap, f_access_time, t);
 		VFSATTR_RETURN(fsap, f_backup_time, z);

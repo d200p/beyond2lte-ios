@@ -115,6 +115,8 @@ int apfs_fs_lookup(struct apfs_wvol *v, uint64_t parent, const char *name, size_
 #define APFS_COOKIE_END   (1ULL << 62)
 typedef int (*apfs_fs_dirent_cb)(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next);
 int apfs_fs_readdir(struct apfs_wvol *v, uint64_t dir, uint64_t cookie, apfs_fs_dirent_cb cb, void *ctx);
+/* The cookie that the entry NAME of DIR is given out with: the one after it is next (round 179); ENOENT */
+int apfs_fs_dirseek(struct apfs_wvol *v, uint64_t dir, const char *name, size_t len, uint64_t *cookie);
 
 /*
  * A new inode NAME (LEN bytes) in PARENT: A's mode says what (a directory, a regular file, a symbolic link to TARGET,
@@ -227,6 +229,13 @@ void apfs_fs_set_shares(struct apfs_wvol *v, bool on);
  * common and nobody else. A file that shares nothing there, or has no block: 1, and its own.
  */
 int apfs_fs_clone(struct apfs_wvol *v, uint64_t id, uint64_t *clone, uint32_t *users);
+
+/*
+ * Round 179: is a file a whole clone still: all its blocks have another user, and nothing was written to it since. *NUMBER is then
+ * the same for two files of the same length and the same blocks, which are two files of the same bytes, and for no others: an
+ * archive keeps the second by naming the first. 0 otherwise. What a program wrote and is still in memory the caller has sent out.
+ */
+int apfs_fs_twin(struct apfs_wvol *v, uint64_t id, uint64_t *number);
 
 /* How many blocks have more than one user (every record of the extent-reference tree is looked at) */
 int apfs_fs_shared(struct apfs_wvol *v, uint64_t *blocks);
