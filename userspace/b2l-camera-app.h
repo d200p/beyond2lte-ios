@@ -28,7 +28,8 @@
  *
  * Films in HDR (round 179, cam_hdr_film): where cameracaptured offers them, of every camera. Apple's own answer for who has never touched "HDR Video"
  * in Settings is yes; here it is no, until the phone has shown that it can (cam_hdr_film=2: as Apple's). The switch is in Settings, Camera, Record
- * Video; that page brings CameraUI into Settings long after its start, so there the answers are written when it comes.
+ * Video; that page brings CameraUI into Settings long after its start, so there the answers are written when it comes. Should cameracaptured take the
+ * offer back (round 180), an app that is open hears of it and has none from then on.
  *
  * Should the app end within 15 s of its start three times in a row, it is given Apple's own answers for the rest of that boot.
  */
@@ -137,11 +138,11 @@ camera_app_hdr(unsigned lenses, uint64_t state)
 	return (lenses & CAMERA_WIDE) != 0 && (lenses & CAMERA_SENSORS & ~(unsigned)state) == 0;
 }
 
-/* Is the next film to be one? Apple's own answer, but not for who has never chosen (`chosen') unless it is so wanted. */
+/* Is the next film to be one? Apple's own answer, but not for who has never chosen (`chosen') unless it is so wanted, and not without the offer. */
 static int
-camera_app_hdr_next(int chosen, uint64_t state, int apples)
+camera_app_hdr_next(unsigned lenses, int chosen, uint64_t state, int apples)
 {
-	return (chosen || (state & CAMERA_FILMS_UNASKED) != 0) && apples;
+	return camera_app_hdr(lenses, state) && (chosen || (state & CAMERA_FILMS_UNASKED) != 0) && apples;
 }
 
 /* The mark in the app's own folder: this boot, a space, how many starts have not lived long enough (a digit). */
@@ -229,7 +230,7 @@ camera_hdr(id self, SEL cmd, signed char hevc, id capabilities)
 	if (choice != NULL) {
 		CFRelease(choice);
 	}
-	return (signed char)camera_app_hdr_next(chosen, camera_app_films, camera_hdr_original(self, cmd, hevc, capabilities));
+	return (signed char)camera_app_hdr_next(camera_app_lenses, chosen, camera_app_films, camera_hdr_original(self, cmd, hevc, capabilities));
 }
 
 struct camera_size {
@@ -257,6 +258,29 @@ camera_offered(const char *notice)
 	const uint32_t got = notify_get_state(token, &state);
 	(void)notify_cancel(token);
 	return got == NOTIFY_STATUS_OK ? state : 0;
+}
+
+/* The offer is another one: in the object that is there, and for the next question */
+static void
+camera_films_changed(void)
+{
+	const Class c = objc_lookUpClass("CAMCaptureCapabilities");
+	const Ivar v = c != Nil ? class_getInstanceVariable(c, "_HDR10BitVideoSupported") : NULL;
+	const char *type = v != NULL ? ivar_getTypeEncoding(v) : NULL;
+	const uint64_t state = camera_offered(CAMERA_FILMS_NOTICE);
+
+	if (type == NULL || strcmp(type, "B") != 0 || class_getClassMethod(c, sel_registerName("capabilities")) == NULL) {
+		return;
+	}
+	const id made = ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("capabilities"));
+
+	camera_app_films = state;
+	camera_app_lenses = (camera_app_lenses & ~CAMERA_HDR) | (camera_app_hdr(camera_app_lenses, state) ? CAMERA_HDR : 0);
+	if (made != NULL) {
+		*(volatile unsigned char *)((char *)made + ivar_getOffset(v)) = camera_app_hdr(camera_app_lenses, state) != 0;
+	}
+	console_line(camera_app_hdr(camera_app_lenses, state) ? "B2L CAMERA APP: films in HDR are offered\n" :
+	    "B2L CAMERA APP: films in HDR are not offered any more\n");
 }
 
 static char camera_mark_path[1088];
@@ -351,6 +375,11 @@ camera_app_answers(const char *args, int counts)
 			camera_app_lenses |= CAMERA_HDR;
 			camera_hdr_original = (camera_hdr_fn)method_getImplementation(hdr);
 			method_setImplementation(hdr, (IMP)camera_hdr);
+			static int films;
+			(void)notify_register_dispatch(CAMERA_FILMS_NOTICE, &films, dispatch_get_main_queue(), ^(int token) {
+				(void)token;
+				camera_films_changed();
+			});
 		}
 	}
 	/* the originals first: another thread may call a method from the moment it is changed */

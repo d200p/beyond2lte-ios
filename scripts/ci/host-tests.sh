@@ -354,6 +354,8 @@ python3 tests/test_camera_shade.py
 python3 tests/test_camera_sixty.py
 python3 tests/test_camera_hdr.py
 python3 tests/test_camera_films.py
+python3 tests/test_camera_spaces.py
+python3 tests/test_camera_graphs.py
 python3 tests/test_camera_stop.py
 python3 tests/test_ipa_sign.py
 python3 tests/test_ipa_zip.py

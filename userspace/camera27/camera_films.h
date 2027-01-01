@@ -6,6 +6,16 @@
  * graph wants each output's colours told beforehand, as it will ask them of the pictures (camera_colour.c). By its own numbers of them: the scalers'
  * are 6, BT.2020 with HLG and BT.2020's matrix, where the stream says that it has such a colour space (4), else 5, P3 with HLG and BT.709's matrix;
  * a photograph's 7, P3 with HLG and BT.601's, or 3, P3 without HLG, or the scalers'.
+ *
+ * Who decides on a colour space (round 180, after boot 199, where no graph worked any more):
+ *   1. Once, when the cameras are described: a camera has wide colour if its profile says so, which D94's does, and the stream's SupportedColorSpaces
+ *      has MORE THAN ONE entry, whichever they are. Then every '420f' format of it says sRGB and P3; an 'x420' one says HLG in BT.2020's colours, and only
+ *      that, whether the camera has wide colour or not.
+ *   2. AVCaptureSession, in the app: unless the app chooses itself, P3 for a camera with wide colour and a format that has it.
+ *   3. The source node: 0 for a camera without wide colour, and then no output's colours are compared; else 3 for P3 with '420f', 6 or 5 for HLG with 'x420'.
+ * So { sRGB, HLG } turned every ordinary graph to P3, which no picture of ours is in. The stream says sRGB alone, as before round 179: 1 is then no, and
+ * neither the Camera app nor anybody else can ask for P3. HDR has to get past 3 alone, where a camera without wide colour has no HDR either: there, and
+ * only for a source in HLG, the answer is made for a camera that has it (films_wide()).
  */
 #ifndef CAMERA_FILMS_H
 #define CAMERA_FILMS_H
@@ -18,6 +28,20 @@
 #define FILMS_NOTICE    "org.hakios.camera.films"       /* its state (userspace/b2l-camera-app.h): the sensors that have HDR, a bit each ... */
 #define FILMS_UNASKED   (1u << 16)                      /* ... and HDR also where nobody has chosen it in Settings */
 #define FILMS_HDR_FPS   40              /* an HDR stream format's most a second, by which iOS tells it from the others; a film's are 30 */
+
+/* ---- what iOS is told of the colours ---- */
+
+/* the streams' SupportedColorSpaces: sRGB. One entry and no more, or iOS makes all of them P3 (above) */
+static const int films_spaces[] = { 0 };
+/* and what the source node is told instead where the source is in HLG: with BT.2020's too */
+static const int films_spaces_hlg[] = { 0, 4 };
+
+/* Is the answer to be one for a camera with wide colour? `space': the source's, as AVCaptureColorSpace (2: HLG in BT.2020) or iOS's own 5 (HLG in P3) */
+static inline bool
+films_wide(bool wide, int space, bool offered)
+{
+	return wide || (offered && (space == 2 || space == 5));
+}
 
 /* ---- does the processor keep up? ---- */
 
