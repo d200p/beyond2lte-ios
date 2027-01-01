@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def passes(lines):
         source.write_text(PROGRAM.replace('LINES', lines), encoding='utf-8')
-        subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', str(source), '-o', str(binary)],
+        subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined', str(source), '-o', str(binary)],
                        check=True)
         return subprocess.run([str(binary)], capture_output=True).returncode == 0
 

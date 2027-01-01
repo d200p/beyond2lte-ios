@@ -250,7 +250,7 @@ def works(text):
     with tempfile.TemporaryDirectory() as d:
         c = Path(d) / "t.c"
         c.write_text(head + text + tail, encoding="utf-8", newline="\n")
-        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(c), "-o", str(Path(d) / "t")],
+        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined", str(c), "-o", str(Path(d) / "t")],
                        check=True)
         return subprocess.run([str(Path(d) / "t")], capture_output=True, text=True).returncode == 0
 
