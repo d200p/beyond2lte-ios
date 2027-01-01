@@ -4258,6 +4258,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
    if (!narrow_int_gate(c, in))
       return false;
+   /* S10 port, round 179: LLVM has vectors of any length, NIR of 1 to 5, 8 and 16 numbers, and only an assertion says so: the camera's
+    * CMIStyleEngineCreateISPSTENCoefficients, with one of ten, took the process with it */
+   if (in->base.type && in->base.type->kind == AIR_TYPE_VECTOR && !nir_num_components_valid(in->base.type->count))
+      return air_error(c, "instruction: a vector of %u numbers", (unsigned)in->base.type->count);
 
    switch (in->op) {
    case AIR_OP_BINOP:
@@ -6308,6 +6312,20 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
     */
    nir_goto(&c->b, c->b.impl->end_block);
    return true;
+}
+
+/* is there a nir_jump_return in the shader? */
+static bool
+jumps_out(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         const nir_instr *last = nir_block_last_instr(block);
+         if (last && last->type == nir_instr_type_jump && nir_instr_as_jump((nir_instr *)last)->type == nir_jump_return)
+            return true;
+      }
+   }
+   return false;
 }
 
 /* -- function stitching ----------------------------------------------------
@@ -9170,6 +9188,10 @@ interface_read:
    }
 
    nir_lower_goto_ifs(c.nir);
+   /* S10 port, round 179: a way that leaves the shader before its end may have become a jump out of it (see below), and Panfrost's
+    * compiler knows a loop's jumps only: it fell (CoreRE's DecompressFreetime, MLCompute's concat_channels_forward) */
+   if (!_mesa_hash_table_num_entries(c.fns) && jumps_out(c.nir))
+      NIR_PASS(_, c.nir, nir_lower_returns);
 
    /* Fold in any function of the module the shader called, and then drop the
     * callees. This has to come after nir_lower_goto_ifs and not before: this
