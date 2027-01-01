@@ -213,6 +213,23 @@ b2l_shub_taken(uint64_t now_ns, uint64_t hub_ns, uint64_t last_ns)
 	return hub_ns > last_ns && hub_ns <= now_ns && now_ns - hub_ns <= B2L_SHUB_TAKEN_NS ? hub_ns : now_ns;
 }
 
+/*
+ * A jolt worth telling when nobody listens to the accelerometer (round 179): more than gravity along any axis. UIKit's measure is
+ * 1.9 g, but the number may come here without its fraction, and backboardd compares each jolt with what each app asked for. So
+ * here it is only that the phone at rest, at 1 g, tells nothing.
+ */
+#define B2L_SHUB_JOLT           98304           /* 1.5 g in 16.16 */
+static inline bool
+b2l_shub_jolt(const int32_t v[3])
+{
+	for (int i = 0; i < 3; i++) {
+		if (v[i] >= B2L_SHUB_JOLT || v[i] <= -B2L_SHUB_JOLT) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* the strength of a field in uT, from its axes in 16.16 uT: the earth's is 25 to 65, about 46 in Italy */
 static inline uint32_t
 b2l_shub_strength(const int32_t v[3])

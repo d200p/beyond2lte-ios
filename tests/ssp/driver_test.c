@@ -790,6 +790,7 @@ static void steps(void)
 		CHECK(settings_seen[0xFD] == (SCENE("no-mag") ? 0 : 1) && (SCENE("no-mag") || (settings[0xFD][0] == 0x69 && settings[0xFD][26] == 0x1c)), "the magnetometer's matrix");
 		CHECK(settings_seen[0xD1] == 1 && settings_seen[0xD3] == 1 && settings_seen[0xA7] >= 1, "awake and on time");
 		CHECK((gpa0_dat & 0x20) && (gpa0_con & 0xf00000) == 0x100000 && (gpa1_pud >> 28) == 1 && (gpa1_con >> 28) == (SCENE("looked-at") ? 0u : 0xfu), "the pins of the phone's state");
+		b2l_shub_shake(1);                              /* round 179: nothing comes of it while the phone is only turned */
 		hold(-G, 0, 200);                                /* the top to the left: Android's x is down on the left side */
 		AFTER(200);
 	case 2: CHECK(turned() == 0, "a turn told before it held");
@@ -802,6 +803,17 @@ static void steps(void)
 	case 8: CHECK(turned() == 6, "face down"); hold(0, -G, 0); AFTER(1500);
 	case 9:
 		CHECK(turned() == 2, "upside down");
+		CHECK(!ev[0].n, "%u jolts of a phone that was only turned", ev[0].n);
+		hold(0, 200, -2 * G); step = 91; AFTER(600);
+	case 91:
+		/* ten readings at 60 ms, and no faster for it */
+		CHECK(ev[0].n >= 7 && ev[0].n <= 11 && ev[0].v[2] == 2 * 65536 && PERIOD(SSP_ACCEL) == 60, "a jolt: %u events, %d, every %u ms", ev[0].n, ev[0].v[2], PERIOD(SSP_ACCEL));
+		CHECK(strstr(lines, "iOS asked to hear of: 0 -48 2000 thousandths") != NULL || strstr(lines, "iOS asked to hear of: 0 -49 2000 thousandths") != NULL, "the jolt's line");
+		b2l_shub_shake(0); seen[0] = ev[0].n; step = 92; AFTER(300);
+	case 92:
+		CHECK(ev[0].n == seen[0], "a jolt nobody asked for"); hold(0, -G, 0); step = 93; AFTER(1500);
+	case 93:
+		(void)turned(); step = 10;
 		hold(0, G, 0);
 		b2l_shub_interval(B2L_SENSOR_ACCEL, 10000); b2l_shub_interval(B2L_SENSOR_GYRO, 5000); b2l_shub_interval(B2L_SENSOR_COMPASS, 20000);
 		b2l_shub_interval(B2L_SENSOR_PRESSURE, 1000000); b2l_shub_interval(7, 1); b2l_shub_interval(8, 1); b2l_shub_interval(-1, 1);

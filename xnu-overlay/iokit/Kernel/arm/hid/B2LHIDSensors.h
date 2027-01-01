@@ -24,6 +24,11 @@
  * Since round 171 the light has its colour too, for True Tone (b2l_light_colour.h; boot-arg b2l_true_tone=0: lux and the hub's
  * temperature alone, as before, and no True Tone in Settings).
  *
+ * The accelerometer has a second wish of iOS's (round 179): backboardd writes "Shake", a dictionary of thresholds in g, while an app is on
+ * the screen. Apple's sensor then tells of a jolt even with nobody listening; backboardd passes it to the app, and only then does UIKit ask for
+ * the readings and look whether the phone is being shaken (shake to undo, and the motion events of UIResponder). Until
+ * round 179 the wish was taken and nothing came of it. The hub runs this sensor anyway while the display is lit, so it costs nothing.
+ *
  * The steps (0xFF0C/1; round 159) are not a reading but a message of Apple's motion coprocessor, made by the hub's driver
  * (bsd/dev/ssp/b2l_steps.h). locationd looks for the service by this page and usage and listens without asking for an
  * interval. It also tries to open it as a device, to send the coprocessor its settings: there is none, and it goes on as
@@ -38,6 +43,7 @@ extern "C" void b2l_hid_sensors_publish(uint32_t mask);
 extern "C" void b2l_hid_sensor(int sensor, uint64_t time, const int32_t v[3]);
 extern "C" void b2l_hid_steps(uint64_t time, const uint8_t *message, uint32_t bytes);
 extern "C" void b2l_shub_interval(int sensor, uint32_t interval_us);
+extern "C" void b2l_shub_shake(int on);
 
 #define B2L_HID_SENSORS 7
 /* in the order of bsd/dev/ssp/b2l_shub_model.h's B2L_SENSOR_* */
@@ -85,6 +91,7 @@ private:
 OSDefineMetaClassAndStructors(B2LHIDSensor, IOHIDEventService);
 
 static B2LHIDSensor *gB2LSensors[B2L_HID_SENSORS];
+#define B2L_HID_ACCELEROMETER   0
 #define B2L_HID_LIGHT           4
 #define B2L_HID_PROXIMITY       5
 #define B2L_HID_STEPS           6
@@ -190,6 +197,19 @@ B2LHIDSensor::setProperties(OSObject *properties)
 			b2l_shub_interval(fKind, us);
 		}
 	}
+	if (fKind == B2L_HID_ACCELEROMETER) {
+		OSDictionary *shake = OSDynamicCast(OSDictionary, dict->getObject("Shake"));
+		if (shake != NULL) {
+			/* 1.9 g for each axis, or 0 for none: whether, not how much, for backboardd measures the jolt again for each app */
+			static const char *const axes[3] = { "ThresholdX", "ThresholdY", "ThresholdZ" };
+			bool on = false;
+			for (unsigned i = 0; i < 3; i++) {
+				OSNumber *g = OSDynamicCast(OSNumber, shake->getObject(axes[i]));
+				on = on || (g != NULL && g->unsigned32BitValue() != 0);
+			}
+			b2l_shub_shake(on);
+		}
+	}
 	if (fKind == B2L_HID_PROXIMITY) {
 		OSNumber *mode = OSDynamicCast(OSNumber, dict->getObject("DetectionMode"));
 		if (mode != NULL) {
@@ -268,7 +288,9 @@ B2LHIDSensor::value(uint64_t time, const int32_t v[3])
 
 	switch (b2l_hid_sensor_kinds[fKind].type) {
 	case kIOHIDEventTypeAccelerometer:
-		event = IOHIDEvent::accelerometerEvent(time, (IOFixed)v[0], (IOFixed)v[1], (IOFixed)v[2]);
+		/* with nobody listening it is a jolt, and says so: CoreMotion leaves those alone */
+		event = IOHIDEvent::accelerometerEvent(time, (IOFixed)v[0], (IOFixed)v[1], (IOFixed)v[2],
+		    fInterval != 0 ? kIOHIDMotionTypeNormal : kIOHIDMotionTypeShake);
 		break;
 	case kIOHIDEventTypeGyro:
 		event = IOHIDEvent::gyroEvent(time, (IOFixed)v[0], (IOFixed)v[1], (IOFixed)v[2]);

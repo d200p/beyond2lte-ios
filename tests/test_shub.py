@@ -14,7 +14,7 @@ assert "SPDX-License-Identifier: APSL-2.0" in driver[:60]
 driver = re.sub(r"^#include <.*>\n", "", driver, flags=re.M).replace('#include "mfc/', '#include "').replace('#include "ssp/', '#include "')
 driver, n = re.subn(r"^extern (vm_offset_t ml_io_map|void delay|void IOSleep|void b2l_sha256|void b2l_hid_sensors_publish|void b2l_hid_sensor|int b2l_hub_supply|int b2l_locationd_end|uint64_t b2l_home_screen_seconds)\(.*\);\n", "", driver, flags=re.M)
 assert n == 9, n
-for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_interval", "b2l_shub_quiesce"):
+for name in ("b2l_pins_rmw", "b2l_shub_init", "b2l_shub_screen", "b2l_shub_interval", "b2l_shub_shake", "b2l_shub_quiesce"):
     driver, n = re.subn(rf"^void {name}\(", f"static void {name}(", driver, flags=re.M)
     driver, m = re.subn(rf"^void\n{name}\(", f"static void\n{name}(", driver, flags=re.M)
     assert n + m == 2, name
@@ -65,6 +65,9 @@ MUTANTS = [
     ("a silent hub not noticed", "silence", "now_ms() - accel_at_ms > SILENT_MS", "now_ms() - accel_at_ms > 1000000"),
     ("the hub's exception not heard", "exception", "hub_fell = hub_fell || id == SHUB_RPC_EXCEPTION;", ""),
     ("events nobody asked for", "whole", "\t\tdue = interval_us[sensor] != 0;", "\t\tdue = true;"),
+    ("a jolt nobody hears of (until round 179)", "whole", "sensor == B2L_SENSOR_ACCEL && shake_asked && b2l_shub_jolt(v)", "false"),
+    ("gravity taken for a jolt", "whole", "shake_asked && b2l_shub_jolt(v)", "shake_asked"),
+    ("a jolt told after iOS wants no more", "whole", "shake_asked = on != 0 && shake != 0;", "shake_asked = shake_asked || on != 0;"),
     ("the sensors on in the dark", "whole", "const bool dark = off != 0 && now >= off + WAKE_SETTLE_MS;", "const bool dark = false && off != 0 && now >= off + WAKE_SETTLE_MS;"),
     ("add in the place of change", "whole", "period[i] != 0 ? SSP_CHANGE_DELAY : SSP_SENSOR_ADD", "SSP_SENSOR_ADD"),
     ("a wake-up for every sample", "whole", "\tlck_mtx_unlock(&turn_lock);\n\treturn error != 0 ? error : uiomove(", "\tturn_told = 0;\n\tlck_mtx_unlock(&turn_lock);\n\treturn error != 0 ? error : uiomove("),

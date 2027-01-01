@@ -35,6 +35,7 @@
  * argument in bits 8 and 9; it is 0 until the hub has started and its sensors are known, and again when it is given up.
  * b2l_motion_early=0: locationd is told at the fourth minute in every start, and started again for it (tell_early()).
  * b2l_gnss=0 leaves the satellite receiver alone (docs/location.md).
+ * b2l_shake=0: iOS is told of no jolt, so nothing can be undone by shaking the phone, as until round 179.
  * b2l_shub_irq=0: the hub's line, HOST_REQ, is looked at every few milliseconds, as until round 177. Else the thread sleeps until
  * the line rises, by its interrupt (iokit/Kernel/arm/B2LWakePins.h), or until somebody calls: in the dark with every sensor off that
  * was four looks a second all night, for a hub that counts the steps by itself and says so when there were some.
@@ -105,6 +106,7 @@ void b2l_pins_low(volatile uint32_t *bank, unsigned pin);
 void b2l_shub_init(void);
 void b2l_shub_screen(int on);
 void b2l_shub_interval(int sensor, uint32_t interval_us);
+void b2l_shub_shake(int on);
 void b2l_shub_quiesce(void);
 int b2l_shub_tells_locationd(void);
 void b2l_shub_locationd_started(void);
@@ -235,6 +237,8 @@ static bool locationd_due;                              /* its next start is wit
 static uint64_t told_at;                                /* its mark is open since then; 0: it is not */
 static bool supply_ours;                                /* LDO21 was off and this driver switched it on */
 static volatile uint32_t interval_us[B2L_SENSORS];      /* what iOS last asked of each */
+static volatile bool shake_asked;                       /* iOS wants to hear of a jolt (b2l_shub_shake) */
+static uint32_t shake = 1;                              /* b2l_shake= */
 static volatile bool stopped;                           /* the phone is being turned off */
 static volatile uint64_t dark_since_ms;                 /* 0: the screen is lit */
 static volatile bool screen_came;                       /* it has just been lit, or iOS asks for something else: the thread is to look at once */
@@ -1217,6 +1221,16 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 		break;
 	default:
 		due = interval_us[sensor] != 0; /* as on an iPhone: nothing before somebody asks */
+		if (!due && sensor == B2L_SENSOR_ACCEL && shake_asked && b2l_shub_jolt(v)) {
+			static bool said;
+
+			due = true;
+			if (!said) {
+				said = true;
+				say("a jolt, which iOS asked to hear of: %d %d %d thousandths of a g\n", (int)((int64_t)v[0] * 1000 / 65536),
+				    (int)((int64_t)v[1] * 1000 / 65536), (int)((int64_t)v[2] * 1000 / 65536));
+			}
+		}
 		break;
 	}
 	if (due) {
@@ -2163,6 +2177,13 @@ b2l_shub_interval(int sensor, uint32_t us)
 	}
 }
 
+/* the same: an app is on the screen that may want to know of a shake. The sensor's period stays what it is, 60 ms while the display is lit */
+void
+b2l_shub_shake(int on)
+{
+	shake_asked = on != 0 && shake != 0;
+}
+
 /* the phone goes off: the hub in standby, no bus used */
 void
 b2l_shub_quiesce(void)
@@ -2252,6 +2273,7 @@ b2l_shub_init(void)
 	PE_parse_boot_argn("b2l_shub_irq", &by_pin, sizeof(by_pin));
 	PE_parse_boot_argn("b2l_motion_early", &early, sizeof(early));
 	PE_parse_boot_argn("b2l_raise", &raise_kinds, sizeof(raise_kinds));
+	PE_parse_boot_argn("b2l_shake", &shake, sizeof(shake));
 	raise_kinds &= B2L_RAISE_DEFAULT;
 	if (on != 1 || b2l_shub_slot_image.length == 0) {
 		say("%s: no sensors, as before\n", on != 1 ? "b2l_shub=0" : "the image's firmware slot is empty (a public image)");

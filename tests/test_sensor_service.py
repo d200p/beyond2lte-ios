@@ -115,7 +115,7 @@ enum { kIOReturnSuccess, kIOReturnBadArgument };
 struct OSObject { int refs = 1; static void *operator new(size_t n) { return calloc(1, n); } static void operator delete(void *p) { ::free(p); } virtual ~OSObject() {} void retain() { refs++; } void release() { if (--refs == 0) { free(); } } virtual bool init() { return true; } virtual void free() { delete this; } };
 struct OSNumber : OSObject { uint32_t v = 0; uint32_t unsigned32BitValue() { return v; } };
 struct OSArray : OSObject { unsigned getCount() { return 1; } };
-struct OSDictionary : OSObject { const char *key[2] = { "", "" }; OSNumber n[2]; OSObject *getObject(const char *k) { return !strcmp(k, key[0]) ? &n[0] : !strcmp(k, key[1]) ? &n[1] : nullptr; } };
+struct OSDictionary : OSObject { const char *key[2] = { "", "" }; OSNumber n[2]; OSDictionary *in = nullptr; OSObject *getObject(const char *k) { return in && !strcmp(k, "Shake") ? (OSObject *)in : !strcmp(k, key[0]) ? &n[0] : !strcmp(k, key[1]) ? &n[1] : nullptr; } };
 #define OSDynamicCast(type, x) dynamic_cast<type *>((OSObject *)(x))
 #define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
 #define OSDeclareDefaultStructors(c) public: c() = default
@@ -141,8 +141,9 @@ enum { kIOHIDEventFieldAmbientLightSensorIlluminance, kIOHIDEventFieldAmbientLig
 	kIOHIDEventFieldAmbientLightColorComponent0, kIOHIDEventFieldAmbientLightColorComponent1, kIOHIDEventFieldAmbientLightColorComponent2 };
 static double field[6]; static bool field_set[6]; static int true_tone = -1, light_keys = -1;
 static bool PE_parse_boot_argn(const char *n, void *to, int) { if (!strcmp(n, "b2l_light_keys") && light_keys >= 0) { memcpy(to, &light_keys, 4); return true; } if (strcmp(n, "b2l_true_tone") || true_tone < 0) return false; memcpy(to, &true_tone, 4); return true; }
+enum { kIOHIDMotionTypeNormal, kIOHIDMotionTypeShake }; static int motion = -1;
 struct IOHIDEvent : OSObject { int type; int32_t v; static IOHIDEvent *of(int t, int32_t v) { IOHIDEvent *e = new IOHIDEvent; e->type = t; e->v = v; return e; }
-	static IOHIDEvent *accelerometerEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(1, x); } static IOHIDEvent *gyroEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(2, x); }
+	static IOHIDEvent *accelerometerEvent(uint64_t, IOFixed x, IOFixed, IOFixed, int kind) { motion = kind; return of(1, x); } static IOHIDEvent *gyroEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(2, x); }
 	static IOHIDEvent *compassEvent(uint64_t, IOFixed x, IOFixed, IOFixed) { return of(3, x); } static IOHIDEvent *atmosphericPressureEvent(uint64_t, IOFixed x, uint32_t) { return of(4, x); }
 	static IOHIDEvent *ambientLightSensorEvent(uint64_t, UInt32 x) { return of(5, (int32_t)x); } static IOHIDEvent *proximityEvent(uint64_t, unsigned x, int) { return of(6, (int32_t)x); }
 	static IOHIDEvent *vendorDefinedEvent(uint64_t t, UInt32 page, UInt32 usage, UInt32 version, UInt8 *d, UInt32 n) { return t == 77 && page == 0xFF0C && usage == 1 && version == 0 ? of(7, (int32_t)(n * 256 + d[0])) : nullptr; }
@@ -152,6 +153,8 @@ void IOHIDEventService::dispatchEvent(IOHIDEvent *e) { sent[e->type]++; last[e->
 static uint32_t asked[7]; static int asks;
 static bool last_word;
 extern "C" void b2l_shub_interval(int sensor, uint32_t us) { asked[sensor] = us; asks++; const int32_t none[3] = { 0, 0, 0 }; if (last_word && us == 0) b2l_hid_sensor(sensor, 1, none); }
+static int shaking = -1; extern "C" void b2l_shub_shake(int on) { shaking = on; }
+static void shake(int sensor, const char *axis, uint32_t g) { OSDictionary in, d; in.key[0] = axis; in.n[0].v = g; in.key[1] = "ThresholdPeriod"; in.n[1].v = 1; d.in = &in; assert(gB2LSensors[sensor]->setProperties(&d) == kIOReturnSuccess); }
 static void set(int sensor, const char *key, uint32_t v, const char *other = "", uint32_t w = 0)
 { OSDictionary d; d.key[0] = key; d.n[0].v = v; d.key[1] = other; d.n[1].v = w; assert(gB2LSensors[sensor]->setProperties(&d) == kIOReturnSuccess); }
 static void anew() { for (auto &s : gB2LSensors) s = nullptr; memset(asked, 0, sizeof(asked)); gB2LProximityGiven = gB2LProximityLit = gB2LProximitySent = gB2LLightGiven = gB2LBackboarddEnded = 0; asks = 0; said[0] = 0; }
@@ -165,7 +168,11 @@ int main()
 	assert(gB2LSensors[0] && gB2LSensors[3] && !gB2LSensors[4] && gB2LSensors[5]);
 	/* an interval is not a wish for the lamp; the motion sensors' is */
 	set(5, "ReportInterval", 100000); assert(asked[5] == 0);
-	set(0, "ReportInterval", 10000); assert(asked[0] == 10000);
+	/* round 179: "Shake" is asked of the accelerometer alone; on for a threshold on any axis, off for none; what comes of it is a jolt */
+	shake(1, "ThresholdX", 1); assert(shaking == -1); set(0, "ReportInterval", 0); assert(shaking == -1);
+	shake(0, "ThresholdX", 1); assert(shaking == 1 && asked[0] == 0); shake(0, "ThresholdX", 0); assert(shaking == 0);
+	shake(0, "ThresholdZ", 1); assert(shaking == 1); b2l_hid_sensor(0, 1, near); assert(motion == kIOHIDMotionTypeShake);
+	set(0, "ReportInterval", 10000); assert(asked[0] == 10000 && shaking == 1); b2l_hid_sensor(0, 1, near); assert(motion == kIOHIDMotionTypeNormal);
 	set(0, "DetectionMode", 2); assert(asked[0] == 10000);
 	const uint32_t others[] = { 1, 3, 4, 5, 0, 9 };
 	for (uint32_t mode : others) { set(5, "DetectionMode", mode); assert(asked[5] == 0); }
@@ -271,6 +278,9 @@ BROKEN = [      # which text, what, with what
     ("sensors", "fColour = wanted != 0;", "fColour = true;"),
     ("sensors", "kIOHIDEventFieldAmbientLightColorSpace, 1)", "kIOHIDEventFieldAmbientLightColorSpace, 0)"),
     ("sensors", "if (!fAnswers || ", "if ("),
+    ("sensors", "b2l_shub_shake(on);", "b2l_shub_shake(true);"),
+    ("sensors", "fInterval != 0 ? kIOHIDMotionTypeNormal : kIOHIDMotionTypeShake", "kIOHIDMotionTypeNormal"),
+    ("sensors", "if (fKind == B2L_HID_ACCELEROMETER) {", "if (true) {"),
     ("sensors", "wanted->unsigned32BitValue() != (uint32_t)type", "false"),
     ("sensors", "if (keys == 2) {", "if (keys != 0) {"),
     ("supply", "if (what == B2L_HUB_SUPPLY_BACK) {", "if (what == 7) {"),

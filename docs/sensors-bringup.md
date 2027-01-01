@@ -290,7 +290,22 @@ In the log: `B2L SHUB: the hub counts steps`, `B2L HID: step counter's first mes
 | `b2l_motion_early=0` | locationd is told at the fourth minute in every start, and started again for it |
 | `b2l_motion=N` | who is told of the motion sensors: 1 the apps, 2 locationd, 3 both (default), 0 nobody |
 | `b2l_shub_turn=N` | 1 swaps the two landscapes, 2 leaves the orientation out |
+| `b2l_shake=0` | iOS is told of no jolt: nothing is undone by shaking the phone, as until round 179 |
 | `b2l_raise=N` | the gestures of [raise to wake](raise-to-wake.md): 1 "wake up motion", 2 "pick up", 3 both (default), 0 there is no such switch |
+
+## Shake to undo (round 179)
+
+It never worked, and nothing in the kernel's list of refusals said so: the wish was taken and nothing came of it. While an app is on the
+screen UIKit asks backboardd to be told of a jolt of more than 1.9 g, and backboardd writes that on the accelerometer's service as a
+property, `Shake` (`setInterruptEventThresholds:1.9` in its log, 14 times in two starts). Apple's sensor then speaks up
+by itself when it is jolted, with nobody listening to its readings. backboardd compares the reading with each app's
+measure and tells the app; only then does UIKit ask for the readings, look for the to and fro of a hand, and say "Shake detected".
+
+Now a reading of more than 1.5 g on any axis goes out while iOS has that wish, marked as a jolt (CoreMotion leaves those alone). The sensor
+runs at 60 ms while the display is lit as it did, for the orientation: no more current. A short knock can fall between two readings; a hand
+that shakes goes to and fro for longer. `B2LHIDSensors.h` (`setProperties`), `b2l_shub.c` (`b2l_shub_shake`); `tests/test_shub.py`,
+`test_sensor_service.py`. In the log, once a start: `B2L SHUB: a jolt, which iOS asked to hear of`. Read in backboardd and UIKitCore of
+24B156, not seen on the phone.
 
 ## Two drivers, one register
 
