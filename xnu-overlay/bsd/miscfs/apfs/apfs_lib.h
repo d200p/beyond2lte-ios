@@ -105,6 +105,8 @@ struct apfs_dev {
 	int     (*read_data)(void *ctx, uint64_t off, void *buf, size_t len);
 	int     (*write)(void *ctx, uint64_t off, const void *buf, size_t len);
 	int     (*flush)(void *ctx);    /* the device's write cache to its medium (NULL: nothing to do) */
+	/* round 179: whole blocks of a file that are sealed there (docs/vault.md); EPERM: not before the code is entered */
+	int     (*sealed)(void *ctx, bool write, uint64_t off, void *buf, size_t len);
 };
 
 /* A cached block's memory, given up while somebody may still be reading it (nx->retired) */

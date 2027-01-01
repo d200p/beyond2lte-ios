@@ -48,6 +48,7 @@ def main():
 #include "b2l_ufs_transport.h"
 #include "b2l_root_slot.h"
 #include "b2l_data_volume.h"
+#include "b2l_vault.h"
 #ifndef FWRITE
 #define FWRITE 2
 #endif
@@ -90,7 +91,7 @@ def main():
 #define UIO_WRITE 1
 struct proc;
 struct uio { int64_t offset, resid; int rw; unsigned char *data; size_t cursor; size_t iov_len[8]; unsigned iov_index,iov_count; };
-struct buf { dev_t dev; uint32_t count,resid; int flags,error,completed,mapped; int64_t blkno; unsigned char *data; };
+struct buf { dev_t dev; uint32_t count,resid; int flags,error,completed,mapped; int64_t blkno; unsigned char *data; uint64_t mark; };
 static unsigned held, read_calls, write_calls, sync_calls, map_calls, fault_call, fault_write_call;
 static int map_error, sync_error, move_error, move_calls, fault_move_call, b2l_ufs_disk_lock, b2l_io_lock, listed, woken;
 static unsigned char image[256*4096], scratch[4096];
@@ -135,6 +136,16 @@ static void buf_setresid(struct buf*b,uint32_t n){b->resid=n;}
 static int buf_flags(struct buf*b){return b->flags;}
 static int64_t buf_blkno(struct buf*b){return b->blkno;}
 static void buf_seterror(struct buf*b,int e){b->error=e;}
+#define buf_attr(b) (b)
+#define bufattr_cpoff(b) ((b)->mark)
+/* (the real one has a test of its own, tests/test_vault.py: here, that a marked request goes that way, and no other does) */
+static unsigned sealed_calls;
+static int b2l_seal_request(int(*io)(const void*,uint64_t,size_t,int,void*,size_t*),const void*view,uint64_t mark,uint64_t offset,size_t count,int write,void*data,size_t*done){
+ *done=0;sealed_calls++;if((mark^B2L_SEAL_MARK)!=B2L_SEAL_FILES)return EINVAL;
+ for(size_t i=0;write&&i<count;i++)((unsigned char*)data)[i]^=0x5a;
+ const int error=io(view,offset,count,write,data,done);
+ for(size_t i=0;i<count;i++)((unsigned char*)data)[i]^=0x5a;
+ return error;}
 static void buf_biodone(struct buf*b){assert(!b->completed);b->completed=1;}
 /* (to be read when they go out: a page mapped writable is a modified one) */
 static int buf_map_range_with_prot(struct buf*b,caddr_t*out,int prot){map_calls++;assert(prot==(b->flags&B_READ?3:1));if(map_error)return map_error;b->mapped=1;*out=(void*)b->data;return 0;}
@@ -182,7 +193,7 @@ int b2l_ufs_transport_sync(void){assert(!held);sync_calls++;return sync_error;}
     listed = source[source.index("#define B2L_IO_THREADS"):source.index("/* The next one, or none that may be done now")]
     listed = "\n".join(line for line in listed.splitlines() if "LCK_MTX_DECLARE" not in line) + "\n"
     bodies = "static uint64_t b2l_io_edges, b2l_io_later, b2l_io_full;\n" + listed + "\n".join(function(source, name) for name in
-                         ("b2l_view", "b2l_io", "b2l_view_pieces", "b2l_view_io", "b2l_open", "b2l_strategy_now", "b2l_io_next", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_probe_data", "b2l_probe_system", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device",
+                         ("b2l_view", "b2l_io", "b2l_view_pieces", "b2l_view_io", "b2l_sealed_view_io", "b2l_open", "b2l_strategy_now", "b2l_io_next", "b2l_strategy", "b2l_write", "b2l_ioctl_common", "b2l_probe_data", "b2l_probe_system", "b2l_select_root_slot", "b2l_probe_selected", "b2l_ufs_root_device",
                           "b2l_ufs_is_system", "b2l_ufs_system_refused", "b2l_ufs_root_name", "b2l_ufs_system_in_data",
                           "b2l_ufs_data_disk", "b2l_publish"))
     post = r'''
@@ -336,6 +347,13 @@ static void write_adapter_tests(void){
  unsigned char in[9000];for(size_t i=0;i<sizeof(in);i++)in[i]=(unsigned char)(i*13);
  struct buf b={.dev=1,.count=1024,.flags=0,.blkno=1,.data=in};b2l_strategy(&b);
  assert(b.completed&&!b.error&&!b.resid&&!held&&!memcmp(image+4608,in,1024));
+ /* round 179: what is marked is sealed on its way, by its place in the view, and opened on the way back; no other request is */
+ assert(!sealed_calls);b=(struct buf){.dev=1,.count=4096,.flags=0,.blkno=0,.data=in,.mark=B2L_SEAL_MARK^B2L_SEAL_FILES};b2l_strategy(&b);
+ assert(b.completed&&!b.error&&!b.resid&&sealed_calls==1&&image[4096]==(unsigned char)(0^0x5a)&&image[4097]==(unsigned char)(13^0x5a));
+ b=(struct buf){.dev=1,.count=4096,.flags=B_READ,.blkno=0,.data=in,.mark=B2L_SEAL_MARK^B2L_SEAL_FILES};b2l_strategy(&b);
+ assert(!b.error&&sealed_calls==2&&in[0]==0&&in[1]==13&&!held);
+ b=(struct buf){.dev=1,.count=4096,.flags=B_READ,.blkno=0,.data=in,.mark=B2L_SEAL_MARK^9};b2l_strategy(&b);assert(b.error==EINVAL&&b.resid==4096&&!b.mapped);
+ b=(struct buf){.dev=1,.count=1024,.flags=0,.blkno=1,.data=in};b2l_strategy(&b);assert(!b.error&&sealed_calls==3&&!memcmp(image+4608,in,1024));
  unsigned before=write_calls,reads=read_calls;
  b=(struct buf){.dev=0,.count=512,.flags=0,.blkno=8,.data=in};b2l_strategy(&b);
  assert(b.completed&&b.error==EROFS&&write_calls==before&&read_calls==reads);

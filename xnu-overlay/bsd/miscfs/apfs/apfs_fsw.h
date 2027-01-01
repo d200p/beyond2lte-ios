@@ -49,6 +49,11 @@ struct apfs_wvol {
 	int                depth;
 	int64_t            delta;
 	bool               widen;               /* S10 port, round 176: there is room to copy more than is written (stream_own) */
+	/*
+	 * Round 179, files sealed under the unlock code (docs/vault.md): the volume has sealed blocks; new ones of files of a
+	 * class that is protected are; and the key is here. (The last two are the caller's to set, again after every open.)
+	 */
+	bool               vault, seal, key;
 };
 
 int apfs_wvol_open(struct apfs_w *w, uint32_t index, struct apfs_wvol *v);
@@ -170,6 +175,9 @@ int apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, siz
 int apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool alloc, uint64_t *pblk,
     uint64_t *run);
 
+/* Round 179: of the numbers of blocks these two give, one whose bytes are sealed has this bit too (struct apfs_dev's SEALED) */
+#define APFS_FS_SEALED (1ULL << 59)
+
 /* The same without ALLOC, for who would write there: *PBLK 0 too where the blocks are not this file's alone */
 int apfs_fs_map_own(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, uint64_t *pblk, uint64_t *run);
 
@@ -245,6 +253,47 @@ int apfs_fs_shared(struct apfs_wvol *v, uint64_t *blocks);
  * about MOST blocks of it; *MORE: there is more to look at.
  */
 int apfs_fs_part(struct apfs_wvol *v, uint64_t at[2], uint64_t most, bool *more);
+
+/*
+ * Round 179, sealed files (docs/vault.md). A file of class 1 to 3 (and 7) is sealed, one of class 4, of no class, or called
+ * ".b2l-..." (the kernel's own, read before anybody can enter a code) is not.
+ *
+ * Whether the volume may have sealed blocks is a bit that kernels before this one refuse it for.
+ */
+void apfs_fs_set_vault(struct apfs_wvol *v, bool on);
+bool apfs_fs_protects(uint32_t pclass, const char *name);
+/* The vault's head (b2l_vault.h), in the two places it has: read into HEAD, or written from it (APFS_FS_HEAD bytes; NULL: none any more) */
+#define APFS_FS_HEAD 256u
+void apfs_fs_vault_head(struct apfs_wvol *v, uint32_t copy, uint8_t *head);
+int apfs_fs_set_vault_head(struct apfs_wvol *v, const uint8_t *head);
+
+/* What is sealed and what is not: files and blocks (holes left out) by class, [8]: no class; the second index: 0 in the clear, 1 sealed */
+struct apfs_fs_sealed {
+	uint64_t files[9], blocks[9][2];
+	uint64_t wrong;         /* files with blocks that are not as their class has them (with SEAL as the volume has it) */
+	uint64_t next;          /* the first of those from the inode asked for on, 0: none */
+};
+/*
+ * The inodes from *AT on, MOST records of the tree at most, added to SUM (*AT the next, 0: that was the last; 0 to begin with). Stops at a
+ * file with blocks that are not as they should be when STOP says so: SUM's NEXT.
+ */
+int apfs_fs_sealed(struct apfs_wvol *v, uint64_t *at, uint32_t most, bool stop, struct apfs_fs_sealed *sum);
+/* Has file ID blocks that are not as they should be (BLOCKS of them, and how many bytes long it is)? */
+int apfs_fs_seal_wrong(struct apfs_wvol *v, uint64_t id, uint64_t *blocks);
+/* Every sealed block of the volume, whoever's it is */
+int apfs_fs_seal_count(struct apfs_wvol *v, uint64_t *blocks);
+/*
+ * File A's contents and long attributes change places with those of B, an orphan with a copy of them: EAGAIN, and nothing
+ * changed, when they are not equally long.
+ */
+int apfs_fs_swap_data(struct apfs_wvol *v, uint64_t a, uint64_t b);
+/*
+ * The first run of free blocks at or after *FROM, MOST at most, given to orphan ID at its end: *PBLK the first, *GOT how many, *FROM what
+ * is after them; ENOENT when there is none up to the container's end. (To write over what free blocks hold.)
+ */
+int apfs_fs_take_free(struct apfs_wvol *v, uint64_t id, uint64_t *from, uint64_t most, uint64_t *pblk, uint64_t *got);
+/* A's long attributes copied to B, from attribute *WHICH and byte *AT on, MOST bytes; *WHICH UINT32_MAX when that was all */
+int apfs_fs_copy_long(struct apfs_wvol *v, uint64_t a, uint64_t b, uint32_t *which, uint64_t *at, uint32_t most);
 
 /* ---- extended attributes ---- */
 

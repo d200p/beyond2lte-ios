@@ -30,6 +30,7 @@
 #include "../kern/b2l_native_cache.h"
 #include "b2l_build_profile.h"
 #include "../kern/b2l_cache_core.h"
+#include <os/atomic_private.h>
 extern void thread_set_thread_name(thread_t, const char *);
 
 struct b2l_ufs_view {
@@ -137,6 +138,15 @@ b2l_view_io(const struct b2l_ufs_view *v, uint64_t offset, size_t count, int wri
 	return error;
 }
 
+/* Round 179: blocks sealed under the owner's unlock code */
+#include "b2l_ufs_seal.h"
+
+static int
+b2l_sealed_view_io(const void *view, uint64_t offset, size_t count, int write, void *data, size_t *done)
+{
+	return b2l_view_io((const struct b2l_ufs_view *)view, offset, count, write, data, done);
+}
+
 static int
 b2l_open(dev_t dev, int flags, __unused int type, __unused struct proc *p)
 {
@@ -170,6 +180,8 @@ b2l_strategy_now(struct buf *bp)
 		const uint32_t sector = v->sector_size;
 		uint64_t block = (uint64_t)buf_blkno(bp);
 		const int write = !(buf_flags(bp) & B_READ);
+		/* (who calls itself so and is not one of ours gets an error and no bytes: nobody else has this number) */
+		const uint64_t mark = bufattr_cpoff(buf_attr(bp));
 		if (block > UINT64_MAX / sector) {
 			error = EINVAL;
 		} else if ((error = buf_map_range_with_prot(bp, &data,
@@ -189,7 +201,8 @@ b2l_strategy_now(struct buf *bp)
 			 * written, again, for as long as it was in memory: 28 MB a second for hours, 400 GB in boot 157
 			 * (docs/apfs-data-volume.md).
 			 */
-			error = b2l_view_io(v, block * sector, count, write, data, &done);
+			error = (mark & ~0xffull) != B2L_SEAL_MARK ? b2l_view_io(v, block * sector, count, write, data, &done) :
+			    b2l_seal_request(b2l_sealed_view_io, v, mark, block * sector, count, write, data, &done);
 			(void)buf_unmap_range(bp);
 		}
 	}

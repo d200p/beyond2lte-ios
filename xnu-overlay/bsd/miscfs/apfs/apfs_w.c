@@ -1042,6 +1042,45 @@ apfs_w_alloc_most(struct apfs_w *w, uint64_t want, uint64_t *addr, uint64_t *got
 }
 
 int
+apfs_w_alloc_next(struct apfs_w *w, uint64_t from, uint64_t most, uint64_t *addr, uint64_t *got)
+{
+	const uint64_t bpc = SM(w)->sm_blocks_per_chunk;
+	uint64_t seen = 0;
+	int err;
+
+	for (uint64_t c = from / bpc; c < w->chunk_count; c++) {
+		struct apfs_chunk_info *ci = chunk_info(w, c, NULL);
+		struct apfs_wblk *bm;
+		int64_t at;
+		uint64_t n = 1;
+
+		if (ci == NULL || ci->ci_free_count == 0) {
+			continue;
+		}
+		if ((err = chunk_bitmap(w, c, &bm)) != 0) {
+			return err;
+		}
+		if ((at = bm_find_run(bm->data, ci->ci_block_count, c == from / bpc ? from % bpc : 0, ~0ULL, 1, &seen)) < 0) {
+			continue;
+		}
+		while (n < most && (uint64_t)at + n < ci->ci_block_count && !((bm->data[((uint64_t)at + n) / 8] >> (((uint64_t)at + n) % 8)) & 1)) {
+			n++;
+		}
+		*addr = (uint64_t)ci->ci_addr + (uint64_t)at;
+		if ((err = mark_main(w, *addr, n, true)) != 0) {
+			return err;
+		}
+		w->allocated += n;
+		if (w->account != NULL) {
+			*w->account += (int64_t)n;
+		}
+		*got = n;
+		return 0;
+	}
+	return ENOENT;
+}
+
+int
 apfs_w_alloc(struct apfs_w *w, uint64_t *addr, uint8_t **out)
 {
 	struct apfs_wblk *b;

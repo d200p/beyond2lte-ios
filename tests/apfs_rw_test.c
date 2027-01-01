@@ -79,7 +79,7 @@ utf8_normalizeOptCaseFoldAndCompare(const char *a, size_t an, const char *b, siz
 
 /* ---- the volume ---- */
 
-static struct mount mnt;
+static struct mount mnt = { .st.f_mntonname = "/private/var" };
 static struct vnode devnode;
 static vnode_t root;
 #define VOLUME RM(&mnt)
@@ -126,6 +126,52 @@ crash(void)
 	apfs_rw_mounts = NULL;
 	rw_free(VOLUME);
 	mnt.fs = NULL;
+}
+
+/* ---- the key store (B2LKeyStore.cpp), as far as the vault asks it: a key of 32 bytes wrapped, and only once the code was entered ---- */
+
+static bool code_set, code_entered;
+static uint8_t class_key[32] = { 7 };
+
+int
+b2l_code_vault(bool wrap, uint8_t key[32], uint8_t item[B2L_VAULT_ITEM])
+{
+	static const uint8_t head[8] = { 'i', 't', 'e', 'm' };
+	struct b2l_aes k;
+
+	if (code_set && !code_entered) {
+		return EPERM;
+	}
+	b2l_aes_key(&k, class_key);
+	if (wrap) {
+		memset(item, 0, B2L_VAULT_ITEM);
+		b2l_aes_wrap(&k, head, key, 32, item);
+		return 0;
+	}
+	return b2l_aes_unwrap(&k, head, item, 32, key) ? 0 : ESTALE;
+}
+
+bool
+b2l_code_there(void)
+{
+	return code_set;
+}
+
+/* The phone starts, and the code is asked for; and is entered */
+static void
+locked_start(void)
+{
+	code_entered = false;
+	(void)b2l_ufs_seal_key(B2L_SEAL_FILES, NULL);           /* (memory is gone) */
+	(void)b2l_ufs_seal_key(B2L_SEAL_SWAP, NULL);
+	apfs_rw_early = code_set;
+}
+
+static void
+enter_code(void)
+{
+	code_entered = true;
+	apfs_rw_vault_unlock();
 }
 
 /* ---- what a program calls ---- */
@@ -2287,6 +2333,448 @@ case_listed(void)
 	ALIVE();
 }
 
+/* ---- files sealed under the unlock code (round 179) ---- */
+
+static const uint32_t none_class = PROTECTION_CLASS_D;
+static char answer[4096], paper[B2L_VAULT_TEXT], written_down[B2L_VAULT_TEXT];
+
+/* The console's word, and how its answer begins (after "vault: ") */
+static bool
+vault(const char *verb, const char *arg, const char *says)
+{
+	apfs_rw_vault("/private/var", verb, arg, answer, sizeof(answer), paper);
+	if (paper[0] != 0) {
+		memcpy(written_down, paper, sizeof(paper));
+	}
+	return strncmp(answer, "vault: ", 7) == 0 && strncmp(answer + 7, says, strlen(says)) == 0;
+}
+
+static bool wipe_little;        /* (the free blocks at the container's end alone: the others are as many and no different) */
+
+/* The vault's thread, as long as it has something to do; how often it had to wait for longer */
+static uint32_t
+vault_works(void)
+{
+	uint32_t waits = 0;
+
+	for (uint32_t ms, steps = 0; (ms = rw_vault_step(VOLUME)) != 0; steps++) {
+		CHECK(steps < 100000);
+		if (wipe_little && VOLUME->rm_vault.head.state == B2L_VAULT_WIPING) {
+			VOLUME->rm_vault.at = MAX(VOLUME->rm_vault.at, disk_blocks - 4096);
+		}
+		model_now += (uint64_t)ms * NSEC_PER_MSEC;
+		if (ms > 1000) {
+			return ++waits;
+		}
+		if (power_gone) {
+			break;
+		}
+	}
+	return waits;
+}
+
+/* Is WHAT (16 bytes that are nowhere else) on the device as it is? */
+static uint32_t
+found_on_disk(const void *what)
+{
+	uint32_t n = 0;
+
+	for (uint64_t at = 0; at < disk_blocks * DB; at += 16) {
+		n += memcmp(disk + at, what, 16) == 0;
+	}
+	return n;
+}
+
+static struct apfs_fs_sealed
+sealed_now(void)
+{
+	struct apfs_fs_sealed s;
+	uint64_t at = 0;
+
+	memset(&s, 0, sizeof(s));
+	do {
+		CHECK(apfs_fs_sealed(&VOLUME->rm_v, &at, 1 + rnd(50), false, &s) == 0);
+	} while (at != 0);
+	return s;
+}
+
+static int
+open_it(vnode_t vp)
+{
+	struct vnop_open_args a = { .a_vp = vp };
+
+	return apfs_rw_open(&a);
+}
+
+static int
+change_class(vnode_t vp, uint32_t pclass)
+{
+	struct vnode_attr va;
+	struct vnop_setattr_args a = { .a_vp = vp, .a_vap = &va };
+
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_dataprotect_class, pclass);
+	return apfs_rw_setattr(&a);
+}
+
+static void
+start_again(bool entered)
+{
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	crash();
+	locked_start();
+	CHECK(mount_it() == 0);
+	if (entered) {
+		enter_code();
+	}
+}
+
+static const char secret[17] = "a word of mine!!", open_word[17] = "a word for all!!", long_word[17] = "in an attribute!", old_word[17] = "before the vault";
+
+static vnode_t
+with_words(vnode_t dvp, const char *name, const char *word, uint32_t n)
+{
+	vnode_t vp = opened(dvp, name, VREG);
+
+	for (uint32_t i = 0; i < n; i++) {
+		bytes[i] = (uint8_t)word[i % 16];
+	}
+	CHECK(put_bytes(vp, 0, bytes, n, 0) == 0);
+	return vp;
+}
+
+static bool
+has_words(vnode_t vp, const char *word, uint32_t n)
+{
+	static uint8_t b[1 << 20];
+
+	if (get_bytes(vp, 0, b, sizeof(b)) != (int64_t)n) {
+		return false;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (b[i] != (uint8_t)word[i % 16]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * From a volume without a code to one with its files sealed, through starts, and back: what is on the device, what can be read and when.
+ */
+static void
+case_vault(void)
+{
+	vnode_t folder = opened(root, "mine", VDIR), vp, dst, all, kernels;
+	static uint8_t attr[9000], b[9000];
+	struct apfs_fs_sealed s;
+	size_t n;
+
+	set_class(folder, PROTECTION_CLASS_C);
+	vp = with_words(folder, "old", old_word, 300000);
+	for (uint32_t i = 0; i < sizeof(attr); i++) {
+		attr[i] = (uint8_t)long_word[i % 16];
+	}
+	CHECK(set_attribute(vp, "long", attr, sizeof(attr)) == 0 && set_attribute(vp, "short", "value", 5) == 0);
+	all = with_words(root, "everybody's", open_word, 100000);
+	kernels = with_words(folder, ".b2l-code", open_word, 8192);
+	CHECK(class_of(kernels) == PROTECTION_CLASS_C);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+
+	/* no code: not to be had. And nothing at all without the word */
+	CHECK(vault("status", "", "off\n") && strstr(answer, "class C (protected): 2 files") != NULL);
+	CHECK(vault("on", "encrypt", "there is no unlock code") && vault("off", "decrypt", "it is not on") && vault("key", "", "it is not on"));
+	code_set = code_entered = true;
+	processor_has_aes = false;
+	CHECK(vault("on", "encrypt", "this processor"));
+	processor_has_aes = true;
+	CHECK(vault("on", "", "this seals your files") && vault("on", "yes", "this seals your files") && paper[0] == 0);
+	apfs_rw_vault_on = 0;
+	CHECK(vault("on", "encrypt", "b2l_vault=0"));
+	apfs_rw_vault_on = 1;
+	{
+		struct apfs_superblock *vsb = VSBW(VOLUME);
+
+		CHECK(!VOLUME->rm_vault.there && !(vsb->apfs_incompatible_features & APFS_INCOMPAT_B2L_SEALED));
+		s = sealed_now();
+		for (int c = 0; c < 9; c++) {
+			CHECK(s.blocks[c][1] == 0);
+		}
+	}
+	/* (a device that does not seal what it is told to: found out before anything depends on it) */
+	dead_seal = true;
+	CHECK(vault("on", "encrypt", "refused (5)") && paper[0] == 0 && !VOLUME->rm_vault.there);
+	dead_seal = false;
+
+	CHECK(vault("on", "encrypt", "it is on") && strlen(paper) == 44 && vault("on", "encrypt", "it is on") && paper[0] == 0);
+	/* what is written from now on is sealed, what was there is not yet */
+	dst = with_words(folder, "new", secret, 200000);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && found_on_disk(secret) == 0 && found_on_disk(old_word) != 0 && found_on_disk(long_word) != 0);
+	CHECK(has_words(dst, secret, 200000) && has_words(vp, old_word, 300000));
+	vnode_put(dst);
+	CHECK(vault_works() == 0 && VOLUME->rm_vault.head.state == B2L_VAULT_ON);
+	s = sealed_now();
+	CHECK(s.wrong == 0 && s.files[3] == 3 && s.blocks[3][1] == 74 + 3 + 49 && s.blocks[3][0] == 2 && s.blocks[8][1] == 0 && s.blocks[4][1] == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	/* (the free blocks were written over: nothing of it is anywhere any more) */
+	CHECK(found_on_disk(secret) == 0 && found_on_disk(old_word) == 0 && found_on_disk(long_word) == 0 && found_on_disk(open_word) != 0);
+	CHECK(has_words(vp, old_word, 300000) && attr_size(vp, "long", 0, &n) == 0 && n == sizeof(attr) && attr_size(vp, "short", 0, &n) == 0 && n == 5);
+	vnode_put(vp);
+	vnode_put(all);
+	vnode_put(kernels);
+	vnode_put(folder);
+
+	/* the phone starts: until the code is entered the protected files can be seen, renamed and deleted, and not opened */
+	start_again(false);
+	folder = opened(root, "mine", VDIR);
+	vp = opened(folder, "old", VREG);
+	all = opened(root, "everybody's", VREG);
+	kernels = opened(folder, ".b2l-code", VREG);
+	CHECK(open_it(vp) == EPERM && attribute(vp, 0) == 300000 && open_it(all) == 0 && has_words(all, open_word, 100000));
+	CHECK(open_it(kernels) == 0 && has_words(kernels, open_word, 8192) && put_bytes(kernels, 0, open_word, 16, IO_SYNC) == 0);
+	CHECK(set_size(vp, 5) == EPERM && set_size(vp, 0) == EPERM && make(folder, "another", VREG, &dst) == EPERM && clone_name(vp, root, "x", &dst) == EPERM);
+	CHECK(change_class(vp, none_class) == EPERM && change_class(all, PROTECTION_CLASS_C) == EPERM && class_of(vp) == PROTECTION_CLASS_C);
+	{
+		struct uio u = { .p = b, .resid = sizeof(b) };
+		struct vnop_getxattr_args g = { .a_vp = vp, .a_name = "long", .a_uio = &u };
+
+		CHECK(apfs_rw_getxattr(&g) == EPERM && set_attribute(vp, "long", attr, sizeof(attr)) == EPERM && set_attribute(vp, "short", "other", 5) == 0);
+	}
+	CHECK(get_bytes(vp, 0, b, 100) == -EPERM);              /* (who has it open all the same gets nothing) */
+	CHECK(rename_names(folder, "old", folder, "renamed", 0) == 0 && unlink_name(folder, "new") == 0);
+	CHECK(vault("status", "", "on; SHUT") && vault("off", "decrypt", "it is shut") && vault("paper", "", "it is shut"));
+	CHECK(strstr(answer, "before") == NULL && vault("status", "", "on") && strstr(answer, "before the code: a program, class 3") != NULL);
+	ALIVE();
+	/* (with the number on paper; one that was not copied right, or another's, does not) */
+	{
+		char text[B2L_VAULT_TEXT];
+
+		memcpy(text, written_down, sizeof(text));
+		text[7] = text[7] == 'A' ? 'B' : 'A';
+		CHECK(vault("key", text, "that number was not copied right") && vault("key", "", "that number was not copied right"));
+	}
+	enter_code();
+	CHECK(open_it(vp) == 0 && has_words(vp, old_word, 300000) && vault("status", "", "on; open") && !apfs_rw_early);
+	{
+		struct uio u = { .p = b, .resid = sizeof(b) };
+		struct vnop_getxattr_args g = { .a_vp = vp, .a_name = "long", .a_uio = &u };
+
+		CHECK(apfs_rw_getxattr(&g) == 0 && memcmp(b, attr, sizeof(b)) == 0);
+	}
+	/* the classes changed: the bytes with them, in one transaction; mapped to be written: the one that matters is refused */
+	CHECK(change_class(all, PROTECTION_CLASS_C) == 0 && vault_works() == 0 && has_words(all, open_word, 100000));
+	s = sealed_now();
+	CHECK(s.wrong == 0 && s.blocks[3][1] == 74 + 3 + 25);
+	map_file(vp);
+	store(vp, 32, "stored", 6);
+	CHECK(change_class(vp, none_class) == EBUSY && class_of(vp) == PROTECTION_CLASS_C);
+	unmap_file(vp);
+	CHECK(change_class(vp, none_class) == 0 && class_of(vp) == none_class && apfs_rw_sync(&mnt, 0, NULL) == 0 && found_on_disk(old_word) != 0);
+	CHECK(get_bytes(vp, 32, b, 6) == 6 && memcmp(b, "stored", 6) == 0 && put_bytes(vp, 32, old_word, 6, 0) == 0);
+	map_file(vp);
+	CHECK(change_class(vp, PROTECTION_CLASS_C) == 0 && class_of(vp) == PROTECTION_CLASS_C && VOLUME->rm_vault.head.state == B2L_VAULT_SEALING);
+	CHECK(vault_works() == 1);      /* (in use: later) */
+	unmap_file(vp);
+	CHECK(vault_works() == 0 && VOLUME->rm_vault.head.state == B2L_VAULT_ON && sealed_now().wrong == 0);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && found_on_disk(old_word) == 0 && has_words(vp, old_word, 300000));
+	vnode_put(vp);
+	vnode_put(all);
+	vnode_put(kernels);
+	vnode_put(folder);
+
+	/* the code forgotten: the key store begins anew, and the number on paper opens it, now and from then on the code does */
+	class_key[3]++;
+	start_again(true);
+	folder = opened(root, "mine", VDIR);
+	vp = opened(folder, "renamed", VREG);
+	CHECK(strstr(model_log, "its keys are new ones") != NULL && open_it(vp) == EPERM && vault("status", "", "on; SHUT"));
+	CHECK(vault("key", written_down, "open") && open_it(vp) == 0 && has_words(vp, old_word, 300000));
+	{
+		char before[B2L_VAULT_TEXT];
+
+		memcpy(before, written_down, sizeof(before));
+		CHECK(vault("paper", "", "the number on paper is this") && strlen(paper) == 44 && strcmp(before, written_down) != 0);
+		vnode_put(vp);
+		vnode_put(folder);
+		start_again(false);
+		CHECK(vault("key", before, "refused (13)") && vault("key", written_down, "open"));
+	}
+	start_again(true);
+	folder = opened(root, "mine", VDIR);
+	vp = opened(folder, "renamed", VREG);
+	CHECK(open_it(vp) == 0 && has_words(vp, old_word, 300000));
+
+	/* one head damaged, then the other: either is enough */
+	for (int which = 0; which < 2; which++) {
+		struct b2l_vault_head h;
+
+		rw_lock(VOLUME);
+		rw_begin(VOLUME);
+		apfs_fs_vault_head(&VOLUME->rm_v, 0, (uint8_t *)&h);
+		CHECK(b2l_vault_whole(&h));
+		h.code[5] ^= 1;
+		if (which == 0) {
+			memcpy(VOLUME->rm_v.vsb + 4096 - sizeof(h), &h, sizeof(h));
+			VOLUME->rm_w.changes++;
+			CHECK(rw_changed(VOLUME, NULL, 0, "damage") == 0);
+		} else {
+			uint8_t whole[256];
+
+			memcpy(whole, VOLUME->rm_v.vsb + 4096 - sizeof(h), sizeof(h));
+			CHECK(rw_changed(VOLUME, NULL, apfs_fs_set_vault_head(&VOLUME->rm_v, (uint8_t *)&h), "damage") == 0);
+			memcpy(VOLUME->rm_v.vsb + 4096 - sizeof(h), whole, sizeof(h));
+		}
+		rw_unlock(VOLUME);
+		vnode_put(vp);
+		vnode_put(folder);
+		start_again(true);
+		CHECK(strstr(model_log, which == 0 ? "first DAMAGED, second whole" : "first whole, second DAMAGED") != NULL);
+		folder = opened(root, "mine", VDIR);
+		vp = opened(folder, "renamed", VREG);
+		CHECK(open_it(vp) == 0 && has_words(vp, old_word, 300000));
+		CHECK(vault("paper", "", "the number on paper is this"));       /* (both are written) */
+	}
+
+	/* the way out */
+	CHECK(vault("off", "", "every file is written in the clear again") && vault("off", "decrypt", "the files are being opened"));
+	dst = with_words(folder, "new", secret, 200000);
+	CHECK(vault("on", "encrypt", "it is being switched off"));
+	CHECK(vault_works() == 0 && !VOLUME->rm_vault.there && vault("status", "", "off\n") && has_words(vp, old_word, 300000));
+	s = sealed_now();
+	for (int c = 0; c < 9; c++) {
+		CHECK(s.blocks[c][1] == 0);
+	}
+	vnode_put(dst);
+	vnode_put(vp);
+	vnode_put(folder);
+	start_again(false);                                     /* (and a start needs nothing) */
+	CHECK(!VOLUME->rm_vault.there && !(VSBW(VOLUME)->apfs_incompatible_features & APFS_INCOMPAT_B2L_SEALED));
+	folder = opened(root, "mine", VDIR);
+	vp = opened(folder, "renamed", VREG);
+	CHECK(open_it(vp) == 0 && has_words(vp, old_word, 300000));
+	for (uint32_t i = 4096 - 256; i < 4096; i++) {
+		CHECK(VOLUME->rm_v.vsb[i] == 0);
+	}
+	code_set = apfs_rw_early = false;
+	vnode_put(vp);
+	vnode_put(folder);
+	ALIVE();
+}
+
+/*
+ * The power gone after every single write of a vault switched on, of its files sealed, and of the way back: nothing is lost, whether the
+ * volume has a vault then or not, and what was begun comes to its end.
+ */
+static void
+case_cuts(void)
+{
+	static const struct { const char *name; uint32_t pclass, n; } f[] = {
+		{ "one", PROTECTION_CLASS_C, 30000 }, { "two", 1, 9000 }, { "three", PROTECTION_CLASS_D, 20000 }, { "four", 2, 100 }, { "five", PROTECTION_CLASS_C, 66000 },
+	};
+	uint8_t *const save = malloc(disk_blocks * DB);
+	static uint8_t attr[9000], b[9000];
+	uint32_t cut = 1, with = 0, without = 0, states[B2L_VAULT_OPENING + 1] = { 0 };
+	vnode_t vp, hole;
+
+	for (uint32_t i = 0; i < 5; i++) {
+		vp = opened(root, f[i].name, VREG);
+		set_class(vp, f[i].pclass);
+		vnode_put(vp);
+		vnode_put(with_words(root, f[i].name, i % 2 ? old_word : secret, f[i].n));
+	}
+	memset(attr, 'x', sizeof(attr));
+	vp = opened(root, "two", VREG);
+	CHECK(set_attribute(vp, "long", attr, sizeof(attr)) == 0);
+	hole = opened(root, "hole", VREG);
+	set_class(hole, PROTECTION_CLASS_C);
+	CHECK(put_bytes(hole, 200000, "the end", 7, 0) == 0);
+	CHECK(rw_commit(VOLUME, true) == 0);
+	rw_lock(VOLUME);
+	apfs_fs_set_shares(&VOLUME->rm_v, true);
+	rw_mark_dirty(VOLUME);
+	rw_unlock(VOLUME);
+	vnode_put(vp);
+	vp = opened(root, "five", VREG);
+	CHECK(clone_name(vp, root, "six", &vp) == 0);           /* (five's blocks) */
+	vnode_put(vp);
+	vnode_put(hole);
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	code_set = true;
+	crash();
+	memcpy(save, stable, disk_blocks * DB);
+	quiet = true;
+	apfs_rw_grave_ms = 0;
+	wipe_little = true;
+	for (bool gone = true; gone; cut++) {
+		memcpy(disk, save, disk_blocks * DB);
+		memcpy(stable, save, disk_blocks * DB);
+		model_log[0] = 0;
+		code_entered = true;
+		written_down[0] = 0;
+		CHECK(mount_it() == 0);
+		power_left = cut;
+		CHECK(vault("on", "encrypt", "it is on"));
+		(void)vault_works();
+		vnode_put(with_words(root, "seven", open_word, 5000));
+		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+		if (!power_gone && VOLUME->rm_vault.head.state == B2L_VAULT_ON) {
+			CHECK(vault("off", "decrypt", "the files are being opened"));
+			(void)vault_works();
+		}
+		gone = power_gone;
+		crash();
+		locked_start();
+		CHECK(mount_it() == 0);
+		if (VOLUME->rm_vault.there) {
+			with++;
+			states[VOLUME->rm_vault.head.state]++;
+			vp = opened(root, "one", VREG);
+			CHECK(open_it(vp) == EPERM);
+			vnode_put(vp);
+			if (cut % 3 == 0) {
+				class_key[0]++;
+				enter_code();
+				CHECK(vault("key", written_down, "open"));
+			} else {
+				enter_code();
+			}
+		} else {
+			without++;
+			code_entered = true;
+		}
+		for (int again = 0; again < 2; again++) {
+			for (uint32_t i = 0; i < 5; i++) {
+				vp = opened(root, f[i].name, VREG);
+				CHECK(class_of(vp) == f[i].pclass && open_it(vp) == 0 && has_words(vp, i % 2 ? old_word : secret, f[i].n));
+				if (i == 1) {
+					struct uio u = { .p = b, .resid = sizeof(b) };
+					struct vnop_getxattr_args g = { .a_vp = vp, .a_name = "long", .a_uio = &u };
+
+					CHECK(apfs_rw_getxattr(&g) == 0 && memcmp(b, attr, sizeof(b)) == 0);
+				}
+				vnode_put(vp);
+			}
+			vp = opened(root, "six", VREG);
+			CHECK(open_it(vp) == 0 && has_words(vp, secret, 66000));
+			vnode_put(vp);
+			hole = opened(root, "hole", VREG);
+			CHECK(attribute(hole, 0) == 200007 && get_bytes(hole, 199990, b, 100) == 17 && memcmp(b + 10, "the end", 7) == 0 && attribute(hole, 2) <= 4);
+			vnode_put(hole);
+			CHECK(vault_works() == 0 && sealed_now().wrong == 0);
+		}
+		ALIVE();
+		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+		crash();
+	}
+	fprintf(stdout, "the power cut %u times, up to write %u: %u times there was a vault then (sealing %u, writing over %u, on %u, opening %u), %u times none",
+	    with + without, cut, with, states[1], states[2], states[3], states[4], without);
+	quiet = false;
+	code_entered = true;
+	CHECK(mount_it() == 0);
+	enter_code();
+	free(save);
+}
+
 /* ---- programs at random, and crashes ---- */
 
 #define FILES 24
@@ -2384,6 +2872,8 @@ went(int error, int d, int f)
 }
 
 static bool cloning;    /* clones share their blocks (round 176) */
+static bool sealing;    /* a vault, switched on and off, and files that change their class (round 179) */
+static uint64_t class_changes, class_refused;
 
 static void
 step(void)
@@ -2513,6 +3003,14 @@ step(void)
 
 		(void)snprintf(attr, sizeof(attr), "a%u", rnd(6));
 		(void)went(set_attribute(vp, attr, bytes, rnd(12000)), d, f);
+	} else if (sealing && what < (cloning ? 96 : 95)) {
+		/* (its bytes go to other blocks, or not: what was sure is sure) */
+		error = change_class(vp, rnd(2) ? PROTECTION_CLASS_C : none_class);
+		if (error != 0) {
+			CHECK(error == EBUSY || error == ENOSPC || error == EAGAIN);
+			class_refused++;
+		}
+		class_changes++;
 	} else if (what < 97) {
 		if ((error = fsync_it(vp)) != 0) {
 			DIE("fsync d%d/f%d: %d (%s), %llu free, %llu promised", d, f, error, VOLUME->rm_w.why ? VOLUME->rm_w.why : "",
@@ -2528,6 +3026,15 @@ step(void)
 	}
 	vnode_put(dvp);
 	others();
+	if (sealing && !power_gone && rnd(2)) {
+		(void)rw_vault_step(VOLUME);
+		if (rnd(200) == 0) {
+			const bool on = VOLUME->rm_vault.there && VOLUME->rm_vault.head.state != B2L_VAULT_OPENING;
+
+			apfs_rw_vault("/private/var", on ? "off" : "on", on ? "decrypt" : "encrypt", answer, sizeof(answer), paper);
+			CHECK(strncmp(answer, "vault: refused (28)", 19) == 0 || strncmp(answer, "vault: it is", 12) == 0 || strncmp(answer, "vault: the files are", 20) == 0);
+		}
+	}
 	for (vnode_t v = vnodes; v != NULL; v = v->next) {
 		if (v->mapped && rnd(60) == 0) {
 			unmap_file(v);
@@ -3058,8 +3565,17 @@ case_random(int rounds)
 {
 	uint64_t steps = 0;
 
+	if (sealing) {
+		code_set = code_entered = true;
+		apfs_rw_grave_ms = rnd(2);
+	}
 	for (int d = 0; d < DIRS; d++) {
-		vnode_put(directory(d));
+		vnode_t dvp = directory(d);
+
+		if (sealing && d % 2 != 0) {
+			set_class(dvp, PROTECTION_CLASS_C);
+		}
+		vnode_put(dvp);
 		for (int f = 0; f < FILES; f++) {
 			files[d][f] = (struct file){ .sure = true, .data = calloc(1, BIG) };
 		}
@@ -3108,8 +3624,34 @@ case_random(int rounds)
 		}
 		crash();
 		apfs_rw_share = !cloning || rnd(5) != 0;        /* (now and then the clones there are are taken apart) */
+		if (sealing) {
+			locked_start();
+		}
 		if (mount_it() != 0) {
 			DIE("it does not mount after a crash");
+		}
+		if (sealing) {
+			/* (until the code is entered: a protected file is shut, the others are what they were) */
+			for (int d = 0; d < DIRS; d++) {
+				for (int f = 0; f < FILES; f++) {
+					vnode_t dvp = directory(d), vp;
+					char name[8];
+
+					(void)snprintf(name, sizeof(name), "f%d", f);
+					if (lookup(dvp, name, 0, &vp) == 0) {
+						const bool shut = VOLUME->rm_vault.there && class_of(vp) == PROTECTION_CLASS_C;
+
+						CHECK(open_it(vp) == (shut ? EPERM : 0));
+						vnode_put(vp);
+						if (!shut && files[d][f].sure) {
+							compare(d, f, false);
+						}
+					}
+					vnode_put(dvp);
+				}
+			}
+			enter_code();
+			code_entered = true;
 		}
 		CHECK(apfs_rw_share || !apfs_fs_shares(&VOLUME->rm_v) || VOLUME->rm_broken == false);
 		if (cloning) {
@@ -3122,6 +3664,28 @@ case_random(int rounds)
 		}
 		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
 		all_sure();
+	}
+	if (sealing) {
+		for (vnode_t v = vnodes; v != NULL; v = v->next) {
+			if (v->mapped) {
+				unmap_file(v);
+			}
+		}
+		(void)unlink_name(root, "big");
+		CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+		if (!VOLUME->rm_vault.there) {
+			CHECK(vault("on", "encrypt", "it is on"));
+		}
+		(void)vault_works();
+		for (int d = 0; d < DIRS; d++) {
+			for (int f = 0; f < FILES; f++) {
+				compare(d, f, true);
+			}
+		}
+		rw_vault_status(VOLUME, answer, sizeof(answer));
+		CHECK(VOLUME->rm_vault.head.state != B2L_VAULT_ON || sealed_now().wrong == 0);
+		fprintf(stdout, "%llu classes changed (%llu refused), state %u at the end; ", (unsigned long long)class_changes, (unsigned long long)class_refused,
+		    VOLUME->rm_vault.head.state);
 	}
 	fprintf(stdout, "%llu steps, %d crashes; %llu writes, %llu truncations, %llu removals, %llu renames, %llu clones, %llu fsyncs, "
 	    "%llu refused for want of room; %llu stores; %llu blocks written\n", (unsigned long long)steps, rounds, (unsigned long long)counts[0],
@@ -3139,7 +3703,7 @@ main(int argc, char **argv)
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "mapped", case_mapped }, { "twins", case_twins }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
-		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
+		{ "classes", case_classes }, { "vault", case_vault }, { "cuts", case_cuts }, { "swap", case_swap }, { "marks", case_marks },
 		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep }, { "sums", case_sums },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;
@@ -3168,7 +3732,9 @@ main(int argc, char **argv)
 	CHECK((stable = malloc(disk_blocks * DB)) != NULL);
 	memcpy(stable, disk, disk_blocks * DB);
 	CHECK(mount_it() == 0);
-	if (strcmp(argv[4], "random") == 0 || (syncing = strcmp(argv[4], "synced") == 0) || (cloning = strcmp(argv[4], "cloned") == 0)) {
+	if (strcmp(argv[4], "random") == 0 || (syncing = strcmp(argv[4], "synced") == 0) || (cloning = strcmp(argv[4], "cloned") == 0) ||
+	    (sealing = strcmp(argv[4], "sealed") == 0)) {
+		cloning |= sealing && seed % 2 == 0;
 		syncing |= cloning && seed % 2 == 0;
 		if (cloning) {
 			share_on();

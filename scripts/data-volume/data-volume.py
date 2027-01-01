@@ -995,11 +995,19 @@ def main(a):
         if cmd == 'ls':
             for name, fid, _dt in sorted(v.dir_entries(found[0][0])):
                 i = v.inode(fid)
-                print('%o %d %d %d %s' % (i.mode, i.owner, i.group, i.size, name))
+                print('%o %d %d %d %s%s' % (i.mode, i.owner, i.group, i.size, name, ' (encrypted)' if v.encrypted and v.encrypted_blocks(i.private_id)[0] else ''))
         else:
-            for (fid, _dt), out in zip(found, a[1::2]):
+            shut = 0
+            for path, (fid, _dt), out in zip(paths, found, a[1::2]):
+                try:
+                    content = v.inode(fid).contents()
+                except m.Encrypted as e:
+                    print('%s: %s; nothing written to %s' % (path, e, out))
+                    shut += 1
+                    continue
                 with open(out, 'wb') as f:
-                    f.write(v.inode(fid).contents())
+                    f.write(content)
+            return 1 if shut else 0
     return 0
 
 

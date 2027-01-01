@@ -478,6 +478,9 @@ struct apfs_superblock {
  * file for its own, and would write over the other's and free it: this makes them refuse the volume (apfs_fs_shares).
  */
 #define APFS_INCOMPAT_B2L_SHARED                0x4000000000000000ULL
+/* ...and round 179's: blocks of files are sealed under the owner's unlock code (docs/vault.md); those whose extent says so here */
+#define APFS_INCOMPAT_B2L_SEALED                0x2000000000000000ULL
+#define APFS_CRYPTO_B2L                         0x42324c01ULL   /* (apfs_j_file_extent_val's crypto_id, on such a volume) */
 
 /* apfs_fs_flags */
 #define APFS_FS_UNENCRYPTED 0x00000001ULL

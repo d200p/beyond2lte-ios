@@ -117,10 +117,16 @@ DECMPFS_BLOCK_SIZE = 65536
 INCOMPAT_CASE_INSENSITIVE = 0x01
 INCOMPAT_NORMALIZATION_INSENSITIVE = 0x08
 INCOMPAT_SEALED_VOLUME = 0x20
+INCOMPAT_B2L_SEALED = 0x2000000000000000        # files sealed under the phone's unlock code (docs/vault.md)
+CRYPTO_B2L = 0x42324c01                         # ...those whose extents say so
 
 
 class ApfsError(Exception):
     pass
+
+
+class Encrypted(ApfsError):
+    """Bytes that only the phone can read, once its unlock code was entered: never given out as they are."""
 
 
 # ---------------------------------------------------------------- checksum
@@ -584,6 +590,11 @@ class Volume:
         return bool(self.incompat & INCOMPAT_SEALED_VOLUME)
 
     @property
+    def encrypted(self):
+        """Some of its files are sealed under the phone's unlock code (all the rest, names too, is as ever)"""
+        return bool(self.incompat & INCOMPAT_B2L_SEALED)
+
+    @property
     def omap(self):
         if self._omap is None:
             self._omap = Omap(self.c.blocks, self.omap_oid)
@@ -658,6 +669,16 @@ class Volume:
         out.sort()
         return out
 
+    def encrypted_blocks(self, stream_id):
+        """(blocks sealed under the phone's unlock code, blocks in the clear) of one data stream"""
+        n = [0, 0]
+        for _k, v in self.records(stream_id, TYPE_FILE_EXTENT):
+            len_and_flags, phys, crypto = struct.unpack_from("<QQQ", v, 0)
+            if phys != 0:
+                sealed = self.encrypted and crypto == CRYPTO_B2L
+                n[not sealed] += (len_and_flags & J_FILE_EXTENT_LEN_MASK) // self.c.block_size
+        return tuple(n)
+
     # -------- reading a data stream
 
     def read_stream(self, stream_id, size):
@@ -666,6 +687,8 @@ class Volume:
         block is zero, are holes and read as zeros -- that is how a sparse file is stored.
         """
         bs = self.c.block_size
+        if self.encrypted and self.encrypted_blocks(stream_id)[0]:
+            raise Encrypted("encrypted under the phone's unlock code: it can be read on the phone only (docs/vault.md)")
         out = bytearray(size)
         for logical, length, phys in self.extents(stream_id):
             if logical >= size:
@@ -977,7 +1000,7 @@ def cmd_info(path, want):
         print("         incompatible 0x%x%s%s  fs flags 0x%x"
               % (v.incompat,
                  " case-insensitive" if v.case_insensitive else "",
-                 " sealed" if v.sealed else "", v.fs_flags))
+                 (" sealed" if v.sealed else "") + (" files encrypted under the phone's unlock code" if v.encrypted else ""), v.fs_flags))
         print("         omap block %d  root tree oid %d  used %d blocks (%.2f GB)"
               % (v.omap_oid, v.root_tree_oid, v.alloc_count,
                  v.alloc_count * c.block_size / 1e9))
@@ -1030,6 +1053,8 @@ def _print_one(v, name, fid):
         cmp_ = " [decmpfs %d]" % struct.unpack_from("<I", h, 4)[0]
     if ino.is_sparse:
         cmp_ += " [sparse]"
+    if v.encrypted and v.encrypted_blocks(ino.private_id)[0]:
+        cmp_ += " [encrypted]"
     print("%s%s %4d:%-4d %12d  %-8d %s%s%s"
           % (kind, _modestr(ino.mode), ino.owner, ino.group, ino.size, fid, name,
              extra, cmp_))
@@ -1100,7 +1125,7 @@ def cmd_stat(path, where, want):
                                            for k, (f, d) in sorted(xs.items())))
     ex = v.extents(ino.private_id)
     if ex:
-        print("extents     %d:" % len(ex))
+        print("extents     %d%s:" % (len(ex), ", ENCRYPTED" if v.encrypted and v.encrypted_blocks(ino.private_id)[0] else ""))
         for logical, length, phys in ex[:16]:
             print("  logical %12d  len %9d  block %d%s"
                   % (logical, length, phys, "  (hole)" if phys == 0 else ""))

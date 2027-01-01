@@ -148,6 +148,8 @@ int apfs_w_alloc_run(struct apfs_w *w, uint64_t count, uint64_t *addr);
 int apfs_w_alloc_most(struct apfs_w *w, uint64_t want, uint64_t *addr, uint64_t *got);
 
 /* Blocks ADDR..ADDR+COUNT-1 freed: into the main free queue, back in the bitmaps from the next transaction on */
+/* Round 179: the first free run at or after FROM, MOST blocks at most; ENOENT: none */
+int apfs_w_alloc_next(struct apfs_w *w, uint64_t from, uint64_t most, uint64_t *addr, uint64_t *got);
 int apfs_w_free(struct apfs_w *w, uint64_t addr, uint64_t count);
 
 /*

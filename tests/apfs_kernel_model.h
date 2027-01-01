@@ -445,7 +445,7 @@ ARGS(listxattr, vnode_t a_vp; uio_t a_uio; size_t *a_size; int a_options;);
 ARGS(blktooff, vnode_t a_vp; daddr64_t a_lblkno; off_t *a_offset;);
 ARGS(offtoblk, vnode_t a_vp; off_t a_offset; daddr64_t *a_lblkno;);
 
-struct buf { bool write; uint64_t blkno; uint32_t count; void *data; int error; vnode_t file; };
+struct buf { bool write; uint64_t blkno; uint32_t count; void *data; int error; vnode_t file; uint64_t mark; };
 typedef struct buf *buf_t;
 ARGS(strategy, buf_t a_bp;);
 #define B_READ 1
@@ -469,7 +469,60 @@ ARGS(strategy, buf_t a_bp;);
 #define buf_setresid(b, n) ((void)(n))
 #define buf_biodone(b) ((void)0)
 #define buf_strategy(vp, ap) ((void)(vp), VNOP_STRATEGY((ap)->a_bp))
-#define VNOP_STRATEGY(b) ((b)->error = disk_io((b)->write, (b)->blkno * DB, (b)->data, (b)->count), 0)
+#define VNOP_STRATEGY(b) ((b)->error = disk_buf(b), 0)
+#define buf_attr(b) (b)
+#define bufattr_setcpoff(b, n) ((b)->mark = (n))
+
+/* Round 179: sealed blocks, as the disk's driver has them (b2l_ufs_disk.c): its own code, over this disk */
+#define LCK_RW_DECLARE(n, g) lck_rw_t n
+#define B2L_UFS_MAX_IO_BYTES 524288u
+#define LCK_SLEEP_DEFAULT 0
+#define THREAD_UNINT 0
+typedef void *event_t;
+#define lck_mtx_sleep(l, a, e, i) ((void)(e), model_sleep("a buffer of the disk's"))
+#define thread_wakeup_one(e) ((void)(e))
+static bool processor_has_aes = true;
+static bool dead_seal;                  /* (what a request asks for is lost on its way to the disk) */
+#define b2l_xts_here() processor_has_aes
+#include "b2l_ufs_seal.h"
+
+static int
+disk_seal_io(const void *view, uint64_t offset, size_t count, int write, void *data, size_t *done)
+{
+	const int error = disk_io(write != 0, offset, data, count);
+
+	(void)view;
+	*done = error == 0 ? count : 0;
+	return error;
+}
+
+static int
+disk_buf(buf_t b)
+{
+	size_t done = 0;
+	int error;
+
+	if (b->mark == 0) {
+		return disk_io(b->write, b->blkno * DB, b->data, b->count);
+	}
+	if (dead_seal) {
+		return disk_io(b->write, b->blkno * DB, b->data, b->count);
+	}
+	error = b2l_seal_request(disk_seal_io, NULL, b->mark, b->blkno * DB, b->count, b->write, b->data, &done);
+	return error == 0 && done != b->count ? EIO : error;
+}
+
+static void
+read_random(void *p, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		((uint8_t *)p)[i] = (uint8_t)rnd(256);
+	}
+}
+#define proc_selfname(s, n) ((void)snprintf((s), (size_t)(n), "a program"))
+#ifndef S_IFREG
+#define S_IFREG 0100000
+#endif
 #define DKIOCGETBLOCKSIZE 1
 #define DKIOCSYNCHRONIZE 2
 #define FREAD 1

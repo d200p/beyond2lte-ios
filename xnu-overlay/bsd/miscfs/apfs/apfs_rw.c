@@ -95,6 +95,8 @@
 #include <miscfs/apfs/apfs_rw.h>
 #include <miscfs/apfs/apfs_unpack.h>
 #include <pexpert/pexpert.h>    /* S10 port: boot-arg b2l_apfs_commit_ms */
+#include <sys/random.h>
+#include <dev/b2l_vault.h>
 #ifdef KERNEL
 #include <arm64/b2l_diag.h>     /* b2l_miss(): what is asked for and not done here */
 extern void thread_set_thread_name(thread_t, const char *);
@@ -134,6 +136,24 @@ static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may ha
 static LCK_GRP_DECLARE(apfs_rw_grp, "apfs-rw");
 
 struct apfs_rwnode;
+
+/* Round 179: files sealed under the owner's unlock code (docs/vault.md), and the thread that seals those from before */
+#define RW_VAULT_GRAVES 32u
+struct rw_vault {
+	bool                  there, seal, key;  /* as apfs_wvol has them, which a commit opens anew; written with the mount's lock held */
+	struct b2l_vault_head head;
+	struct {
+		uint64_t      id, since;
+	}                     grave[RW_VAULT_GRAVES];    /* orphans with the blocks that files have left: a read may be on its way there */
+	uint32_t              graves;
+	/* the thread's, and under rm_wake whether there is one, whether it is to go, and whether it was asked for */
+	bool                  runs, stop, ask;
+	uint32_t              users;                     /* who uses the mount and has neither a file of it nor the list's lock */
+	uint64_t              at, began, wiped;          /* where in the tree it is; since when, and of the free blocks */
+	uint32_t              found, left, rest;         /* of this pass: files not as they should be, and still not; how long it rested last */
+	uint64_t              files, blocks;             /* made so since the start */
+	int                   why;                       /* ...and what was in the way of the last it left */
+};
 
 struct apfs_rwmount {
 	mount_t              rm_mp;
@@ -197,6 +217,7 @@ struct apfs_rwmount {
 	}                    rm_hold[HOLD_SITES];
 	const char          *rm_hold_site;
 	uint64_t             rm_hold_t0;
+	struct rw_vault      rm_vault;
 	struct apfs_rwmount *rm_next;
 };
 
@@ -217,6 +238,9 @@ struct apfs_rwnode {
 	bool                 n_gone;            /* no inode any more */
 	bool                 n_late;            /* pages of it could not be written: a later fsync asks for all (S10 port) */
 	bool                 n_written;         /* bytes of it went to the device since it was last pushed (S10 port) */
+	bool                 n_shut;            /* round 179: compressed, and how is sealed: not known before the code is entered */
+	bool                 n_swap_sealed;     /* ...the kernel's swap file, sealed with a key of this start */
+	uint32_t             n_attrs;           /* ...how often an attribute of it was changed (under the lock) */
 	uint64_t             n_xid;             /* the last transaction that changed more of it than a write's time (round 157) */
 	/*
 	 * Where its blocks are, the last few runs VNOP_BLOCKMAP found (pblk 0: a hole), under rm_map_spin: the page
@@ -278,8 +302,9 @@ rw_us(uint64_t t0)
 
 /* ---- the device ---- */
 
+/* (SEAL: with which of the disk's keys, b2l_vault.h; 0: as it is) */
 static int
-rw_dev_io(struct apfs_rwmount *rm, bool write, uint64_t off, void *buf, size_t len)
+rw_dev_io(struct apfs_rwmount *rm, bool write, uint32_t seal, uint64_t off, void *buf, size_t len)
 {
 	uint8_t *p = buf;
 
@@ -299,6 +324,9 @@ rw_dev_io(struct apfs_rwmount *rm, bool write, uint64_t off, void *buf, size_t l
 		buf_setlblkno(bp, (daddr64_t)(off / rm->rm_devblock));
 		buf_setcount(bp, (uint32_t)n);
 		buf_setdataptr(bp, (uintptr_t)p);
+		if (seal != 0) {
+			bufattr_setcpoff(buf_attr(bp), B2L_SEAL_MARK ^ seal);
+		}
 		if (write) {
 			vnode_startwrite(rm->rm_devvp);     /* (what buf_biodone's vnode_writedone takes off) */
 		}
@@ -327,7 +355,7 @@ rw_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	struct apfs_rwmount *rm = ctx;
 	uint64_t t0 = mach_absolute_time();
-	int error = rw_dev_io(ctx, false, off, buf, len);
+	int error = rw_dev_io(ctx, false, 0, off, buf, len);
 
 	rm->rm_t_dread += rw_us(t0);
 	rm->rm_n_dread++;
@@ -339,12 +367,21 @@ rw_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 {
 	struct apfs_rwmount *rm = ctx;
 	uint64_t t0 = mach_absolute_time();
-	int error = rw_dev_io(ctx, true, off, __DECONST(void *, buf), len);
+	int error = rw_dev_io(ctx, true, 0, off, __DECONST(void *, buf), len);
 
 	rm->rm_t_dwrite += rw_us(t0);
 	rm->rm_n_dwrite++;
 	rm->rm_wrote += len;
 	return error;
+}
+
+/* Round 179: a file's sealed blocks (struct apfs_dev) */
+static int
+rw_dev_sealed(void *ctx, bool write, uint64_t off, void *buf, size_t len)
+{
+	struct apfs_rwmount *rm = ctx;
+
+	return rm->rm_vault.key ? rw_dev_io(rm, write, B2L_SEAL_FILES, off, buf, len) : EPERM;
 }
 
 static int
@@ -509,6 +546,20 @@ rw_changed(struct apfs_rwmount *rm, struct apfs_rwnode *node, int error, const c
 	return error;
 }
 
+/* The volume opened in its container, which has just been, or has closed a transaction (the lock held) */
+static int
+rw_volume_open(struct apfs_rwmount *rm)
+{
+	const int error = apfs_wvol_open(&rm->rm_w, (uint32_t)rm->rm_volume, &rm->rm_v);
+
+	if (error == 0) {
+		rm->rm_vault.there = rm->rm_v.vault;
+		rm->rm_v.seal = rm->rm_vault.seal;
+		rm->rm_v.key = rm->rm_vault.key;
+	}
+	return error;
+}
+
 static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_commit_for(struct apfs_rwmount *rm, bool push, const struct apfs_rwnode *node);
 static void rw_push_all(struct apfs_rwmount *rm, bool every);
@@ -664,7 +715,7 @@ rw_commit_for(struct apfs_rwmount *rm, bool push, const struct apfs_rwnode *node
 	if (error == 0) {
 		rm->rm_dirty = false;
 		apfs_wvol_close(&rm->rm_v);
-		if ((error = apfs_wvol_open(&rm->rm_w, (uint32_t)rm->rm_volume, &rm->rm_v)) != 0) {
+		if ((error = rw_volume_open(rm)) != 0) {
 			printf("apfs-rw: the volume does not open after a commit (%d)\n", error);
 		}
 	} else {
@@ -1144,6 +1195,7 @@ struct rw_packed {
 	uint32_t *at;                   /* where each piece begins, and its length */
 };
 #define RW_PACKED_BLK   (1ll << 60)
+#define RW_SEALED_BLK   (1ll << 59)     /* round 179: what VNOP_BLOCKMAP says of a block that is sealed (docs/vault.md) */
 #define RW_PACKED_MOST  (1ull << 20)    /* a file whole in the attribute is no longer than this */
 
 static void
@@ -1516,6 +1568,9 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 		rw_unlock_shared(rm);
 		if (error == 0) {
 			st.size = node->n_packed->size;
+		} else if (error == EPERM) {
+			node->n_shut = true;            /* (round 179: looked at again when it is opened, rw_late) */
+			error = 0;
 		} else if (os_atomic_inc(&rm->rm_n_bad_pieces, relaxed) <= 8) {
 			printf("apfs-rw: inode %llu says it is compressed, and how cannot be read (%d)\n", (unsigned long long)id, error);
 		}
@@ -1696,6 +1751,91 @@ rw_new_docid(struct apfs_rwmount *rm)
 	return vsb->apfs_next_doc_id++;
 }
 
+/*
+ * Round 179 (docs/vault.md): a file of a class that is protected, opened, made, cut or cloned: EPERM between the phone's start and the
+ * code, as on an iPhone, when such files are sealed. And while a code is awaited, sealed or not, who asks for one is noted: what
+ * would be refused is known before anything is sealed. Programs by name, in memory, until the code is entered and after.
+ */
+bool apfs_rw_early;
+static LCK_MTX_DECLARE(apfs_rw_early_lock, &apfs_rw_grp);
+static struct {
+	char     who[20];
+	uint32_t pclass, count;
+} apfs_rw_early_who[24];
+static uint32_t apfs_rw_early_more;     /* (those there was no room for) */
+
+static int
+rw_class_now(struct apfs_rwmount *rm, uint32_t pclass)
+{
+	if (apfs_rw_early) {
+		char who[sizeof(apfs_rw_early_who[0].who)] = "";
+		unsigned i = 0;
+
+		proc_selfname(who, (int)sizeof(who));
+		lck_mtx_lock(&apfs_rw_early_lock);
+		while (i < 24 && apfs_rw_early_who[i].count != 0 &&
+		    (apfs_rw_early_who[i].pclass != pclass || strcmp(apfs_rw_early_who[i].who, who) != 0)) {
+			i++;
+		}
+		if (i == 24) {
+			apfs_rw_early_more++;
+		} else {
+			strlcpy(apfs_rw_early_who[i].who, who, sizeof(who));
+			apfs_rw_early_who[i].pclass = pclass;
+			apfs_rw_early_who[i].count++;
+		}
+		lck_mtx_unlock(&apfs_rw_early_lock);
+	}
+	return rm->rm_vault.there && !rm->rm_vault.key ? EPERM : 0;
+}
+
+/* The same for a file there is (no lock held) */
+static int
+rw_shut(struct apfs_rwnode *node)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	bool protects;
+
+	if (node->n_type != VREG || !(apfs_rw_early || (rm->rm_vault.there && !rm->rm_vault.key))) {
+		return 0;
+	}
+	rw_lock_shared(rm);
+	protects = apfs_fs_stat(&rm->rm_v, node->n_id, &st) == 0 && apfs_fs_protects(st.pclass, st.name);
+	rw_unlock_shared(rm);
+	return protects ? rw_class_now(rm, st.pclass) : 0;
+}
+
+/* A compressed file met before the code was entered: how it is kept, now that it can be read (no lock held) */
+static int
+rw_late(vnode_t vp)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct rw_packed *pk = NULL;
+	int error = 0;
+
+	if (!node->n_shut) {
+		return 0;
+	}
+	if (!rm->rm_vault.key) {
+		return EPERM;
+	}
+	lck_rw_lock_exclusive(&node->n_size);
+	if (node->n_shut) {
+		rw_lock_shared(rm);
+		error = packed_get(rm, node->n_id, &pk);
+		rw_unlock_shared(rm);
+		if (error == 0) {
+			node->n_packed = pk;
+			node->n_shut = false;
+			(void)ubc_setsize(vp, (off_t)pk->size);
+		}
+	}
+	lck_rw_unlock_exclusive(&node->n_size);
+	return error;
+}
+
 static int
 rw_make(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_attr *vap, enum vtype type, const char *target)
 {
@@ -1718,6 +1858,10 @@ rw_make(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_attr 
 	}
 	rw_begin(rm);
 	mask = rw_attr_from(vap, type, pst.pclass, &a);
+	if (type == VREG && apfs_fs_protects(a.pclass, cnp->cn_nameptr) && (error = rw_class_now(rm, a.pclass)) != 0) {
+		rw_unlock(rm);
+		return error;
+	}
 	if ((mask & APFS_SET_FLAGS) && (a.bsd_flags & UF_TRACKED)) {
 		a.docid = rw_new_docid(rm);
 		mask |= APFS_SET_DOCID;
@@ -2073,6 +2217,9 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 	if (cnp->cn_namelen > 255) {
 		return ENAMETOOLONG;
 	}
+	if ((error = rw_shut(src)) != 0 || (error = src->n_shut ? rw_late(svp) : 0) != 0) {
+		return error;
+	}
 	if (src->n_type == VREG) {
 		rw_clone_hold(svp);
 	}
@@ -2334,9 +2481,11 @@ apfs_rw_clonefile(struct vnop_clonefile_args *ap)
 /* ---- attributes ---- */
 
 static int
-apfs_rw_open(__unused struct vnop_open_args *ap)
+apfs_rw_open(struct vnop_open_args *ap)
 {
-	return 0;
+	const int error = rw_shut(NODE(ap->a_vp));
+
+	return error != 0 ? error : rw_late(ap->a_vp);
 }
 
 static int
@@ -2373,6 +2522,9 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	uint64_t size, alloc;
 	int error;
 
+	if (rm->rm_vault.key) {
+		(void)rw_late(vp);              /* (its length) */
+	}
 	rw_lock_shared(rm);
 	error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
 	rw_unlock_shared(rm);
@@ -2475,6 +2627,8 @@ static int rw_give(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t l
  * they are told to come back. With this neither the page-out nor the page-in asks the trees anything. What the blocks
  * held before is still in them, which is why only the kernel gets it. No lock held; the file's length is (n_size).
  */
+static bool apfs_rw_swap_sealed;        /* round 179: since this start the swap is, with a key nobody will know after it */
+
 static int
 rw_fix(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
 {
@@ -2511,6 +2665,7 @@ rw_fix(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
 		if (error == 0 && (p == 0 || got == 0)) {
 			error = EIO;
 		}
+		p &= ~APFS_FS_SEALED;           /* (it has a key of its own) */
 		if (error == 0) {
 			if (count != 0 && runs[count - 1].pblk + runs[count - 1].len == p) {
 				runs[count - 1].len += got;
@@ -2522,6 +2677,7 @@ rw_fix(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
 	}
 	rw_unlock(rm);
 	if (error == 0) {
+		node->n_swap_sealed = apfs_rw_swap_sealed;      /* (before a page of it goes anywhere) */
 		map_fix(rm, node, runs, count);
 		printf("apfs-rw: %llu MiB set aside in %u pieces for the kernel's memory\n", blocks >> 8, count);
 	} else if (runs != NULL) {
@@ -2529,6 +2685,8 @@ rw_fix(struct apfs_rwmount *rm, struct apfs_rwnode *node, uint64_t blocks)
 	}
 	return error;
 }
+
+static int rw_class_change(vnode_t vp, uint32_t pclass);
 
 static int
 apfs_rw_setattr(struct vnop_setattr_args *ap)
@@ -2551,6 +2709,9 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		}
 		if (node->n_type != VREG) {
 			return EINVAL;
+		}
+		if ((error = rw_shut(node)) != 0 || (error = rw_late(vp)) != 0) {
+			return error;
 		}
 		/*
 		 * S10 port: first whether it can be done at all: the pages past the new end were thrown away before that was
@@ -2639,6 +2800,9 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		VATTR_SET_SUPPORTED(vap, va_flags);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+		if (rm->rm_vault.there && (error = rw_class_change(vp, vap->va_dataprotect_class)) != 0) {
+			return error;
+		}
 		a.pclass = vap->va_dataprotect_class;
 		mask |= APFS_SET_PCLASS;
 		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
@@ -3050,7 +3214,10 @@ apfs_rw_blockmap(struct vnop_blockmap_args *ap)
 	if ((error = rw_map(rm, node, lblk, want, (ap->a_flags & VNODE_WRITE) != 0, &p, &run)) != 0) {
 		return error;
 	}
-	*ap->a_bpn = p == 0 ? (daddr64_t)-1 : (daddr64_t)(p * (bs / rm->rm_devblock) + in / rm->rm_devblock);
+	*ap->a_bpn = p == 0 ? (daddr64_t)-1 : (daddr64_t)((p & ~APFS_FS_SEALED) * (bs / rm->rm_devblock) + in / rm->rm_devblock);
+	if (p & APFS_FS_SEALED) {
+		*ap->a_bpn |= RW_SEALED_BLK;    /* (round 179: for VNOP_STRATEGY) */
+	}
 	if (ap->a_run != NULL) {
 		*ap->a_run = (size_t)MIN((uint64_t)ap->a_size, run * bs - in);
 	}
@@ -3085,6 +3252,13 @@ apfs_rw_strategy(struct vnop_strategy_args *ap)
 	}
 	if (!(buf_flags(ap->a_bp) & B_READ)) {
 		node->n_written = true;
+	}
+	if (buf_blkno(ap->a_bp) != -1 && (buf_blkno(ap->a_bp) & RW_SEALED_BLK)) {
+		/* (and not to buf_strategy with the same number twice, which has it look for the block again: never so of the cluster layer's) */
+		buf_setblkno(ap->a_bp, buf_blkno(ap->a_bp) & ~RW_SEALED_BLK);
+		bufattr_setcpoff(buf_attr(ap->a_bp), B2L_SEAL_MARK ^ B2L_SEAL_FILES);
+	} else if (node->n_swap_sealed && node->n_fixed != NULL) {
+		bufattr_setcpoff(buf_attr(ap->a_bp), B2L_SEAL_MARK ^ B2L_SEAL_SWAP);
 	}
 	error = buf_strategy(node->n_mount->rm_devvp, ap);
 
@@ -4108,6 +4282,7 @@ rw_fork_put(struct apfs_rwmount *rm, struct apfs_rwnode *node, struct uio *uio, 
 		}
 		if (error == 0) {
 			rw_begin(rm);
+			node->n_attrs++;
 			error = rw_changed(rm, node, apfs_fs_xattr_write(&rm->rm_v, node->n_id, APFS_RSRC_FORK_XATTR_NAME, off, part, n, xflags),
 			    "writing a resource fork");
 		}
@@ -4201,6 +4376,7 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 	rw_lock(rm);
 	if ((error = rw_may_change(rm, size / 4096 + 1)) == 0 && (error = node->n_gone ? ENOENT : 0) == 0) {
 		rw_begin(rm);
+		node->n_attrs++;
 		error = rw_changed(rm, node, apfs_fs_setxattr(&rm->rm_v, node->n_id, ap->a_name, data, (uint32_t)size, xflags),
 		    "setting an attribute");
 	}
@@ -4228,6 +4404,7 @@ apfs_rw_removexattr(struct vnop_removexattr_args *ap)
 	rw_lock(rm);
 	if ((error = rw_may_change_with(rm, APFS_RW_RESERVE_FREE, 0)) == 0) {
 		rw_begin(rm);
+		node->n_attrs++;
 		error = rw_changed(rm, node, apfs_fs_removexattr(&rm->rm_v, node->n_id, ap->a_name), "removing an attribute");
 	}
 	rw_unlock(rm);
@@ -4473,6 +4650,806 @@ apfs_rw_clones(const char *path, int on, uint64_t sum[6])
 	return is;
 }
 
+/* ---- files sealed under the owner's unlock code (round 179, docs/vault.md) ---- */
+
+/*
+ * Nothing of this changes a byte on the volume until the owner says so at the cable's console ("vault on"), with a code set: the
+ * volume says then that it has sealed blocks, new files of a protected class are sealed as they are written, and a thread seals
+ * those there are, one after the other.
+ *
+ * A file is sealed, or opened again, whole: its bytes are copied into an orphan, which gets new blocks of the other kind, and
+ * then the two change places in one transaction. Until that is on the device the file is what it was, after it is what it is to
+ * be, and whatever a crash leaves is an orphan, which the next mount purges. The blocks it had stay the orphan's for
+ * half a minute: who looked up where a byte is before the change reads the same byte there.
+ */
+#define RW_VAULT_LOOK   2000u           /* records of the tree looked through with the lock held */
+#define RW_VAULT_STEP   512u            /* blocks copied in one: 2 MB */
+#define RW_VAULT_WIPE   4096u           /* free blocks written over in one: 16 MB, */
+#define RW_VAULT_RUNS   64u             /* or so many runs of them */
+#define RW_VAULT_IO     256u            /* blocks a write */
+#define RW_VAULT_KEEP   (64u << 8)      /* 64 MB that stay free whatever is copied */
+static uint32_t apfs_rw_vault_on = 1;   /* boot-arg b2l_vault; 0: it is not switched on, and the thread rests. What is sealed is read as ever */
+static uint32_t apfs_rw_grave_ms = 30000;
+
+/* ORPHAN has the blocks a file has left: to be purged when nobody can be reading them any more (the lock held; there is room) */
+static void
+rw_bury(struct apfs_rwmount *rm, uint64_t orphan)
+{
+	rm->rm_vault.grave[rm->rm_vault.graves].id = orphan;
+	rm->rm_vault.grave[rm->rm_vault.graves++].since = mach_absolute_time();
+}
+
+static bool
+rw_buried(const struct apfs_rwmount *rm, uint64_t id)
+{
+	uint32_t i = 0;
+
+	while (i < rm->rm_vault.graves && rm->rm_vault.grave[i].id != id) {
+		i++;
+	}
+	return i < rm->rm_vault.graves;
+}
+
+/* Those old enough purged (no lock held); how many are left. The thread's, and who sealed a file when it is full */
+static uint32_t
+rw_graves(struct apfs_rwmount *rm)
+{
+	uint32_t left;
+
+	rw_lock(rm);
+	while (rm->rm_vault.graves != 0 && !rm->rm_broken && rw_us(rm->rm_vault.grave[0].since) >= (uint64_t)apfs_rw_grave_ms * 1000) {
+		const uint64_t id = rm->rm_vault.grave[0].id;
+
+		rm->rm_vault.graves--;
+		memmove(&rm->rm_vault.grave[0], &rm->rm_vault.grave[1], rm->rm_vault.graves * sizeof(rm->rm_vault.grave[0]));
+		if (rw_purge_id(rm, id) != 0) {
+			printf("apfs-rw: vault: orphan %llu stays until the next mount (%s)\n", (unsigned long long)id,
+			    rm->rm_w.why != NULL ? rm->rm_w.why : "");
+		}
+	}
+	left = rm->rm_vault.graves;
+	rw_unlock(rm);
+	return left;
+}
+
+/*
+ * The file VP as one of class PCLASS is to be, sealed or not, and that class with SET (an iocount is the caller's, no lock held). EBUSY: a
+ * program has it mapped to write, and a page of it may go out at any moment; EAGAIN: it was changed meanwhile, or too many others
+ * were just done; ENOSPC. Then it is as it was.
+ */
+static int
+rw_reseal(vnode_t vp, uint32_t pclass, bool set)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_attr a = { .mode = S_IFREG | 0600, .pclass = pclass };
+	const char *site = "rw_reseal";
+	uint64_t orphan = 0, at = 0, xblocks = 0, blocks = 0, xat = 0;
+	struct apfs_fs_inode st;
+	uint32_t attrs = 0, which = 0;
+	bool made = false;
+	int error = 0;
+
+	if (rw_graves(rm) == RW_VAULT_GRAVES) {
+		return EAGAIN;
+	}
+	/* (as for a clone: nobody writes it, cuts it or maps it meanwhile, and what was written is on the device) */
+	lck_rw_lock_exclusive(&node->n_size);
+	if (node->n_mapped || node->n_fixed != NULL) {
+		error = EBUSY;
+	} else if (ubc_getsize(vp) != 0 && node->n_packed == NULL) {
+		error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+		(void)vnode_waitforwrites(vp, 0, 0, 0, "apfs-rw-reseal");
+	}
+	rw_lock_at(rm, site);
+	if (error == 0 && (error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st)) == 0 &&
+	    (error = apfs_fs_xattr_blocks(&rm->rm_v, node->n_id, &xblocks)) == 0) {
+		blocks = (st.alloced - st.sparse) / 4096 + xblocks;
+		error = apfs_w_space(&rm->rm_w) < blocks + MIN((uint64_t)RW_VAULT_KEEP, rm->rm_w.block_count / 16) ? ENOSPC : rw_may_change(rm, blocks);
+		attrs = node->n_attrs;
+	}
+	if (error == 0) {
+		rw_begin(rm);
+		error = rw_changed(rm, NULL, apfs_fs_make_orphan(&rm->rm_v, APFS_SET_PCLASS, &a, &orphan), "sealing a file");
+		made = error == 0;
+	}
+	while (error == 0 && (at != UINT64_MAX || which != UINT32_MAX)) {
+		if ((error = rw_may_change(rm, RW_VAULT_STEP)) == 0) {
+			rw_begin(rm);
+			error = rw_changed(rm, NULL, at != UINT64_MAX ? apfs_fs_copy_data(&rm->rm_v, node->n_id, orphan, &at, RW_VAULT_STEP) :
+			    apfs_fs_copy_long(&rm->rm_v, node->n_id, orphan, &which, &xat, RW_VAULT_STEP * 4096), "sealing a file");
+		}
+		rw_unlock(rm);
+		mutex_pause(2);                 /* (who waits for the lock gets it before we do) */
+		rw_lock_at(rm, site);
+	}
+	if (error == 0 && (error = rw_may_change(rm, 0)) == 0) {
+		if (node->n_gone) {
+			error = ENOENT;
+		} else if (node->n_attrs != attrs || rm->rm_vault.graves == RW_VAULT_GRAVES) {
+			error = EAGAIN;
+		}
+	}
+	if (error == 0) {
+		rw_begin(rm);
+		if ((error = apfs_fs_swap_data(&rm->rm_v, node->n_id, orphan)) == 0 && set) {
+			error = apfs_fs_setattr(&rm->rm_v, node->n_id, APFS_SET_PCLASS, &a);
+		}
+		error = rw_changed(rm, node, error, "sealing a file");
+		map_drop(rm, node);
+	}
+	if (error == 0) {
+		rw_bury(rm, orphan);
+		rm->rm_vault.files++;
+		rm->rm_vault.blocks += blocks;
+	} else if (made && !rm->rm_broken) {
+		(void)rw_purge_id(rm, orphan);
+	}
+	rw_unlock(rm);
+	lck_rw_unlock_exclusive(&node->n_size);
+	return error;
+}
+
+/* The head with STATE, and with what H has if there is one, on the device when this answers 0. STATE NONE: the volume is as it was before it had one */
+static int
+rw_vault_write(struct apfs_rwmount *rm, uint32_t state, const struct b2l_vault_head *h)
+{
+	struct b2l_vault_head next;
+	int error;
+
+	rw_lock(rm);
+	next = h != NULL ? *h : rm->rm_vault.head;
+	next.number = rm->rm_vault.head.number;
+	next.state = state;
+	b2l_vault_close(&next);
+	if ((error = rw_may_change(rm, 0)) == 0) {
+		rw_begin(rm);
+		if ((error = apfs_fs_set_vault_head(&rm->rm_v, state != B2L_VAULT_NONE ? (const uint8_t *)&next : NULL)) == 0) {
+			apfs_fs_set_vault(&rm->rm_v, state != B2L_VAULT_NONE);
+		}
+		if ((error = rw_changed(rm, NULL, error, "the vault's head")) == 0) {
+			rm->rm_vault.there = state != B2L_VAULT_NONE;
+			if (state != B2L_VAULT_NONE) {
+				rm->rm_vault.head = next;
+			} else {
+				b2l_wipe(&rm->rm_vault.head, sizeof(rm->rm_vault.head));
+			}
+		}
+	}
+	rw_unlock(rm);
+	return error != 0 ? error : rw_commit(rm, false);
+}
+
+/* From now on: are new files sealed, and is the key here? */
+static void
+rw_vault_says(struct apfs_rwmount *rm, bool seal, bool key)
+{
+	rw_lock(rm);
+	rm->rm_vault.seal = rm->rm_v.seal = seal;
+	rm->rm_vault.key = rm->rm_v.key = key;
+	rw_unlock(rm);
+}
+
+/* Free blocks written over, from where it was on; how long to rest (ms), 0: all were */
+static uint32_t
+rw_vault_wipe(struct apfs_rwmount *rm)
+{
+	struct apfs_fs_attr a = { .mode = S_IFREG | 0600, .pclass = APFS_RW_NO_CLASS };
+	struct { uint64_t p, n; } *run = kalloc_data(RW_VAULT_RUNS * sizeof(*run), Z_WAITOK | Z_ZERO);
+	uint8_t *zero = kalloc_data(RW_VAULT_IO * 4096, Z_WAITOK | Z_ZERO);
+	uint32_t runs = 0;
+	uint64_t orphan = 0, most = RW_VAULT_WIPE;
+	int error = run == NULL || zero == NULL ? ENOMEM : 0, end = 0;
+
+	rw_lock(rm);
+	if (error == 0 && (error = rw_may_change(rm, 2 * RW_VAULT_WIPE)) == 0) {
+		rw_begin(rm);
+		error = rw_changed(rm, NULL, apfs_fs_make_orphan(&rm->rm_v, APFS_SET_PCLASS, &a, &orphan), "writing over free blocks");
+	}
+	while (error == 0 && end == 0 && most != 0 && runs < RW_VAULT_RUNS) {
+		rw_begin(rm);
+		end = apfs_fs_take_free(&rm->rm_v, orphan, &rm->rm_vault.at, most, &run[runs].p, &run[runs].n);
+		if (end != ENOENT) {
+			error = rw_changed(rm, NULL, end, "writing over free blocks");
+			most -= error == 0 ? run[runs++].n : 0;
+		}
+	}
+	rw_unlock(rm);
+	for (uint32_t i = 0; i < runs && error == 0; i++) {
+		for (uint64_t b = 0; b < run[i].n && error == 0; b += RW_VAULT_IO) {
+			error = rw_dev_write(rm, (run[i].p + b) * 4096, zero, (size_t)MIN(run[i].n - b, (uint64_t)RW_VAULT_IO) * 4096);
+		}
+		rm->rm_vault.wiped += run[i].n;
+	}
+	rw_lock(rm);
+	if (orphan != 0 && !rm->rm_broken) {
+		(void)rw_purge_id(rm, orphan);
+	}
+	rw_unlock(rm);
+	if (zero != NULL) {
+		kfree_data(zero, RW_VAULT_IO * 4096);
+	}
+	if (run != NULL) {
+		kfree_data(run, RW_VAULT_RUNS * sizeof(*run));
+	}
+	return error != 0 ? 60000 : end == ENOENT ? 0 : 10;
+}
+
+/* A pass has found every file as it should be: what comes then; how long to rest (ms), 0: nothing is left to do */
+static uint32_t
+rw_vault_next(struct apfs_rwmount *rm)
+{
+	struct rw_vault *va = &rm->rm_vault;
+	const uint32_t state = va->head.state;
+	uint64_t sealed = 0;
+	int error = 0;
+
+	if (state == B2L_VAULT_OPENING) {
+		rw_lock(rm);
+		error = apfs_fs_seal_count(&rm->rm_v, &sealed);
+		rw_unlock(rm);
+		if (error == 0 && sealed == 0 && (error = rw_vault_write(rm, B2L_VAULT_NONE, NULL)) == 0) {
+			rw_vault_says(rm, false, false);
+			(void)b2l_ufs_seal_key(B2L_SEAL_FILES, NULL);
+		}
+		printf("apfs-rw: vault: %s: %llu files opened (%llu MB) in %llu s, %llu blocks still sealed (%d)\n",
+		    error == 0 && sealed == 0 ? "off, every file is in the clear" : "not off yet", (unsigned long long)va->files,
+		    (unsigned long long)va->blocks >> 8, (unsigned long long)rw_us(va->began) / USEC_PER_SEC, (unsigned long long)sealed, error);
+		return error == 0 && sealed == 0 ? 0 : 600000;
+	}
+	/* (the blocks the files have left are free once the transactions that say so are out: before they are written over) */
+	for (int i = 0; i < 16 && error == 0 && rm->rm_w.fq[APFS_SFQ_MAIN].count != 0; i++) {
+		rw_lock(rm);
+		rw_mark_dirty(rm);
+		rw_unlock(rm);
+		error = rw_commit(rm, false);
+	}
+	if (error == 0) {
+		error = rw_vault_write(rm, B2L_VAULT_WIPING, NULL);
+	}
+	printf("apfs-rw: vault: every file of a protected class is sealed: %llu (%llu MB) in %llu s; now the free blocks are written over (%d)\n",
+	    (unsigned long long)va->files, (unsigned long long)va->blocks >> 8, (unsigned long long)rw_us(va->began) / USEC_PER_SEC, error);
+	va->at = 0;
+	return error == 0 ? 10 : 600000;
+}
+
+/* One step of the vault's thread; how long it rests then (ms), 0: there is nothing left to do */
+static uint32_t
+rw_vault_step(struct apfs_rwmount *rm)
+{
+	struct rw_vault *va = &rm->rm_vault;
+	const uint32_t graves = rw_graves(rm);
+	struct apfs_fs_sealed sum;
+	int error;
+
+	if (!va->there || !va->key || rm->rm_broken || apfs_rw_vault_on == 0) {
+		return graves != 0 && !rm->rm_broken ? 1000 : 0;
+	}
+	if (va->head.state == B2L_VAULT_ON) {
+		return graves != 0 ? 1000 : 0;
+	}
+	if (va->head.state == B2L_VAULT_WIPING) {
+		const uint32_t rest = rw_vault_wipe(rm);
+
+		if (rest != 0) {
+			return rest;
+		}
+		error = rw_vault_write(rm, B2L_VAULT_ON, NULL);
+		printf("apfs-rw: vault: on: %llu MB of free blocks written over, %llu s since it began (%d)\n", (unsigned long long)va->wiped >> 8,
+		    (unsigned long long)rw_us(va->began) / USEC_PER_SEC, error);
+		return error == 0 ? 0 : 600000;
+	}
+	bzero(&sum, sizeof(sum));
+	rw_lock_shared(rm);
+	error = apfs_fs_sealed(&rm->rm_v, &va->at, RW_VAULT_LOOK, true, &sum);
+	rw_unlock_shared(rm);
+	if (error != 0) {
+		printf("apfs-rw: vault: the files cannot be looked through (%d, %s)\n", error, rm->rm_w.why != NULL ? rm->rm_w.why : "");
+		va->at = 0;
+		return 600000;
+	}
+	if (sum.next != 0 && !rw_buried(rm, sum.next)) {
+		struct apfs_fs_inode st;
+		vnode_t vp;
+
+		va->found++;
+		if ((error = rw_vget(rm, sum.next, NULLVP, NULL, &vp)) == 0) {
+			rw_lock_shared(rm);
+			error = apfs_fs_stat(&rm->rm_v, sum.next, &st);
+			rw_unlock_shared(rm);
+			if (error == 0) {
+				error = rw_reseal(vp, st.pclass, false);
+			}
+			(void)vnode_put(vp);
+		}
+		if (error != 0 && error != ENOENT) {
+			va->left++;
+			va->why = error;
+		}
+	}
+	if (va->at != 0) {
+		return 10;
+	}
+	/* the end of the tree: again, until there was none to find; later, when some were in use */
+	if (va->left != 0) {
+		va->rest = MIN(va->rest * 2 + 60000, 3600000u);
+		printf("apfs-rw: vault: %llu files done (%llu MB), %u could not be for now (%d); again in %u s\n", (unsigned long long)va->files,
+		    (unsigned long long)va->blocks >> 8, va->left, va->why, va->rest / 1000);
+		va->found = va->left = 0;
+		return va->rest;
+	}
+	if (va->found != 0 || graves != 0) {
+		va->found = 0;
+		return graves != 0 ? 1000 : 10;
+	}
+	return rw_vault_next(rm);
+}
+
+static void
+rw_vault_thread(void *arg, __unused wait_result_t wr)
+{
+	struct apfs_rwmount *rm = arg;
+	struct rw_vault *va = &rm->rm_vault;
+
+	lck_mtx_lock(&rm->rm_wake);
+	while (!va->stop) {
+		struct timespec ts;
+		uint32_t ms;
+
+		va->ask = false;
+		lck_mtx_unlock(&rm->rm_wake);
+		ms = rw_vault_step(rm);
+		lck_mtx_lock(&rm->rm_wake);
+		if (va->ask || va->stop) {
+			continue;
+		}
+		if (ms == 0) {
+			break;
+		}
+		ts.tv_sec = ms / 1000;
+		ts.tv_nsec = (long)(ms % 1000) * (long)NSEC_PER_MSEC;
+		(void)msleep(&va->ask, &rm->rm_wake, PRIBIO, "apfs-rw-vault", &ts);
+	}
+	va->runs = false;
+	wakeup(&va->runs);
+	lck_mtx_unlock(&rm->rm_wake);
+}
+
+/* There is something for the thread to do */
+static void
+rw_vault_ask(struct apfs_rwmount *rm)
+{
+	struct rw_vault *va = &rm->rm_vault;
+	bool make;
+	thread_t th;
+
+	lck_mtx_lock(&rm->rm_wake);
+	va->ask = true;
+	wakeup(&va->ask);
+	make = !va->runs && !va->stop;
+	if (make) {
+		va->runs = true;
+		va->at = va->rest = va->found = va->left = 0;
+		va->began = mach_absolute_time();
+	}
+	lck_mtx_unlock(&rm->rm_wake);
+	if (make) {
+		if (kernel_thread_start(rw_vault_thread, rm, &th) == KERN_SUCCESS) {
+			thread_set_thread_name(th, "b2l apfs vault");
+			thread_deallocate(th);
+		} else {
+			va->runs = false;
+		}
+	}
+}
+
+/* ...and it is to end, before the volume goes (no lock held) */
+static void
+rw_vault_stop(struct apfs_rwmount *rm)
+{
+	lck_mtx_lock(&rm->rm_wake);
+	rm->rm_vault.stop = true;
+	wakeup(&rm->rm_vault.ask);
+	while (rm->rm_vault.runs || rm->rm_vault.users != 0) {
+		msleep(&rm->rm_vault.runs, &rm->rm_wake, PRIBIO, "apfs-rw-vault-stop", NULL);
+	}
+	lck_mtx_unlock(&rm->rm_wake);
+}
+
+/*
+ * VP's class is to be PCLASS, on a volume with sealed files: its bytes are made so first, and the two said in one transaction. One
+ * that is to be protected and cannot be sealed now gets its class, and the thread comes for it; one that is to be open before the
+ * code is entered and cannot be made so is refused.
+ */
+static int
+rw_class_change(vnode_t vp, uint32_t pclass)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	bool is, will;
+	int error;
+
+	if (node->n_type != VREG) {
+		return 0;
+	}
+	rw_lock_shared(rm);
+	error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+	rw_unlock_shared(rm);
+	if (error != 0) {
+		return error;
+	}
+	is = apfs_fs_protects(st.pclass, st.name);
+	will = apfs_fs_protects(pclass, st.name);
+	if (is == will || (will && !rm->rm_vault.seal)) {
+		return 0;                       /* (being switched off: what is sealed of a file that is to be open is opened now all the same) */
+	}
+	if (!rm->rm_vault.key) {
+		return rw_class_now(rm, is ? st.pclass : pclass);
+	}
+	if ((error = rw_reseal(vp, pclass, true)) == 0) {
+		rw_vault_ask(rm);               /* (for the blocks it has left) */
+		return 0;
+	}
+	if (!will) {
+		return error;
+	}
+	printf("apfs-rw: vault: inode %llu is to be protected and cannot be sealed now (%d): later\n", (unsigned long long)node->n_id, error);
+	if (rm->rm_vault.head.state != B2L_VAULT_SEALING && (error = rw_vault_write(rm, B2L_VAULT_SEALING, NULL)) != 0) {
+		return error;
+	}
+	rw_vault_ask(rm);
+	return 0;
+}
+
+/* The key from the vault's number, and the disk told of it; the number is the caller's to wipe */
+static int
+rw_vault_key(struct apfs_rwmount *rm, const uint8_t master[32])
+{
+	uint8_t keys[64];
+	bool good;
+
+	b2l_vault_file_keys(master, keys);
+	good = b2l_ufs_seal_key(B2L_SEAL_FILES, keys);
+	b2l_wipe(keys, sizeof(keys));
+	if (good) {
+		rw_vault_says(rm, rm->rm_vault.head.state != B2L_VAULT_OPENING, true);
+	}
+	return good ? 0 : ENOTSUP;
+}
+
+/* The vault of RM opened, by the key store (PAPER NULL) or by the number on paper; then what was begun goes on */
+static int
+rw_vault_open(struct apfs_rwmount *rm, const uint8_t *paper)
+{
+	struct b2l_vault_head h;
+	uint8_t master[32];
+	int error;
+
+	rw_lock_shared(rm);
+	h = rm->rm_vault.head;
+	rw_unlock_shared(rm);
+	if (h.state == B2L_VAULT_NONE) {
+		return EIO;
+	}
+	error = paper == NULL ? b2l_code_vault(false, master, h.code) : b2l_vault_from_paper(&h, paper, master) ? 0 : EACCES;
+	if (error == 0 && (error = rw_vault_key(rm, master)) == 0) {
+		/* (by paper: the key store's own key is another than it was. From the next unlock on it is the code's again) */
+		if (paper != NULL && b2l_code_vault(true, master, h.code) == 0) {
+			(void)rw_vault_write(rm, h.state, &h);
+		}
+		if (h.state != B2L_VAULT_ON) {
+			rw_vault_ask(rm);
+		}
+	}
+	b2l_wipe(master, sizeof(master));
+	return error;
+}
+
+/*
+ * The mount with sealed files (PATH NULL), or the one at PATH, which stays until rw_vault_drop: the list's lock is what every
+ * question to a mount begins with, and is not held while a tree is walked or a key is opened.
+ */
+static struct apfs_rwmount *
+rw_vault_hold(const char *path)
+{
+	struct apfs_rwmount *rm;
+
+	lck_mtx_lock(&apfs_rw_list_lock);
+	rm = apfs_rw_mounts;
+	while (rm != NULL && (path != NULL ? strcmp(vfs_statfs(rm->rm_mp)->f_mntonname, path) != 0 : !rm->rm_vault.there)) {
+		rm = rm->rm_next;
+	}
+	if (rm != NULL) {
+		lck_mtx_lock(&rm->rm_wake);
+		rm->rm_vault.users++;
+		lck_mtx_unlock(&rm->rm_wake);
+	}
+	lck_mtx_unlock(&apfs_rw_list_lock);
+	return rm;
+}
+
+static void
+rw_vault_drop(struct apfs_rwmount *rm)
+{
+	if (rm != NULL) {
+		lck_mtx_lock(&rm->rm_wake);
+		rm->rm_vault.users--;
+		wakeup(&rm->rm_vault.runs);
+		lck_mtx_unlock(&rm->rm_wake);
+	}
+}
+
+/* (from the key store, before it tells anybody that the phone is unlocked) */
+void
+apfs_rw_vault_unlock(void)
+{
+	struct apfs_rwmount *rm = rw_vault_hold(NULL);
+
+	apfs_rw_early = false;
+	if (rm != NULL && !rm->rm_vault.key) {
+		const uint64_t t0 = mach_absolute_time();
+		const int error = rw_vault_open(rm, NULL);
+
+		if (error == 0) {
+			printf("apfs-rw: vault: open, in %llu us\n", (unsigned long long)rw_us(t0));
+		} else {
+			printf("apfs-rw: vault: SHUT: the key store does not open it (%d)%s. The number on paper does: vault key NUMBER\n", error,
+			    error == ESTALE ? ": its keys are new ones" : "");
+		}
+	}
+	rw_vault_drop(rm);
+}
+
+/* What the volume has of a vault, when it is mounted (no lock held) */
+static void
+rw_vault_mounted(struct apfs_rwmount *rm, const char *path)
+{
+	struct b2l_vault_head h[2];
+	uint8_t swap[64];
+	bool whole[2];
+
+	if (!rm->rm_vault.there) {
+		return;
+	}
+	rw_lock(rm);
+	for (uint32_t i = 0; i < 2; i++) {
+		apfs_fs_vault_head(&rm->rm_v, i, (uint8_t *)&h[i]);
+		whole[i] = b2l_vault_whole(&h[i]);
+	}
+	if (whole[0] || whole[1]) {
+		rm->rm_vault.head = h[!whole[0] || (whole[1] && h[1].number > h[0].number) ? 1 : 0];
+	}
+	rm->rm_vault.seal = rm->rm_v.seal = rm->rm_vault.head.state != B2L_VAULT_OPENING;
+	rw_unlock(rm);
+	/* (whoever finds the phone finds no memory of it on the flash: a key that nobody keeps) */
+	read_random(swap, sizeof(swap));
+	apfs_rw_swap_sealed = b2l_ufs_seal_key(B2L_SEAL_SWAP, swap);
+	b2l_wipe(swap, sizeof(swap));
+	printf("apfs-rw: %s: vault: state %u, head %llu (%s%s), shut until the phone is unlocked; the swap is%s sealed\n", path, rm->rm_vault.head.state,
+	    (unsigned long long)rm->rm_vault.head.number, whole[0] ? "first whole" : "first DAMAGED", whole[1] ? ", second whole" : ", second DAMAGED",
+	    apfs_rw_swap_sealed ? "" : " not");
+}
+
+/*
+ * Is what is said to be sealed really so on the device, and does it come back? Asked once, before the first file is, of a block of an
+ * orphan: written with the key and read without it, and with it. 0; EIO: no.
+ */
+static int
+rw_vault_try(struct apfs_rwmount *rm)
+{
+	struct apfs_fs_attr a = { .mode = S_IFREG | 0600, .pclass = APFS_RW_NO_CLASS };
+	uint8_t *some = kalloc_data(3 * 4096, Z_WAITOK | Z_ZERO);
+	uint64_t orphan = 0, p = 0, run = 0;
+	int error;
+
+	if (some == NULL) {
+		return ENOMEM;
+	}
+	read_random(some, 4096);
+	memcpy(some + 4096, some, 4096);
+	rw_lock(rm);
+	if ((error = rw_may_change(rm, 1)) == 0) {
+		rw_begin(rm);
+		if ((error = apfs_fs_make_orphan(&rm->rm_v, APFS_SET_PCLASS, &a, &orphan)) == 0) {
+			error = apfs_fs_map(&rm->rm_v, orphan, 0, 1, true, &p, &run);
+		}
+		error = rw_changed(rm, NULL, error, "trying the vault");
+	}
+	rw_unlock(rm);
+	if (error == 0 && (error = rw_dev_io(rm, true, B2L_SEAL_FILES, p * 4096, some + 4096, 4096)) == 0 &&
+	    (error = rw_dev_io(rm, false, 0, p * 4096, some + 4096, 4096)) == 0 &&
+	    (error = rw_dev_io(rm, false, B2L_SEAL_FILES, p * 4096, some + 8192, 4096)) == 0 &&
+	    (memcmp(some, some + 4096, 4096) == 0 || memcmp(some, some + 8192, 4096) != 0)) {
+		error = EIO;
+	}
+	rw_lock(rm);
+	if (orphan != 0 && !rm->rm_broken) {
+		(void)rw_purge_id(rm, orphan);
+	}
+	rw_unlock(rm);
+	kfree_data(some, 3 * 4096);
+	return error;
+}
+
+/* Another number on paper, for the vault there is (HEAD as it is) or for one that is made now */
+static int
+rw_vault_paper(struct b2l_vault_head *h, const uint8_t master[32], char aside[B2L_VAULT_TEXT])
+{
+	uint8_t paper[B2L_VAULT_PAPER], back[32];
+	bool good;
+
+	read_random(paper, sizeof(paper));
+	read_random(h->salt, sizeof(h->salt));
+	b2l_vault_to_paper(h, paper, master);
+	b2l_vault_text(paper, aside);
+	/* (and the way back, from the text on) */
+	good = b2l_vault_untext(aside, paper) && b2l_vault_from_paper(h, paper, back) && b2l_same(back, master, 32);
+	b2l_wipe(paper, sizeof(paper));
+	b2l_wipe(back, sizeof(back));
+	return good ? 0 : EIO;
+}
+
+static int
+rw_vault_begin(struct apfs_rwmount *rm, char aside[B2L_VAULT_TEXT])
+{
+	struct b2l_vault_head h;
+	uint8_t master[32], back[32];
+	int error;
+
+	bzero(&h, sizeof(h));
+	memcpy(h.magic, b2l_vault_magic, sizeof(h.magic));
+	h.version = 1;
+	read_random(master, sizeof(master));
+	if ((error = rw_vault_paper(&h, master, aside)) == 0 && (error = b2l_code_vault(true, master, h.code)) == 0 &&
+	    (error = b2l_code_vault(false, back, h.code)) == 0 && !b2l_same(master, back, 32)) {
+		error = EIO;
+	}
+	/* (the key is the disk's before it is the volume's: nothing asks for it yet) */
+	if (error == 0) {
+		uint8_t keys[64];
+
+		b2l_vault_file_keys(master, keys);
+		error = !b2l_ufs_seal_key(B2L_SEAL_FILES, keys) ? ENOTSUP : rw_vault_try(rm);
+		b2l_wipe(keys, sizeof(keys));
+		if (error == 0) {
+			rw_vault_says(rm, false, true); /* (from the moment the volume has a vault nobody finds it shut) */
+			error = rw_vault_write(rm, B2L_VAULT_SEALING, &h);
+			rw_vault_says(rm, error == 0, error == 0);
+		}
+		if (error == 0) {
+			rw_vault_ask(rm);
+		} else {
+			(void)b2l_ufs_seal_key(B2L_SEAL_FILES, NULL);
+		}
+	}
+	b2l_wipe(master, sizeof(master));
+	b2l_wipe(back, sizeof(back));
+	return error;
+}
+
+static const char *
+rw_vault_says_state(const struct apfs_rwmount *rm)
+{
+	static const char *const names[] = { "its head is DAMAGED", "on, and files are being sealed", "on, and free blocks are written over", "on",
+		"being switched off, and files are being opened" };
+
+	return !rm->rm_vault.there ? "off" : names[rm->rm_vault.head.state];
+}
+
+/* How things are, for the console: what is of which class, sealed or not, and who asked for what before the code was entered */
+static size_t
+rw_vault_status(struct apfs_rwmount *rm, char *out, size_t room)
+{
+	struct apfs_fs_sealed *sum = kalloc_data(sizeof(*sum), Z_WAITOK | Z_ZERO);
+	const uint64_t t0 = mach_absolute_time();
+	uint64_t at = 0;
+	size_t n = 0;
+	int error = sum == NULL ? ENOMEM : 0;
+
+	do {
+		if (error == 0) {
+			rw_lock_shared(rm);
+			error = apfs_fs_sealed(&rm->rm_v, &at, RW_VAULT_LOOK, false, sum);
+			rw_unlock_shared(rm);
+		}
+	} while (error == 0 && at != 0);
+	n += (size_t)snprintf(out + n, room - n, "vault: %s%s\n", rw_vault_says_state(rm), !rm->rm_vault.there ? "" : rm->rm_vault.key ? "; open" : "; SHUT");
+	for (uint32_t c = 1; error == 0 && c < 9; c++) {
+		static const char *const names[] = { "", "A", "B", "C", "D", "E", "F", "CX", "none" };
+
+		if (sum->files[c] != 0) {
+			n += (size_t)snprintf(out + n, room - n, "  class %s%s: %llu files, %llu MB in the clear, %llu MB sealed\n", names[c],
+			    apfs_fs_protects(c, "") ? " (protected)" : "", sum->files[c], sum->blocks[c][0] >> 8, sum->blocks[c][1] >> 8);
+		}
+	}
+	n += (size_t)snprintf(out + n, room - n, "  %llu not as they should be; counted in %llu ms (%d); the swap is %s; the processor takes %u us for a MiB\n", error == 0 ? sum->wrong : 0,
+	    (unsigned long long)rw_us(t0) / 1000, error, apfs_rw_swap_sealed ? "sealed" : "in the clear", b2l_ufs_seal_speed());
+	if (sum != NULL) {
+		kfree_data(sum, sizeof(*sum));
+	}
+	lck_mtx_lock(&apfs_rw_early_lock);
+	for (uint32_t i = 0; i < 24 && apfs_rw_early_who[i].count != 0 && n + 80 < room; i++) {
+		n += (size_t)snprintf(out + n, room - n, "  before the code: %s, class %u, %u times\n", apfs_rw_early_who[i].who,
+		    apfs_rw_early_who[i].pclass, apfs_rw_early_who[i].count);
+	}
+	if (apfs_rw_early_more != 0 && n + 80 < room) {
+		n += (size_t)snprintf(out + n, room - n, "  before the code: others, %u times\n", apfs_rw_early_more);
+	}
+	lck_mtx_unlock(&apfs_rw_early_lock);
+	return n;
+}
+
+/* The console's word (b2l_usb_gadget.c): what it did, or why not, into OUT; a number for paper into ASIDE, which goes into no log */
+void
+apfs_rw_vault(const char *path, const char *verb, const char *arg, char *out, size_t room, char aside[B2L_VAULT_TEXT])
+{
+	struct apfs_rwmount *rm = rw_vault_hold(path);
+	const char *say = NULL;
+	int error = 0;
+
+	aside[0] = out[0] = 0;
+	if (rm == NULL || rm->rm_broken) {
+		say = "there is no such volume that is written to";
+	} else if (strcmp(verb, "on") == 0) {
+		if (apfs_rw_vault_on == 0) {
+			say = "b2l_vault=0: not with this start";
+		} else if (rm->rm_vault.there && rm->rm_vault.head.state == B2L_VAULT_OPENING) {
+			say = "it is being switched off: first that";
+		} else if (rm->rm_vault.there) {
+			say = "it is on";
+		} else if (!b2l_code_there()) {
+			say = "there is no unlock code: first one is set in Settings";
+		} else if (b2l_ufs_seal_speed() == 0) {
+			say = "this processor has no instructions for it";
+		} else if (strcmp(arg, "encrypt") != 0) {
+			say = "this seals your files under the unlock code. Without the code AND without the number that is shown then, once, they are lost for "
+			    "good. If that is understood: vault on encrypt";
+		} else if ((error = rw_vault_begin(rm, aside)) == 0) {
+			say = "it is on. Write the number down now, on paper; it is not shown again (vault paper makes another)";
+		}
+	} else if (strcmp(verb, "off") == 0 || strcmp(verb, "paper") == 0 || strcmp(verb, "key") == 0) {
+		uint8_t secret[32];
+
+		if (!rm->rm_vault.there) {
+			say = "it is not on";
+		} else if (strcmp(verb, "key") == 0) {
+			if (rm->rm_vault.key) {
+				say = "it is open";
+			} else if (!b2l_vault_untext(arg, secret)) {
+				say = "that number was not copied right";
+			} else if ((error = rw_vault_open(rm, secret)) == 0) {
+				say = "open";
+			}
+		} else if (!rm->rm_vault.key) {
+			say = "it is shut: first the phone is unlocked with the code, or vault key NUMBER";
+		} else if (strcmp(verb, "paper") == 0) {
+			struct b2l_vault_head h = rm->rm_vault.head;
+
+			if ((error = b2l_code_vault(false, secret, h.code)) == 0 && (error = rw_vault_paper(&h, secret, aside)) == 0 &&
+			    (error = rw_vault_write(rm, h.state, &h)) == 0) {
+				say = "the number on paper is this from now on; the one before opens nothing any more";
+			}
+		} else if (strcmp(arg, "decrypt") != 0) {
+			say = "every file is written in the clear again. If that is understood: vault off decrypt";
+		} else if ((error = rw_vault_write(rm, B2L_VAULT_OPENING, NULL)) == 0) {
+			rw_vault_says(rm, false, true);
+			rw_vault_ask(rm);
+			say = "the files are being opened; vault says how far it is";
+		}
+		b2l_wipe(secret, sizeof(secret));
+	} else {
+		(void)rw_vault_status(rm, out, room);
+	}
+	if (error != 0) {
+		b2l_wipe(aside, B2L_VAULT_TEXT);
+		(void)snprintf(out, room, "vault: refused (%d%s): nothing was changed\n", error, error == EPERM ? ", the phone is locked since its start" : "");
+	} else if (say != NULL) {
+		(void)snprintf(out, room, "vault: %s\n", say);
+	}
+	rw_vault_drop(rm);
+}
+
 static int
 rw_purge_cb(void *ctx, uint64_t id)
 {
@@ -4489,7 +5466,7 @@ rw_open(struct apfs_rwmount *rm)
 	rm->rm_w.cache_lock = rw_cache_lock;
 	rm->rm_w.cache_unlock = rw_cache_unlock;
 	rm->rm_w.cache_ctx = &rm->rm_clock;
-	return error != 0 ? error : apfs_wvol_open(&rm->rm_w, (uint32_t)rm->rm_volume, &rm->rm_v);
+	return error != 0 ? error : rw_volume_open(rm);
 }
 
 static void
@@ -4532,6 +5509,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	(void)PE_parse_boot_argn("b2l_apfs_share", &apfs_rw_share, sizeof(apfs_rw_share));
 	(void)PE_parse_boot_argn("b2l_dir_sums", &apfs_rw_sums, sizeof(apfs_rw_sums));
 	(void)PE_parse_boot_argn("b2l_clone_map", &apfs_rw_clone_map, sizeof(apfs_rw_clone_map));
+	(void)PE_parse_boot_argn("b2l_vault", &apfs_rw_vault_on, sizeof(apfs_rw_vault_on));
 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
 		vnode_put(devvp);
 		return error;
@@ -4562,6 +5540,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	rm->rm_dev.read_data = rw_dev_read;
 	rm->rm_dev.write = rw_dev_write;
 	rm->rm_dev.flush = rw_dev_flush;
+	rm->rm_dev.sealed = rw_dev_sealed;
 	nanotime(&now);
 	rm->rm_mount_time = rm->rm_last_mtime = (uint32_t)now.tv_sec;
 
@@ -4590,6 +5569,9 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	rw_unlock(rm);
 	if (error == 0 && !apfs_rw_share && apfs_fs_shares(&rm->rm_v)) {
 		(void)rw_part(rm, path);        /* (boot-arg b2l_apfs_share=0: before a kernel that does not know of them) */
+	}
+	if (error == 0) {
+		rw_vault_mounted(rm, path);
 	}
 	if (error != 0) {
 		printf("apfs-rw: %s: not mounted read-write (%d, %s)\n", path, error, rm->rm_w.why != NULL ? rm->rm_w.why : "");
@@ -4659,9 +5641,11 @@ int
 apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 {
 	struct apfs_rwmount *rm = RM(mp);
-	int error = vflush(mp, NULLVP, (mntflags & MNT_FORCE) ? FORCECLOSE : 0);
+	int error;
 
-	if (error) {
+	rw_vault_stop(rm);                      /* (it holds a file at a time) */
+	if ((error = vflush(mp, NULLVP, (mntflags & MNT_FORCE) ? FORCECLOSE : 0)) != 0) {
+		rm->rm_vault.stop = false;
 		return error;
 	}
 	/*

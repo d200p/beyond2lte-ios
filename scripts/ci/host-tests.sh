@@ -67,8 +67,8 @@ python3 tests/test_camera_driver.py 2/3 #280
 python3 tests/test_camera_driver.py 3/3 #200
 python3 tests/test_wifi_gen1.py #105
 python3 tests/test_mfc_session.py #140
-python3 tests/test_apfs_rw.py #190
-python3 tests/test_apfs_rw.py broken #60
+python3 tests/test_apfs_rw.py #300
+python3 tests/test_apfs_rw.py broken #150
 python3 tests/test_mfc_driver.py #200
 python3 tests/test_apfs_volume.py #133
 python3 tests/test_grow_volume.py
@@ -123,6 +123,7 @@ python3 tests/test-aks-adapter.py
 python3 tests/test-aks-client.py
 python3 tests/test_code_crypto.py
 python3 tests/test_xts.py
+python3 tests/test_vault.py
 python3 tests/test_code_engine.py
 python3 tests/test_backlight_model.py
 python3 tests/test_backlight_withdraw.py
