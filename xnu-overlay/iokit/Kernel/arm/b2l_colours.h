@@ -20,6 +20,11 @@
  * four of twelve fall away behind the second curve, so four are added there: every one of the 256 values then comes back as itself
  * (tests/test_colours.py goes through them). Registers and their meaning: Samsung's published driver (GPL: facts only).
  *
+ * Round 179: a part of the light is asked for beside the matrices, and that was still refused. "Reduce White Point" is that and nothing
+ * else (24B156, the accessibility bundle of backboardd, 0x22cdf5b08): the matrix it hands over is the one as it comes, and how far to
+ * go is a number of its own, method 68's third setting, in 65536ths: 0.05 + 0.95 x (1 - what the slider says). Method 50 has the same
+ * number for the whole display; each of the 1417 in our logs was 1. Both are one factor on the matrix.
+ *
  * Nothing but C's own types here.
  */
 #ifndef B2L_COLOURS_H
@@ -45,6 +50,9 @@
 #define B2L_COLOUR_BYTES        72u             /* method 55: nine of them */
 #define B2L_COLOUR_WHERE        9u              /* and where in its own hardware: the one place it uses */
 #define B2L_COLOUR_SWAP_BYTES   136u            /* method 69: none (1 byte), three to add before, nine, three to add behind, where, 0 */
+#define B2L_COLOUR_PART         3u              /* method 68: which of its settings is the part of the light */
+#define B2L_COLOUR_ALL          65536u          /* of the light: all of it */
+#define B2L_COLOUR_LEAST        3276u           /* iOS's own least, 0.05: below it nobody finds the switch again */
 
 static const uint16_t b2l_cm_light_at[64] = {
 	8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 26, 28,
@@ -71,7 +79,26 @@ static const uint16_t b2l_cm_value[30] = {
 struct b2l_colours {
 	int64_t light[9], need[9];
 	bool    has_light, has_need;    /* not "as it comes" */
+	uint32_t light_less, need_less; /* how much of the light is kept back, in 65536ths: 0, all of it is shown */
 };
+
+/* Something is asked for that the picture has not by itself */
+static inline bool
+b2l_colours_any(const struct b2l_colours *c)
+{
+	return c->has_light || c->has_need || c->light_less != 0 || c->need_less != 0;
+}
+
+/* A part of the light as iOS says it. False: more than all of it, or so little that the screen could not be read. */
+static inline bool
+b2l_colour_part(uint64_t part, uint32_t *less)
+{
+	if (part > B2L_COLOUR_ALL || part < B2L_COLOUR_LEAST) {
+		return false;
+	}
+	*less = B2L_COLOUR_ALL - (uint32_t)part;
+	return true;
+}
 
 /* 1: nothing to do. Only numbers a screen can mean: between -8 and 8. */
 static inline bool
@@ -140,6 +167,8 @@ b2l_colour_words(const struct b2l_colours *c, uint32_t out[5])
 				const int64_t b = c->has_need ? c->need[3 * i + k] : i == k ? B2L_COLOUR_ONE : 0;
 				v += (a >> 14) * (b >> 14) / 256;
 			}
+			v = v * (int64_t)(B2L_COLOUR_ALL - c->need_less) / B2L_COLOUR_ALL;
+			v = v * (int64_t)(B2L_COLOUR_ALL - c->light_less) / B2L_COLOUR_ALL;
 			v = (v + (1 << 13)) >> 14;
 			n[3 * r + k] = (uint16_t)(int16_t)(v > 0x7fff ? 0x7fff : v < -0x8000 ? -0x8000 : v);
 		}
@@ -162,7 +191,7 @@ struct b2l_cm_io {
 static inline int
 b2l_colours_put(const struct b2l_colours *c, const struct b2l_cm_io *io)
 {
-	const uint32_t want = c->has_light || c->has_need ? B2L_CM_ON_ALL : 0, on = io->get(io->owner, false, B2L_CM_ON);
+	const uint32_t want = b2l_colours_any(c) ? B2L_CM_ON_ALL : 0, on = io->get(io->owner, false, B2L_CM_ON);
 	const uint32_t last = b2l_cm_value[28] | (uint32_t)b2l_cm_value[29] << 16;
 	uint32_t m[5];
 	bool wrote = false;

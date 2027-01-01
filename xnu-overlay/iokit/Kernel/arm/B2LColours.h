@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * AppleCLCD's part of the colours (b2l_colours.h, round 171): what iOS asks for, and when the controller gets it. Included by
- * B2LFramebuffer.cpp. b2l_colours=0: refused, as before round 171.
+ * B2LFramebuffer.cpp. b2l_colours=0: refused, as before round 171; 2: the matrices, but a part of the light refused, as before round 179.
  */
 
 static uint32_t
@@ -28,7 +28,7 @@ AppleCLCD::coloursApply(void)
 		return false;
 	}
 	if (fCm == NULL) {
-		if (!fColours.has_light && !fColours.has_need) {
+		if (!b2l_colours_any(&fColours)) {
 			return true;
 		}
 		static const uint64_t at[2] = { B2L_CM_BASE, B2L_CM_CHANNEL_BASE };
@@ -88,6 +88,31 @@ AppleCLCD::coloursSet(bool need, const int64_t m[9])
 		b2l_diag_record("B2L COLOURS: %s %s (thousandths, a row for red, green, blue: %d %d %d / %d %d %d / %d %d %d): %s\n",
 		    need ? "accessibility" : "the light's colour", same ? "as it comes" : "changed", t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
 		    t[8], done ? "done" : "NOT to be had");
+	}
+	return done ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
+/* Round 179: how much of the light is shown, in 65536ths. `need': "Reduce White Point" (method 68's third setting), else the whole
+ * display's (method 50). */
+IOReturn
+AppleCLCD::coloursPart(bool need, uint64_t part)
+{
+	static unsigned said;
+	uint32_t less;
+
+	if (fColoursWhole || !b2l_colour_part(part, &less)) {
+		return kIOReturnUnsupported;
+	}
+	IOLockLock(fRingLock);
+	uint32_t *const has = need ? &fColours.need_less : &fColours.light_less;
+	const bool changes = *has != less;
+	*has = less;
+	const bool done = coloursApply();
+	IOLockUnlock(fRingLock);
+	if (changes && said < 12) {
+		said++;
+		b2l_diag_record("B2L COLOURS: %s: %u thousandths of the light: %s\n", need ? "reduce white point" : "the display's brightness",
+		    (unsigned)((uint64_t)(B2L_COLOUR_ALL - less) * 1000 / B2L_COLOUR_ALL), done ? "done" : "NOT to be had");
 	}
 	return done ? kIOReturnSuccess : kIOReturnUnsupported;
 }

@@ -24,6 +24,10 @@ fix = lambda m: ", ".join("%dll" % round(v * 2 ** 32) for v in m)
 DATA = "static const struct { int64_t m[9]; unsigned in[3], out[3]; } cases[] = {\n" + "".join(
     "\t{ { %s }, { %d, %d, %d }, { %d, %d, %d } },\n" % ((fix(m),) + rgb + tuple(out)) for m, rgb, out in CASES) + "};\n"
 
+HALF = [.525 if i % 4 == 0 else 0 for i in range(9)]
+PARTS = "static const struct { unsigned in[3], out[3]; } parts[] = { " + ", ".join("{ { %d, %d, %d }, { %d, %d, %d } }" % (rgb + tuple(matrix(HALF, rgb)))
+    for rgb in ((255, 255, 255), (200, 100, 50), (12, 90, 240), (0, 0, 0))) + " };\n"
+
 SRC = r"""
 #include <stdio.h>
 #include <string.h>
@@ -108,11 +112,24 @@ int main(void)
 	/* numbers past what the block holds stay at its ends */
 	for (unsigned i = 0; i < 9; i++) c.light[i] = i & 1 ? 3 * B2L_COLOUR_ONE : -3 * B2L_COLOUR_ONE;
 	uint32_t w[5]; b2l_colour_words(&c, w); NEED(w[0] == 0x7fff8000u && w[4] == 0x8000u);
+	/* round 179: a part of the light, by itself and with the two matrices: 0.525 of it is what "Reduce White Point" at a half asks */
+	uint32_t less = 7;
+	NEED(b2l_colour_part(65536, &less) && less == 0 && b2l_colour_part(34406, &less) && less == 31130 && b2l_colour_part(3276, &less) && less == 62260);
+	less = 7; NEED(!b2l_colour_part(65537, &less) && !b2l_colour_part(3275, &less) && !b2l_colour_part(0, &less) && !b2l_colour_part(UINT64_MAX, &less) && less == 7);
+	memset(&c, 0, sizeof(c)); NEED(!b2l_colours_any(&c) && b2l_colours_put(&c, &io) == 0 && !cm[0]);
+	c.need_less = 31130; NEED(b2l_colours_any(&c) && b2l_colours_put(&c, &io) == 1 && (cm[0] & 1));
+	for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) { picture(parts[i].in, out); for (unsigned k = 0; k < 3; k++) NEED(near(out[k], parts[i].out[k], parts[i].out[k] < 16 ? 2 : 1)); }
+	writes = 0; NEED(b2l_colours_put(&c, &io) == 0 && !writes);
+	c.need_less = 0; c.light_less = 31130; NEED(b2l_colours_any(&c) && b2l_colours_put(&c, &io) == 0);      /* the same factor, whoever asks */
+	c.need_less = 32768; c.light_less = 32768; c.has_light = true; memcpy(c.light, same, 72); b2l_colour_words(&c, w); NEED((w[0] & 0xffff) == 0x1000 && w[2] == 0x1000);
+	c.need_less = c.light_less = 62260; for (unsigned i = 0; i < 9; i++) c.light[i] = c.need[i] = i & 1 ? -8 * B2L_COLOUR_ONE : 8 * B2L_COLOUR_ONE;
+	c.has_need = true; b2l_colour_words(&c, w); NEED((int16_t)w[0] > 0 && (int16_t)w[0] < 0x2000);       /* 64 x 3 x 0.05 x 0.05: no number goes over on the way */
+	c.need_less = c.light_less = 0; c.has_light = c.has_need = false; writes = 0; NEED(b2l_colours_put(&c, &io) == 1 && writes == 1 && !cm[0]);
 	NEED(!bad);
 	printf("ok\n");
 	return 0;
 }
-"""
+""".replace("static uint32_t cm[", PARTS + "static uint32_t cm[", 1)
 
 def run(header):
     with tempfile.TemporaryDirectory() as d:
@@ -137,6 +154,11 @@ broken = [
     ("something added passed over", "words[i] / (B2L_COLOUR_ONE / 1024) != 0 ||", "false ||"),
     ("written each time", "if (io->get(io->owner, false, B2L_CM_MATRIX + 4 * i) != m[i]) {", "{"),
     ("a matrix taken away kept", "m[i] = (in[0] & 1) ? (i % 4 == 0 ? B2L_COLOUR_ONE : 0) : words[3 + i];", "m[i] = words[3 + i];"),
+    ("the part of the light forgotten", "(B2L_COLOUR_ALL - c->need_less)", "B2L_COLOUR_ALL"),
+    ("the whole display's part forgotten", "(B2L_COLOUR_ALL - c->light_less)", "B2L_COLOUR_ALL"),
+    ("a part without a matrix is nothing", "return c->has_light || c->has_need || c->light_less != 0 || c->need_less != 0;", "return c->has_light || c->has_need;"),
+    ("a screen that nobody can read", "|| part < B2L_COLOUR_LEAST", ""),
+    ("the part that is kept back shown", "*less = B2L_COLOUR_ALL - (uint32_t)part;", "*less = (uint32_t)part;"),
     ("never off", "\t\tio->put(io->owner, false, B2L_CM_ON, 0);\n\t\treturn 1;", "\t\treturn 1;"),
 ]
 for name, old, new in broken:
@@ -154,5 +176,10 @@ assert sets.index("IOLockLock(fRingLock)") < sets.index("memcpy(") < sets.index(
 apply = part[part.index("AppleCLCD::coloursApply"):part.index("AppleCLCD::coloursSet")]
 assert apply.index("if (fPanelAsleep)") < apply.index("b2l_colours_put(") < apply.index("ringBeside()")
 assert "B2L_DECON_UPDATE" not in part, "the request goes through ringBeside(), which counts the picture before it (tests/test_flip.py)"
-assert apply.index("!fColours.has_light && !fColours.has_need") < apply.index("withPhysicalAddress"), "nothing looked at before it is needed"
+assert apply.index("!b2l_colours_any(&fColours)") < apply.index("withPhysicalAddress"), "nothing looked at before it is needed"
+part179 = part[part.index("AppleCLCD::coloursPart"):]
+assert part179.index("fColoursWhole || !b2l_colour_part(part, &less)") < part179.index("IOLockLock(fRingLock)") < part179.index("*has = less;") < part179.index("coloursApply()") < \
+    part179.index("IOLockUnlock(fRingLock)"), "a part without sense changes nothing"
+assert "kB2LFBSetBrightnessCorrection = 50" in fb and "kB2LFBSetParameter            = 68" in fb
+assert "!b2l_colours_any(&fColours)" in (ARM / "B2LPages.h").read_text(encoding="utf-8"), "the enlarger's channel knows of it too"
 print(f"test_colours: every value comes back as itself, {len(CASES)} colours right, {len(broken)} broken variants noticed: PASS")

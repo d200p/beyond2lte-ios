@@ -85,7 +85,9 @@ enum {
 	kB2LFBGetDisplaySize          = 8,
 	kB2LFBIsMainDisplay           = 18,
 	kB2LFBGetDotPitch             = 28,
+	kB2LFBSetBrightnessCorrection = 50,     /* round 179 (b2l_colours.h) */
 	kB2LFBSetMatrix               = 55,     /* round 171 (b2l_colours.h) */
+	kB2LFBSetParameter            = 68,     /* round 179: one of its settings */
 	kB2LFBSwapSetColorMatrix      = 69,
 	kB2LFBNotifications           = 72,
 	kB2LFBFrameInfoSelect         = 73,
@@ -392,8 +394,10 @@ public:
 	struct b2l_colours fColours;    /* round 171 (B2LColours.h), under fRingLock */
 	volatile uint32_t *fCm, *fCmChannel;
 	bool          fColoursOff;
+	bool          fColoursWhole;    /* b2l_colours=2 */
 	bool coloursApply(void);
 	IOReturn coloursSet(bool need, const int64_t m[9]);
+	IOReturn coloursPart(bool need, uint64_t part);
 	/* Round 176 (B2LPages.h): iOS's own pictures read by the controller, which enlarges them. All under fRingLock. */
 	enum { B2L_PAGES_UNTRIED, B2L_PAGES_READY, B2L_PAGES_WRONG };
 	uint8_t       fPageState;
@@ -2271,6 +2275,7 @@ AppleCLCD::ringStart(void)
 	int colours = 1;
 	PE_parse_boot_argn("b2l_colours", &colours, sizeof(colours));
 	fColoursOff = colours == 0;
+	fColoursWhole = colours == 2;           /* round 179: without the part of the light */
 	PE_parse_boot_argn("b2l_fb_flip", &want, sizeof(want));
 	if (want >= B2L_FLIP_MODES) {
 		want = B2L_FLIP_QUEUE;
@@ -3391,6 +3396,28 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		memcpy(record, args->structureInput, sizeof(record));
 		ret = b2l_colour_swap(record, m) ? fFB->coloursSet(true, m) : kIOReturnUnsupported;
+		break;
+	}
+	case kB2LFBSetBrightnessCorrection:     /* the part of the light, in 65536ths; a second number that is always 0 */
+		if (args->scalarInputCount != 2 || args->scalarInput == NULL || args->structureInputSize != 0 ||
+		    args->structureInputDescriptor != NULL || args->scalarOutputCount != 0 || args->structureOutputSize != 0 ||
+		    args->structureOutputDescriptor != NULL) {
+			return kIOReturnBadArgument;
+		}
+		ret = args->scalarInput[1] == 0 ? fFB->coloursPart(false, args->scalarInput[0]) : kIOReturnUnsupported;
+		break;
+	case kB2LFBSetParameter: {              /* which setting, and its numbers of 64 bits */
+		uint64_t part;
+		if (args->scalarInputCount != 1 || args->scalarInput == NULL || args->scalarInput[0] != B2L_COLOUR_PART) {
+			ret = kIOReturnUnsupported;     /* the others: nothing here has them, and iOS asks each once */
+			break;
+		}
+		if (args->structureInputDescriptor != NULL || args->structureInput == NULL || args->structureInputSize != sizeof(part) ||
+		    args->scalarOutputCount != 0 || args->structureOutputSize != 0 || args->structureOutputDescriptor != NULL) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(&part, args->structureInput, sizeof(part));
+		ret = fFB->coloursPart(true, part);
 		break;
 	}
 	case kB2LFBSelectDisplay:

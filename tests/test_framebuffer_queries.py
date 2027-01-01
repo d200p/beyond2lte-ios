@@ -30,7 +30,8 @@ static size_t strlcpy_(char *to,const char *from,size_t n){size_t l=strlen(from)
 #define strlcpy strlcpy_
 static int locked;static void IOLockLock(int*){assert(!locked);locked=1;}static void IOLockUnlock(int*){assert(locked);locked=0;}
 static struct Display {bool tells;int lock,*fLock=&lock;unsigned listened;bool toldAsk(){assert(!locked);return tells;}void toldListen(){assert(locked);listened++;}
- int64_t given[9];int swaps,sets;IOReturn coloursSet(bool swap,const int64_t m[9]){memcpy(given,m,sizeof(given));swap?swaps++:sets++;return 0;}} display,*fFB=&display;
+ int64_t given[9];int swaps,sets;IOReturn coloursSet(bool swap,const int64_t m[9]){memcpy(given,m,sizeof(given));swap?swaps++:sets++;return 0;}
+ uint64_t part[2];int parts;IOReturn coloursPart(bool need,uint64_t p){part[need]=p;parts++;return p>65536?kIOReturnUnsupported:0;}} display,*fFB=&display;
 static uint32_t fToldMask;
 static IOReturn call(unsigned selector,Args *args) {
  if (args == NULL) return kIOReturnBadArgument;
@@ -88,6 +89,15 @@ int main() {
  uint8_t record[136]={0};memcpy(record+0x20,m,72);record[0x80]=2;Args with{};with.structureInput=record;with.structureInputSize=136;
  assert(call(69,&with)==0&&display.swaps==1&&!memcmp(display.given,m,72));with.structureInputSize=135;assert(call(69,&with)==kIOReturnBadArgument);
  with.structureInputSize=136;with.scalarInputCount=1;with.scalarInput=&where;assert(call(69,&with)==kIOReturnBadArgument&&display.swaps==1&&display.sets==1);
+ /* round 179: how much of the light is shown: method 50 for the whole display, method 68's third setting for "Reduce White Point" */
+ uint64_t part[2]={65536,0};Args light{};light.scalarInputCount=2;light.scalarInput=part;assert(call(50,&light)==0&&display.parts==1&&display.part[0]==65536);
+ part[0]=70000;assert(call(50,&light)==kIOReturnUnsupported&&display.parts==2);part[0]=40000;part[1]=1;assert(call(50,&light)==kIOReturnUnsupported&&display.parts==2);
+ light.scalarInputCount=1;assert(call(50,&light)==kIOReturnBadArgument);light.scalarInputCount=2;light.structureInputSize=8;assert(call(50,&light)==kIOReturnBadArgument&&display.parts==2);
+ uint64_t which=3,number=34406;Args setting{};setting.scalarInputCount=1;setting.scalarInput=&which;setting.structureInput=&number;setting.structureInputSize=8;
+ assert(call(68,&setting)==0&&display.parts==3&&display.part[1]==34406&&display.part[0]==70000);
+ for(uint64_t w:{0u,1u,2u,4u,6u,8u}){which=w;assert(call(68,&setting)==kIOReturnUnsupported);}which=3;
+ setting.structureInputSize=4;assert(call(68,&setting)==kIOReturnBadArgument);setting.structureInputSize=16;assert(call(68,&setting)==kIOReturnBadArgument);
+ setting.structureInputSize=8;setting.structureInput=nullptr;assert(call(68,&setting)==kIOReturnBadArgument&&display.parts==3);
  Args select{};in=0;select.scalarInputCount=1;select.scalarInput=&in;
  assert(call(88,&select)==0);in=1;assert(call(88,&select)==kIOReturnUnsupported);
  in=0;select.scalarOutputCount=1;assert(call(88,&select)==kIOReturnBadArgument);

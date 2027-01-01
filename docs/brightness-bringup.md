@@ -112,3 +112,11 @@ True Tone did nothing. Behind our channel in the display controller stands a blo
 before it is put back (`b2l_colours.h`, `B2LColours.h`): out = M in, linear light, 16 bits of fraction. The block is not touched before iOS asks
 for a matrix that changes something. `b2l_colours=0`: refused as before. In the log `B2L COLOURS:` with the nine numbers. Tests:
 `tests/test_colours.py` (every value from 0 to 255 comes back as itself), `tests/test_framebuffer_queries.py`.
+
+**Reduce White Point** (round 179) still did nothing after round 171. Its matrix is the one that changes nothing; how far to go is a number
+beside it, method 68's third setting in 65536ths of the light, never under 0.05, and that was refused. The whole display has the same
+number in method 50 (the brightness limit times the light's own scale; always 1 in our logs), refused as well. Both are now a factor on
+the matrix in the same block, in linear light. Under 0.05 or over 1 is refused: a screen nobody can read cannot be put right by hand.
+`b2l_colours=2`: the matrices only, as in round 171. In the log `B2L COLOURS: reduce white point: N thousandths of the light: done`.
+**Classic Invert** is not done: it is method 51 and a number in the picture's record, and the block would need its second curve the other
+way round, which nobody has tried on this controller. No log has a request for it yet.

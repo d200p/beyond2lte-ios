@@ -249,7 +249,7 @@ AppleCLCD::pagesReady(uint32_t stride)
 			pagesOff("it does not take its settings", 0);
 			return false;
 		}
-		if (!fColours.has_light && !fColours.has_need) {
+		if (!b2l_colours_any(&fColours)) {
 			fPageCm[B2L_CM_ON / 4] = 0;
 			fPageCm[B2L_CM_BRIGHTER / 4] = B2L_CM_BRIGHTER_NOT;
 		}
