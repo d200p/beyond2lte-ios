@@ -80,6 +80,9 @@ M4: ... N passes, N of them a target taken up again; N job chains`, every 600
 command buffers, says it: with every pass by itself the chains are about
 twice the passes.
 
+It was hardly ever taken where it was for, the Control Center, and two of the
+rules above are narrower now: round 179, at the end.
+
 ## The picture goes onto the panel after SwapEnd has returned
 
 `b2l_behind.h`, `B2LFramebuffer.cpp` (`behindRun`, `waitSwap`),
@@ -508,3 +511,53 @@ milliseconds of `B2L GPU BO: ... last 5000 ran`.
 
 **Not done: caches that keep what they hold at a chain's end** ("clean" without "invalidate"). ARM's list of what each GPU can has a mark for exactly this, and the
 Mali-G76 does not have it.
+
+## Round 179: the panel stays one pass in the Control Center too
+
+`b2l_mtl.c` (`surfaces_once`, `pass_reads_itself`, `pass_fresh`), `scripts/mesa/b2l-drm/patch_pan_fresh.py`; `tests/test_pass_again.py`.
+
+A late picture of the Control Center has 25 to 30 passes over the whole panel (round 171), more than half of its time on the GPU. The tables of passes of boots 178 to
+183 say what they are: in a command buffer some ten, and all of them load what is there. Beside them are some 26 small ones, and most of those are layers of Core
+Animation's own that are cleared and do not read the panel; only a few captures of what lies behind the glass do. So most times the panel is left and taken up
+again for nothing. That is what round 144 was to save ("A target taken up again"), and its own line says it did not: with the Control Center moving, 319 of 23 276 passes.
+At another time of the same boot it was 3 000 of 12 000, with 20 405 chains where every pass by itself has 24 000.
+
+**Why not.** Read in the code here and in QuartzCore of 24B156, not measured:
+
+1. One thing in a command buffer was enough to leave all of it alone: more than 48 IOSurfaces (each icon and each label is one), one surface as two textures though
+   it is only read (the two planes of a widget's picture), or one pass that reads the texture it draws into.
+2. Core Animation keeps the textures of its layers in a list. One that is given back goes to its head, and the next layer takes the one that fits closest, the last given back
+   first. So the next layer is drawn into the texture the panel's open pass has just read, and Panfrost has to draw the panel before: all its touched tiles out to memory, and in again a moment
+   later.
+
+**Now.**
+
+- The surfaces of a command buffer are counted in a table that grows. Two textures over one surface matter only when the command buffer draws into that surface. A pass
+  that reads its target is a pass by itself, the others are not for its sake. Textures in argument buffers still leave the command buffer as it was.
+- A texture of which a pass clears all that counts, while an open pass reads it and none draws into it, gets new memory (`b2l_panfrost_fresh`). OpenGL drivers do the same. The old memory goes
+  into Panfrost's cache when the passes that read it have been handed over, and is the new memory of a later one. Never for an IOSurface, a texture on a buffer, or one of more than 4 MB; no more
+  than 24 MB in a command buffer, and after that the order is Panfrost's as before.
+- "All that counts": Core Animation's textures are larger than its layers (they come in steps of 64 pixels), and its passes are over the layer's part of them, one pixel more than it asked for. What is beside that part was left by
+  other layers, and no pass of this one reaches it. This is so in `backboardd`, and it is taken for granted only there, where the kernel lets the GPU work ahead. In every other program a pass over a
+  part of a texture leaves the texture where it is.
+
+The pictures are the same: every draw is there, in its order, over the same pixels. `tests/test_pass_again.py` runs the layer's code and the patch's against a small Panfrost and compares what every
+texture holds with the passes played in order, 6 000 command buffers made by chance; eight versions with one look left out are told from it.
+
+**What it may gain** is an estimate, not a measurement. If four or five of the ten passes of a command buffer go, each with some 0.4 ms of loading, storing and starting, that is 1.6 to 2 ms a command
+buffer, and 5 to 6 in a late picture with more than 20. How many go depends on how often the glass reads the panel in between, and that is not in any log. 60 a second in the Control Center do not follow from this.
+
+**To read**, every 600 command buffers, beside the line with the chains:
+`mtl M4: ... 9000 passes load what they draw on, 4000 of them went on in the open batch; apart: 12 that read it, 0 command buffers with a surface as two, 0 with argument buffers; 2500 textures in new
+memory (900 MB)` (the numbers are made up). The second number is the one that counts, and the job chains must fall with it, by two each. "In new memory" is what was handed out, mostly the same few pieces over and
+over; what the process holds is in the memory lines. If the second stays small while the others are 0, the glass does read the panel each time, and the next thing to try is the first of those below.
+
+**Switches**: `b2l_gpu_fresh=0` leaves the memory of textures alone; `b2l_gpu_again=1` is round 144 as it was, without either part; `b2l_gpu_again=0` is every pass by itself.
+
+**What was looked at and left:**
+
+- A capture of a corner of the panel ends the panel's pass even when that pass has drawn nothing in the corner. To know, one needs the bounds of each draw; Core Animation's scissor is mostly the whole panel. Its vertex
+  functions are a matrix times a position, so the bounds could be had from the vertices. Wrong bounds are wrong pixels.
+- Smaller bounds for a pass would not do much by themselves. Timed one by one, the wait for the GPU included, 35 passes over the whole panel took 0.31 ms each, and those under half a megapixel take 0.28 on
+  average: tiles nobody draws into are cheap, what costs is what is drawn.
+- Core Animation's way with compute for blurs and captures (round 171): still open, and nothing here says that it is quicker.

@@ -8,7 +8,7 @@ gives out the one put back last (QuartzCore of 24B156), so the next layer is mos
 read: Panfrost has to draw the panel first, all its tiles out to memory, and read them back a moment later.
 
 OpenGL drivers give such a texture new memory ("renaming"), and Panfrost does for what the processor writes
-(panfrost_ptr_map). This does it for a texture whose every pixel a pass is about to clear:
+(panfrost_ptr_map). This does it for a texture of which a pass is about to clear all that counts (pass_fresh in b2l_mtl.c says when):
 
 - b2l_panfrost_fresh(): new memory for the texture, if an unfinished batch reads the old and none draws into it (where a target
   lies is looked up when its batch goes, so that one would draw into the new). The batches hold the old one until they are done; then it

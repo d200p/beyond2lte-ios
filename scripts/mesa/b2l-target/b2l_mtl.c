@@ -8809,6 +8809,11 @@ pass_keeps(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass, cons
  * and back for every layer that has the texture of the one before. Not for what somebody else reads by its memory: a surface,
  * a buffer. The old memory is given back once the passes that read it are done, so there is an end to it: 4 MB a texture, 24 a
  * command buffer, and then Panfrost's order as before. b2l_gpu_fresh=0 turns it off.
+ *
+ * A pass may say that it is over a part of its textures, from their corner, and a clear is of that part. Core Animation says so
+ * for nearly every layer of its own (QuartzCore of 24B156): the textures of its list come in steps of 64 pixels, and a layer has
+ * one area from its first pass, which clears it, to its last. What is beside the area is what other layers left, and nobody's.
+ * That is known of the process that shows the pictures alone (b2l_drm_ahead); anybody else may keep something there.
  */
 #define PASS_FRESH_MOST         ((size_t)4 << 20)
 #define PASS_FRESH_ALL          ((size_t)24 << 20)
@@ -8822,12 +8827,16 @@ pass_fresh(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass, cons
 	if (off || begin == NULL || passes_how() != 2 || (cb->dev->serial <= PASS_AGAIN_AFTER && !b2l_drm_ahead())) {
 		return;
 	}
+	const bool part_is_all = b2l_drm_ahead();
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 		const struct b2l_mtl_attachment *a = &pass->color[i];
 		const struct b2l_mtl_texture *t = a->texture;
 		if (t == NULL || a->load == 1 || t->surface != NULL || t->linear_buffer != NULL || t->turn_into != NULL ||
-		    t->turn_root != NULL || cb->fresh >= PASS_FRESH_ALL || (pass->width != 0 && pass->width < t->res->width0) ||
-		    (pass->height != 0 && pass->height < t->res->height0)) {
+		    t->turn_root != NULL || cb->fresh >= PASS_FRESH_ALL) {
+			continue;
+		}
+		const bool part = (pass->width != 0 && pass->width < t->res->width0) || (pass->height != 0 && pass->height < t->res->height0);
+		if (part && !part_is_all) {
 			continue;
 		}
 		unsigned times = 0;                     /* two attachments of one pass: one may keep what the other clears */

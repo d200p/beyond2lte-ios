@@ -12,7 +12,8 @@ resource, who reads one by its memory, where a target lies looked up when its ba
 - with an IOSurface that is drawn into in a command buffer as two textures nothing is different from before; as two that are only
   read, or with sixty others, it is no reason any more;
 - a texture drawn anew while the panel's open pass reads it does not end that pass: it has new memory, never more than 24 MB in a command
-  buffer, never when it is a surface, when the pass clears a part of it only, or when a pass still draws into it;
+  buffer, never when it is a surface or when a pass still draws into it. When the pass clears a part of it only, in the process that
+  shows the pictures alone: what is beside the part is nobody's there, and has to stay everywhere else;
 - a pass that clears starts anew: a clear after draws would be a draw;
 - a pass that reads the texture it draws into finds what the passes before it left there, not what their batch began with;
 - the first 1200 command buffers of a process, iOS's start among them, are as before;
@@ -126,6 +127,7 @@ static bool same_framebuffer(const struct pipe_framebuffer_state *a, const struc
 static struct batch *current, *const all = context.batches.slots;
 static struct batch *writer[2 * MEMORIES + LABELS];             /* by the resource's number */
 static unsigned seqnum, chains, allocated;
+static bool beside_is_lost;     /* only what is inside the part a pass is over counts: Core Animation's own textures */
 static struct panfrost_bo places[PLACES];
 static uint64_t mix(uint64_t a, uint64_t b) { a = (a ^ b) * 0x9e3779b97f4a7c15ull; return a ^ a >> 29; }
 static size_t panfrost_bo_size(const struct panfrost_bo *bo) { return bo->size; }
@@ -223,7 +225,7 @@ static void clear(struct pipe_context *p, unsigned buffers, const void *scissor,
 	(void)p; (void)scissor; (void)depth; (void)stencil;
 	struct batch *b = batch_of();
 	assert(b->draw_count == 0);             /* or Panfrost clears by drawing over the whole target */
-	add(b, mix((uint64_t)(color->f[0] * 1000), buffers), -1, b->key.width == target(&b->key)->width0);     /* of a part: the rest stays */
+	add(b, mix((uint64_t)(color->f[0] * 1000), buffers), -1, b->key.width == target(&b->key)->width0 || beside_is_lost);   /* of a part: the rest stays */
 }
 static void draw(uint64_t what, const struct pipe_resource *reads)
 {
@@ -313,7 +315,7 @@ static void in_order(const struct step *step, unsigned steps, uint64_t out[MEMOR
 		const unsigned to = step[i].to % MEMORIES, from = step[i].from % MEMORIES;
 		const uint64_t found = out[to];
 		const uint64_t colour = mix((uint64_t)((float)(step[i].load == 2 ? step[i].colour : 0) * 1000), PIPE_CLEAR_COLOR0);
-		if (step[i].load != 1) out[to] = step[i].part ? mix(out[to], mix(colour, 1)) : colour;
+		if (step[i].load != 1) out[to] = step[i].part && !beside_is_lost ? mix(out[to], mix(colour, 1)) : colour;
 		for (unsigned d = 0; d < step[i].draws; d++)
 			out[to] = mix(out[to], mix(100 * i + d, !step[i].samples ? 1 : from == to ? found : out[from]));
 	}
@@ -381,6 +383,13 @@ int main(int argc, char **argv)
 	n = run(parts, 7, got);
 	in_order(parts, 7, want);
 	assert(memcmp(got, want, sizeof(want)) == 0 && n == (off ? 14u : 12u) && passes_kept.fresh == (fresh ? 2u : 0u));
+	/* But in the process that shows the pictures, whose textures are larger than its layers. */
+	ahead = beside_is_lost = true;
+	n = run(parts, 7, got);
+	in_order(parts, 7, want);
+	printf("with one texture larger than the three, Core Animation's: %u\n", n);
+	assert(memcmp(got, want, sizeof(want)) == 0 && n == (off ? 14u : fresh ? 8u : 12u) && passes_kept.fresh == (fresh ? 4u : 0u));
+	ahead = beside_is_lost = false;
 	/* The third pass of the panel reads the panel: what the first two drew has to be in it by then. */
 	const struct step itself[] = { { 0, 0, 0, 5, false, 0, false }, { 6, 1, 2, 3, true, 0.5, false }, { 0, 6, 1, 2, true, 0, false },
 	    { 0, 0, 1, 2, true, 0, false }, { 0, 1, 1, 2, true, 0, false } };
@@ -424,6 +433,7 @@ int main(int argc, char **argv)
 			step[i].colour = roll(4) / 4.0;
 			step[i].part = roll(8) == 0;
 		}
+		ahead = beside_is_lost = round % 2 != 0;
 		in_order(step, steps, want);
 		if (as_two) {                           /* (what is right here is what every pass by itself gives: Panfrost does not see that they are one) */
 			for (unsigned i = 0; i < steps; i++) step[i].from += step[i].from < 6 && roll(2) ? MEMORIES : 0;
@@ -436,6 +446,7 @@ int main(int argc, char **argv)
 		before += 2 * steps;
 	}
 	printf("random: %lu job chains, at most %lu before; %u textures in new memory, at most %u MB in a command buffer\n", now, before, passes_kept.fresh, fresh_most >> 20);
+	ahead = beside_is_lost = false;
 	/* A surface drawn into that is in the command buffer as two textures: every pass by itself, as it was. */
 	const unsigned again = passes_again;
 	const struct step twice[] = { { 0, 0, 0, 5, false, 0, false }, { 6, MEMORIES, 2, 3, true, 0.5, false }, { 0, 6, 1, 2, true, 0, false } };
@@ -455,7 +466,8 @@ def built(d, name, source):
 BROKEN = {
     'a texture that a pass still draws into': ('panfrost_any_batch_writes_rsrc(ctx, rsrc) ||\n       !', 'false ||\n       !'),
     'a surface': (' || t->surface != NULL || t->linear_buffer != NULL', ''),
-    'a part of a texture': ('(pass->width != 0 && pass->width < t->res->width0)', 'false'),
+    'a part of a texture': ('part_is_all = b2l_drm_ahead();', 'part_is_all = true;'),
+    'a part of one that is nobody\'s beside it': ('part_is_all = b2l_drm_ahead();', 'part_is_all = false;'),
     'a pass that reads its target': ('if (cb->once > 0 && pass_reads_itself(cb, begin)) {', 'if (false) {'),
     'a surface drawn into as two': ('once = !(table[i].twice && (table[i].written || narrow));', 'once = true;'),
     'no end to the memory': ('cb->fresh >= PASS_FRESH_ALL', 'false'),
