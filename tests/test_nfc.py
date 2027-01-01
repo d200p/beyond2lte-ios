@@ -69,6 +69,7 @@ static bool logged(const char *s) { for (unsigned i = 0; i < lines; i++) if (str
 /* ---- the made-up phone ---- */
 static uint64_t us;                                     /* its time */
 static uint8_t l22 = 0x2c; static bool pmic_dead;       /* 1.8 V, off */
+static uint64_t pmic_opens = 4000000;                   /* its channel, with launchd running: after b2l_nfc_init() in every start there was */
 static uint32_t gpp5[3] = { 0, 0, 0x5 }, gpp6[3] = { 0x22, 0, 0 }, clkout = 0x0d01, cmu_[0x1000], usi = 0, begun_pins;
 static uint32_t ctl, aut, status_, addr_, conf; static unsigned resets;
 static uint8_t txq[80]; static unsigned txn;
@@ -76,14 +77,14 @@ static const uint8_t *rxp; static unsigned rxn, rx_wanted;
 /* the chip */
 static bool on_; static uint64_t on_at, off_at; static unsigned orders, passed, sleeps;
 static uint8_t say_[2][300]; static unsigned say_n, say_i, say_at; static uint64_t say_when;
-static bool l22_on(void) { return (l22 & 0xc0) == 0xc0; }
+static bool l22_on(void) { return (l22 & 0xc0) != 0; }
 static bool clock_on(void) { return (clkout & 0x3f01) == 0; }
 static void chip_says(const uint8_t *d, unsigned n) { assert(say_n < 2); memcpy(say_[say_n++], d, n); say_when = us + 3000; }
 static bool chip_asks(void) { return on_ && l22_on() && say_i < say_n && us >= say_when; }
 static void chip_hears(const uint8_t *d, unsigned n)
 {
 	orders++;
-	assert(on_ && clock_on() && us - on_at >= 25000 && (gpp6[1] >> 3 & 1) == 1);
+	assert(on_ && (l22 & 0xc0) == 0xc0 && clock_on() && us - on_at >= 25000 && (gpp6[1] >> 3 & 1) == 1);
 	if (SCENE("silent")) return;
 	if (d[1] == 0) {
 		assert(n == 4 && d[0] == 0x20 && d[2] == 1 && d[3] == 1);
@@ -112,7 +113,7 @@ static int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
 {
 	assert(type == 1 && reg == 0x5b && (func == 0 || b2l_pmic_may_write(reg, *v)));
 	assert(!b2l_pmic_may_write(0x5b, 0xed) && !b2l_pmic_may_write(0x5b, 0xeb) && !b2l_pmic_may_write(0x5c, 0xec) && !b2l_pmic_may_write(0x57, 0xe9));
-	if (pmic_dead) return -1;
+	if (pmic_dead || us < pmic_opens) return -1;
 	if (func == 0) *v = l22; else { assert((*v & 0x3f) == 0x2c); l22 = *v; }
 	return 0;
 }
@@ -226,7 +227,9 @@ static void talk(void)
 	uint8_t d[258]; uint32_t v = 1;
 	assert(hear(d, 258) == -ENXIO && say(reset, 4) == ENXIO && !on_);
 	v = 100; assert(tell(WAIT, &v) == ENXIO);
-	v = 1; assert(tell(POWER, &v) == 0 && on_ && clock_on() && tell(POWER, &v) == 0 && on_);
+	/* nfcd is there before the PMIC answers: waited for, and told so at once if it is being ended */
+	assert(us < pmic_opens); killed = true; v = 1; assert(tell(POWER, &v) == ENXIO && !on_ && us < pmic_opens); killed = false;
+	v = 1; assert(tell(POWER, &v) == 0 && us >= pmic_opens && us < pmic_opens + 400000 && on_ && clock_on() && tell(POWER, &v) == 0 && on_);
 	assert(hear(d, 258) == -EAGAIN && hear(d, 257) == -EINVAL && say(reset, 2) == EINVAL && say(reset, 3) == EINVAL);
 	assert(orders == 0);
 	/* nothing to say: the whole wait, at 2 ms and then at 10; a second at most; a program that ends is let go */
@@ -253,7 +256,7 @@ static void device(uint32_t level_)
 	talk();
 	/* it ends, falls, or is done: off, and all as it was found; and whoever comes next finds it so */
 	if (level_ == 3) { v = 0; assert(tell(POWER, &v) == 0 && !on_ && clkout == clk && tell(POWER, &v) == 0); }
-	assert(node_->d_close(9, 0, 0, &nfcd) == 0 && !on_ && clkout == clk && gpp6[1] == 1u << 2 && l22 == 0xec);
+	assert(node_->d_close(9, 0, 0, &nfcd) == 0 && !on_ && clkout == clk && gpp6[1] == 1u << 2 && l22 == (SCENE("reads") ? 0xac : 0xec));
 	assert(node_->d_open(9, 0, 0, &nfcd) == 0); v = 1; assert(tell(POWER, &v) == 0 && on_);
 	/* a minute and a half later, while a tag is waited for: the others keep off the wires until it is over */
 	while_napping = SCENE("reads long") ? NULL : let_go;
@@ -272,16 +275,22 @@ int main(int n, char **v)
 	if (SCENE("fell twice")) mark_no = true;
 	if (SCENE("left on")) { gpp6[0] = 0x1122; l22 = 0xec; }
 	if (SCENE("reads long")) arg_nfc = 3;
-	if (SCENE("reads")) arg_nfc = -1;                       /* nothing said is 3 */
+	if (SCENE("reads")) { arg_nfc = -1; l22 = 0xac; }       /* nothing said is 3; and the supply as the phone has it, on and saving */
+	if (SCENE("saving")) { l22 = 0xac; mark_ = 'D'; }
 	if (SCENE("reads behind")) arg_nfc = 4;
 	if (SCENE("reads, no pmic")) { arg_nfc = 3; pmic_dead = true; }
 	us = 1000000; on_ = SCENE("left on");
 	b2l_nfc_init();
 	const uint8_t l22_first = l22;
-	/* its supply on, as the stock leaves it, but not at another voltage, and not when nobody may touch it */
-	assert(l22 == (SCENE("wrong volts") ? 0x20 : pmic_dead || SCENE("not asked for") ? 0x2c : 0xec));
-	assert((node_ != NULL) == ((arg_nfc >= 3 || arg_nfc < 0) && !pmic_dead) && b2l_nfc_reads() == (node_ != NULL));
-	if (SCENE("reads, no pmic")) { assert(!on_); goto end; }
+	/* nobody answers for the supply yet, and the device is there all the same */
+	assert(l22 == l22_first && (node_ != NULL) == (arg_nfc >= 3 || arg_nfc < 0) && b2l_nfc_reads() == (node_ != NULL));
+	if (SCENE("reads, no pmic")) {
+		/* ten seconds of waiting in all, once */
+		uint64_t t = us; uint32_t w = 1;
+		assert(thread_ != NULL && node_->d_open(9, 0, 0, &nfcd) == 0 && tell(POWER, &w) == ENXIO && us - t > 9900000 && us - t < 10200000);
+		t = us; assert(tell(POWER, &w) == ENXIO && us - t < 1000 && !on_ && node_->d_close(9, 0, 0, &nfcd) == 0);
+		thread_(NULL, 0); assert(!locked && !on_ && orders == 0 && heart_asked == 0 && l22 == l22_first); goto end;
+	}
 	if (SCENE("not asked for")) { assert(thread_ == NULL && begun_pins == 0 && lines == 0); goto end; }
 	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && logged("switched off (its pins were gpp6 CON"));      /* held off, whatever comes next */
 	assert(thread_ != NULL);
@@ -300,9 +309,11 @@ int main(int n, char **v)
 	else if (SCENE("no heart")) assert(heart_mode == 3 && logged("(00, its mode 00): no answer"));
 	else assert(heart_mode == 0x80 && heart_resets == 1 && logged("the heart rate sensor (2b, its mode 03): shut down"));
 	/* off again, and all as it was found, however it went */
-	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && l22 == l22_first && clkout == 0x0d01);
+	assert(!on_ && gpp6[0] == 0x1122 && gpp6[1] == 1u << 2 && clkout == 0x0d01);
+	/* its supply on, as the stock leaves it, but not at another voltage, and not when nobody may touch it */
+	assert(l22 == (l22_first == 0x2c && !pmic_dead ? 0xec : l22_first));
 	for (unsigned a = 0x2070; a <= 0x3050; a++) if (a == 0x2070 || a == 0x20c8 || a == 0x20cc || a == 0x3050) assert(cmu_[a / 4] == cmu_was[a / 4]);
-	if (SCENE("done")) { assert(orders == 0 && mark_ == 'D'); goto end; }
+	if (SCENE("done") || SCENE("saving")) { assert(orders == 0 && mark_ == 'D'); goto end; }
 	if (SCENE("fell twice")) { assert(orders == 0 && us > 90000000); goto end; }
 	assert(mark_ == 'D' && us > 90000000);
 	if (SCENE("nci2") || SCENE("no heart") || SCENE("other heart") || SCENE("sleeps first") || SCENE("done, again") || SCENE("left on")) {
@@ -324,7 +335,7 @@ end:
 }
 '''
 SCENES = ('nci2', 'nci1', 'sleeps first', 'notice first', 'silent', 'half', 'refuses', 'init refused', 'nonsense', 'absent', 'no pmic', 'wrong volts',
-          'not asked for', 'done', 'done, again', 'fell twice', 'left on', 'no heart', 'other heart', 'reads', 'reads behind', 'reads long', 'reads, no pmic')
+          'not asked for', 'done', 'done, again', 'fell twice', 'left on', 'no heart', 'other heart', 'reads', 'reads behind', 'reads long', 'reads, no pmic', 'saving')
 mali = (ROOT / 'xnu-overlay/iokit/Kernel/arm/B2LMali.cpp').read_text()
 MAY = (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_touch_power.h').read_text() + (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_idle_chips.h').read_text() + (ROOT / 'xnu-overlay/iokit/Kernel/arm/b2l_card_power.h').read_text() + ''.join(re.findall(r'^#define B2L_PMIC_L(?:18|22)\w+ .*\n', mali, re.M)) + mali[mali.index('static bool\nb2l_pmic_may_write('):mali.index('extern "C" int\nb2l_pmic_rw(')]
 driver, header = (DEV / 'b2l_nfc.c').read_text(), (DEV / 'b2l_nfc.h').read_text()
@@ -354,14 +365,14 @@ def ok(program, scene):
     return r.returncode == 0 and r.stdout.strip() == 'ok', r.stdout + r.stderr
 
 BROKEN = (
-    ('it is not switched off at the start', 'c', '	enable(NULL, false);\n	wake(NULL, false);\n	const bool known', '	const bool known', 'left on'),
+    ('it is not switched off at the start', 'c', '	enable(NULL, false);\n	wake(NULL, false);\n	printf(', '	printf(', 'left on'),
     ('left on after the look', 'h', '	w->wake(w->ctx, false);\n	w->enable(w->ctx, false);\n	(void)w->power', '	(void)w->power', 'nci2'),
-    ('its supply left off under a pin that is high', 'c', '		(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &supply);\n', '', 'done'),
+    ('its supply left off under a pin that is high', 'c', '	if ((*v & L22_ON) == 0) {', '	if (false) {', 'done'),
     ('its clock left on', 'c', '			wr(pmu, CLKOUT1, clkout_was);\n', '', 'nci2'),
     ('the clock never comes on', 'c', '	wr(pmu, CLKOUT1, clkout_was & ~CLKOUT1_BITS);\n', '	wr(pmu, CLKOUT1, clkout_was | 1u);\n', 'nci2'),
     ('no second try', 'h', '		if (!w->send(w->ctx, order, n)) {\n			return B2L_NFC_NOT_SENT;\n		}\n', '		return B2L_NFC_NOT_SENT;\n', 'sleeps first'),
     ('no patience', 'h', '#define B2L_NFC_BOOT_MS         20u', '#define B2L_NFC_BOOT_MS         1u', 'nci2'),
-    ('the supply is not looked at', 'c', 'if (L22_MV(l22_was) != 1800)', 'if (false)', 'wrong volts'),
+    ('the supply is not looked at', 'c', ' || L22_MV(*v) != 1800) {', ') {', 'wrong volts'),
     ('asked at every start', 'c', 'look_owed = level == 2 || !b2l_try_done(MARK_PATH);', 'look_owed = true;', 'done'),
     ('the heart sensor told whoever it is', 'c', 'if (name == HEART_NAME && ', 'if (', 'other heart'),
     ('its clocks left on after the heart sensor', 'c', '	bus_close();\n	address = B2L_NFC_ADDRESS;', '	address = B2L_NFC_ADDRESS;', 'done'),
@@ -372,8 +383,11 @@ BROKEN = (
     ('the wires waited for without an end', 'c', 'for (unsigned i = 0; i < 120; i++) {\n		lck_mtx_lock', 'for (unsigned i = 0; i < 12000; i++) {\n		lck_mtx_lock', 'reads long'),
     ('looked at every 2 ms for ever', 'c', 'quiet_ms < 40 ? 2 : 10', '2', 'reads'),
     ('a message of the wrong length sent', 'c', 'if (e == 0 && n != 3 + packet[2]) {', 'if (false) {', 'reads'),
-    ('a wait that nothing ends', 'c', 'if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {', 'if (thread_block(THREAD_CONTINUE_NULL) == -1) {', 'reads'),
-    ('a device without its supply known', 'c', 'if (level >= 3 && known && L22_MV(supply) == 1800) {', 'if (level >= 3) {', 'reads, no pmic'),
+    ('a wait that nothing ends', 'c', 'if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {\n			return EINTR;', 'if (thread_block(THREAD_CONTINUE_NULL) == -1) {\n			return EINTR;', 'reads'),
+    ('no device, for nobody answers for the supply yet (build 166)', 'c', 'if (level >= 3) { ', 'uint8_t s; if (level >= 3 && supply_on(&s)) { ', 'reads'),
+    ('the PMIC not waited for', 'c', 'patience = 40;', 'patience = 0;', 'reads'),
+    ('the PMIC waited for each time', 'c', '	static uint32_t patience', '	uint32_t patience', 'reads, no pmic'),
+    ('the heart sensor left alone when its supply is saving', 'c', '	if (!supply_on(&supply)) {\n		return;', '	if (!supply_on(&supply) || (supply & L22_ON) != L22_ON) {\n		return;', 'saving'),
     ('the first notice taken for the answer', 'h', 'if ((d[0] & 0xe0) == 0x40) {', 'if (true) {', 'notice first'),
 )
 with tempfile.TemporaryDirectory(prefix='b2l-nfc-') as tmp:

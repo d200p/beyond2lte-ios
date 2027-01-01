@@ -2,7 +2,10 @@
 
 The S10 has a Samsung S3NRN82, at 0x27 on the bus of USI08. Round 151 was the first that spoke to it, and on the phone it answered (starts
 190 and 191): NCI 1.0, maker 0e, three ways of speaking to a tag. Round 177 puts iOS's own reader of tags on top of it. **That part has
-not run on the phone yet.** Should nfcd fall four times with it, thirty seconds or less from one start to the next, it goes without it until the phone's next start.
+not run on the phone yet**, though build 166 had it: the kernel made `/dev/hakios-nfc` only if the PMIC said that the chip's supply is at
+1.8 V, and at that moment of the start the PMIC cannot be asked (its channel opens seconds later, just before nfcd starts). In every
+start the log said "its supply not read", there was no device, and nfcd went without the library. Since round 179 the device is there in
+any case, and the supply is looked at each time the chip is switched on, which is refused as before if it is not 1.8 V. Should nfcd fall four times with it, thirty seconds or less from one start to the next, it goes without it until the phone's next start.
 
 ## The switch
 
@@ -20,12 +23,14 @@ An iPhone of this kind (iPhone 16 Pro Max) has no NFC button in Control Center: 
 
 `bsd/dev/b2l_nfc.c` (the wires), `b2l_nfc.h` (its first words), `tests/test_nfc.py` (a made-up chip on a made-up bus).
 
-- **At every start** the pin that holds the chip off is driven, as the stock kernel does before anything else. Its 1.8 V stays on, as there.
+- **At every start** the pin that holds the chip off is driven, as the stock kernel does before anything else. Its 1.8 V stays on, as
+  there; were it off, it is switched on a minute and a half later, when the PMIC can be asked.
 - **Once in the life of a build**, 90 seconds after the start: supply (LDO22M, only if it is set to 1.8 V), clock (the PMU's CLKOUT1), 20 ms, on;
   `CORE_RESET`, `CORE_INIT`; the log says which NCI it speaks, who made it, its program and how many kinds of tags it can talk to; off again,
   with every register as it was found.
 - **`/dev/hakios-nfc`** (3 and 4): for `/usr/libexec/nfcd` alone, by its path, one at a time. The chip is on between the program's POWER 1 and
   POWER 0; when the program closes it, ends or falls it is off, with every register as it was found. One read or write is one message.
+  A POWER 1 that comes before the PMIC answers waits for it, ten seconds in all in the life of a start; then it is refused.
   The heart rate sensor's rest and the look, on the same two wires, wait until it is over.
 - Nothing is written that the chip keeps. Its program and its radio's figures stay Samsung's, as Android left them.
 
@@ -68,7 +73,7 @@ Two things of the chip that no public source says are found out from the tag: wh
 
 ## The log
 
-- `B2L NFC: /dev/hakios-nfc for nfcd made`: the device is there (3 or 4).
+- `B2L NFC: /dev/hakios-nfc for nfcd made`: the device is there (3 or 4). Up to build 166 this line never came.
 - `B2L NFC SEED: … error=0`: the library is on the disk. `B2L DEVICES: library selected for /usr/libexec/nfcd`: nfcd started with it.
 - `B2L NFC: nfcd reads tags with this phone's chip (b2l_nfc=3)`: the library answers. Without this line nfcd is as it was before.
 - `B2L NFC: off again: 2 tags found, 1 messages read`: the end of an app's reading that found something.

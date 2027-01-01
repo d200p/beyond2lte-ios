@@ -11,6 +11,8 @@
  *
  * Round 177: /dev/hakios-nfc, the same wires for the one program that reads tags, iOS's nfcd (userspace/nfc27, whose nfc_dev.h says
  * what the device does). The chip is on from the program's POWER until it lets go of it, ends or falls; at any other time it is off.
+ * (Round 179: in build 166 there was never a device. It was made only if the PMIC said 1.8 V, and the PMIC's channel opens seconds after
+ * this file's start, with launchd running. The supply is looked at each time the chip is switched on, and that is where it counts.)
  *
  * b2l_nfc=0: the chip and its pins are left alone. 1: as above, without the device. b2l_nfc=2: asked at every start.
  * 3, or nothing said: the device, and nfcd reads tags for the apps that ask. b2l_nfc=4: and in the background, as an iPhone does while it
@@ -223,6 +225,21 @@ bus_close(void)
 	clocked = false;
 }
 
+/* Its line of 1.8 V is on, as the stock kernel leaves it: switched on here if it was not, in whatever way it was on before (the
+ * phone's is at 2, on and saving). False: nobody answers for it, or it is set to something else, and then it is left alone. */
+static bool
+supply_on(uint8_t *v)
+{
+	if (b2l_pmic_rw(PMIC_TYPE, L22CTRL, 0, v) != 0 || L22_MV(*v) != 1800) {
+		return false;
+	}
+	if ((*v & L22_ON) == 0) {
+		*v |= L22_ON;
+		return b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, v) == 0;
+	}
+	return true;
+}
+
 /* its own line of the PMIC, its clock, its bus; off: everything as it was found */
 static bool
 power(__unused void *ctx, bool on)
@@ -238,11 +255,11 @@ power(__unused void *ctx, bool on)
 		}
 		return true;
 	}
-	if (b2l_pmic_rw(PMIC_TYPE, L22CTRL, 0, &l22_was) != 0) {
-		return false;
-	}
-	if (L22_MV(l22_was) != 1800) {
-		b2l_diag_record("B2L NFC: its supply is set to %u mV, not 1800: left alone\n", L22_MV(l22_was));
+	l22_was = 0;
+	if (!supply_on(&l22_was)) {
+		if (l22_was != 0 && L22_MV(l22_was) != 1800) {
+			b2l_diag_record("B2L NFC: its supply is set to %u mV, not 1800: left alone\n", L22_MV(l22_was));
+		}
 		return false;
 	}
 	clkout_was = rd(pmu, CLKOUT1);
@@ -344,7 +361,7 @@ heart_rest(void)
 	const char *said = "its bus could not be had";
 	uint8_t supply = 0;
 
-	if (b2l_pmic_rw(PMIC_TYPE, L22CTRL, 0, &supply) != 0 || (supply & L22_ON) != L22_ON || L22_MV(supply) != 1800) {
+	if (!supply_on(&supply)) {
 		return;         /* it has no supply, or not its own */
 	}
 	address = HEART_ADDRESS;
@@ -370,7 +387,12 @@ static bool look_owed;
 static void
 nfc_thread(__unused void *arg, __unused wait_result_t wait)
 {
+	uint8_t supply = 0;
+
 	nap(NULL, AFTER_MS);
+	lck_mtx_lock(&lock);
+	(void)supply_on(&supply);       /* the pin that holds the chip off is high: it would feed a chip without a supply */
+	lck_mtx_unlock(&lock);
 	if (look_owed && b2l_try_begin(MARK_PATH)) {
 		if (wires_free()) {
 			look();
@@ -399,6 +421,23 @@ nfc_thread(__unused void *arg, __unused wait_result_t wait)
 
 static uint8_t packet[B2L_NFC_MOST];            /* the lock's */
 static uint32_t quiet_ms, lines_said;
+
+/* nfcd tries the chip as soon as it starts, and the PMIC's channel opens at about the same time: ten seconds of patience in the life of a
+ * start, all in all. Without the lock: nobody waits for whoever waits here. */
+static void
+supply_answers(void)
+{
+	static uint32_t patience = 40;
+	uint8_t v;
+
+	while (b2l_pmic_rw(PMIC_TYPE, L22CTRL, 0, &v) != 0 && patience > 0) {
+		patience--;
+		assert_wait_timeout((event_t)&nap_event, THREAD_ABORTSAFE, 250, NSEC_PER_MSEC);
+		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_INTERRUPTED) {
+			return;
+		}
+	}
+}
 
 /* with the lock: the chip on, or everything off as it was found */
 static int
@@ -546,8 +585,13 @@ node_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flags, __u
 	if (cmd == NFC_HOW) {
 		*(uint32_t *)(void *)data = level;
 	} else if (cmd == NFC_POWER) {
+		const bool on = *(uint32_t *)(void *)data != 0;
+
+		if (on) {
+			supply_answers();
+		}
 		lck_mtx_lock(&lock);
-		e = reader(*(uint32_t *)(void *)data != 0);
+		e = reader(on);
 		lck_mtx_unlock(&lock);
 	} else if (cmd == NFC_WAIT) {
 		e = node_wait((uint32_t *)(void *)data);
@@ -583,7 +627,6 @@ void
 b2l_nfc_init(void)
 {
 	thread_t thread;
-	uint8_t supply = 0;
 
 	PE_parse_boot_argn("b2l_nfc", &level, sizeof(level));
 	gpio = level == 0 ? 0 : ml_io_map(GPIO_PERIC1_PA, 0x1000);
@@ -594,13 +637,7 @@ b2l_nfc_init(void)
 
 	enable(NULL, false);
 	wake(NULL, false);
-	const bool known = b2l_pmic_rw(PMIC_TYPE, L22CTRL, 0, &supply) == 0;
-	printf("B2L NFC: switched off (its pins were gpp6 CON %x DAT %x, its supply %s%02x)\n", con >> 8 & 0xff, dat >> 2 & 3,
-	    known ? "" : "not read, ", supply);
-	if (known && (supply & L22_ON) == 0 && L22_MV(supply) == 1800) {
-		supply |= L22_ON;
-		(void)b2l_pmic_rw(PMIC_TYPE, L22CTRL, 1, &supply);
-	}
+	printf("B2L NFC: switched off (its pins were gpp6 CON %x DAT %x)\n", con >> 8 & 0xff, dat >> 2 & 3);
 	/* asked once by each build: b2l_try_done reads the disk, there by now (as everything b2l_hakios_dev.h makes) */
 	look_owed = level == 2 || !b2l_try_done(MARK_PATH);
 	pmu = ml_io_map(PMU_PA, 0x1000);
@@ -611,7 +648,7 @@ b2l_nfc_init(void)
 	if (pmu == 0 || alive == 0 || cmu == 0 || sysreg == 0 || bus == 0) {
 		return;
 	}
-	if (level >= 3 && known && L22_MV(supply) == 1800) {
+	if (level >= 3) {       /* (nobody can say yet whether it has its 1.8 V: power() asks) */
 		const int major = cdevsw_add(-1, &nfc_cdevsw);
 
 		noded = major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-nfc") != NULL;
