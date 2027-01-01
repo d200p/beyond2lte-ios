@@ -566,7 +566,7 @@ says it. Now they are believed.
 
 `b2l_wake_pins=0` turns every such pin off, the radios' too.
 
-## Round 177: the phone's sleep (off: `b2l_sleep=1`, `b2l_sleep=2`, or the console's `sleep`)
+## Rounds 177 and 179: the phone's sleep (off; the console's `sleep on`, `sleep chip`, `sleep off`)
 
 An iPhone in a pocket is asleep as a whole: the programs stopped, the processors off, woken by a key, the radio, or a clock that powerd has set
 for the next alarm or upkeep. Here the root domain was told never to (`sleep-disabled` in the device tree), so a hundred daemons went on all
@@ -578,24 +578,67 @@ writes 168 to 273 MB first (its processors lose power, so the disk's data must b
 watchdog, answer the network, keep its keys, read the battery. Nothing is lost, so nothing is written, and nothing has to be set up again. The
 processors go without power between two wakes as they already do, only that now there is hardly anything left to wake them.
 
-When it may (`b2l_sleep.h`, `tests/test_sleep.py`): display off for a minute, no cable (nor one of which nothing is known), no Bluetooth link, no car's
-screen drawn in the last five minutes, nothing played or recorded, no camera, more than 5 % of battery, five minutes after the start. After a sleep
-shorter than ten minutes the next one waits twice as long, up to a quarter of an hour. iOS's own reasons to stay awake count as on an iPhone.
+When it may (`b2l_sleep.h`, `tests/test_sleep.py`): display off for a minute, no cable or pad (nor one of which nothing is known), no Bluetooth link,
+no car (its screen drawn in the last five minutes, or its touch screen and buttons there), nothing played or recorded, no camera, more than 5 % of
+battery, five minutes after the start, and nothing that came in during the last 15 s. Between two sleeps 30 s, as an iPhone; after one that something
+cut short within two minutes twice as long as before, up to eight minutes. iOS's own reasons to stay awake count as on an iPhone.
 
-For how long: until 2 s before the first of the times powerd has set (alarms and timers, upkeep, mail), an hour at most, a quarter of an hour
-if it set none. What ends it: a key or two taps, the socket, a cable, somebody who calls over Bluetooth, and a frame from the network that is for a program
-(data or the beginning or end of a connection, or UDP, to this phone; not what is for everybody, not what the kernel answers alone).
+For how long: until 2 s before the first of the times powerd has set (alarms and timers, upkeep, mail), an hour at most, five minutes
+if it set none. What ends it: a key or two taps, the socket, a cable or pad, somebody who calls over Bluetooth, and a frame from the network that is for
+a program (data or the beginning or end of a connection, or UDP, to this phone; not what is for everybody, not what the kernel answers alone).
 
-    B2L SLEEP: in the dark the programs are stopped when iOS asks for it          (or: off)
-    B2L SLEEP: the 3. of them: 1740 s of 3600, ended by: a key, or two taps; the whole phone 210 mW on average over 87 readings
-    B2L SLEEP: not begun: iOS wants to be awake in a moment
+### The switch, and the trial (round 179, `b2l_sleep_trial.h`)
+
+On the console, kept over restarts in `/usr/local/lib/.b2l-sleep` (12 bytes with a sum; what makes no sense counts as off):
+
+    sleep on          the programs                  sleep             how it is, the trial, the sum of the day
+    sleep chip        and the chip around them      sleep 60 [chip]   once, 60 s at most, whatever is chosen
+    sleep off
+
+`b2l_sleep=0` as a boot argument is stronger than what was chosen. `b2l_sleep=1` and `2` switch it on without a choice, for that start, until something
+else is typed. The note is read two minutes after the start; before that nothing sleeps, and the console says so.
+
+It earns its length: a minute at most, then five, then as long as iOS wants. Each step takes three sleeps of 10 s or more **and** the display
+on for 3 s after one of them. `sleep chip` after `sleep on` begins anew.
+
+Before each sleep the programs' last writes are brought to the disk, then the note that the phone sleeps. Ten seconds or more after it, with the
+programs going, the note written and the Wi-Fi chip not lost, the sleep counts as good; during the first two steps, and for the console's single ones, the
+note stays until the display has been on as well. A start that finds it there switches the sleep off until the console is told otherwise. An
+empty battery during the trial looks the same. So do two keys held for 10 s, which is what one does with a phone that stays dark.
+
+Programs that stay stopped while the kernel goes on: after 100 s the note is written, after 140 s the phone starts again by a panic that says so.
+
+### What it says
+
+    B2L SLEEP: as chosen on the console (...): known in two minutes              at the start
+    B2L SLEEP: on, the programs; the trial's step 1 of 3, 2 well in it           two minutes later
+    B2L SLEEP: begins, for 60 s at most; iOS wants to be woken in: an alarm -1 s, its upkeep 243, its mail -1 (-1: not)     (the trial only)
+    B2L SLEEP: awake after 60 s: it was long enough                              (the trial only)
+    B2L SLEEP: the 3. of them: 241 s of 241, ended by: iOS's own upkeep is due; 310 mW before, 190 in it (12 readings), 420 after; Wi-Fi as it was; step 3, 0 well
+    B2L SLEEP: a day: asleep 21000 s of 30000 in the dark on the battery, 96 times (80 to the end, 14 the network); iOS had nothing against it for 29800; 190 mW asleep, 320 awake in the dark
+    B2L SLEEP: SWITCHED OFF: ...                                                  and why
+
+(The numbers are made up: it has not run yet.) The gauge is read every 20 s, for the whole phone: a sleep below 20 s may have no reading in it. `before` is the mean of
+the last three in the dark, `after` the first one 10 to 30 s after the wake. Sixty of these lines a day at most; the sum once in 24 h, and on the console at
+any time. It is kept with the sleep off as well: "iOS had nothing against it for" is how long powerd let the phone go to sleep.
+
+### Does iOS ask for it?
+
+Yes. On boots 185 and 187 the root domain refused iOS's wish 109 times in 12,745 s and 72 times in 11,712 s, always for the one reason
+that was ours, `sleep-disabled`. Of those who say so in the logs, nobody else held it for 97.7 and 99.5 % of that time (boot 197 has no such lines). Those who did, for seconds: runningboardd for a program at work, audiomxd after a
+sound, SpringBoard around the display, transfers of cloudd. mDNSResponder was not among them. A real iPhone17,2's device tree has no `sleep-disabled`; ours keeps it,
+because without this driver's word nothing may sleep here.
+
+Who ends it early is locationd: every 190 to 215 s it asks to be woken four to five minutes later. So expect sleeps of some four minutes, not of
+an hour. With round 177's rule each of those would have doubled the wait before the next.
 
 **What it cannot do.** The clocks do not stop, unlike on an iPhone: for a program the time has passed in one step. One that watches others by that
-clock could think them stuck. A step does not wake it, the hub counts them meanwhile; raising the phone does, with its switch on ([raise to wake](raise-to-wake.md)).
+clock could think them stuck. watchdogd, which would start the phone again for it, does not run here. Setting the clock that they see back is not
+possible while the kernel's own threads go on by it. Notices that iOS plans by itself without asking powerd for a wake come when the next sleep ends. A step does not wake it, the hub counts them meanwhile; raising the phone does, with its switch on ([raise to wake](raise-to-wake.md)).
 
-**The way back.** The root domain's watchdog is stopped during the wait, as for a real sleep. The chip's (30 s) is not: a kernel that stands still is started again.
+**The way back.** Volume down and the side key for 10 s, as always; the next start has the sleep off. The root domain's watchdog is stopped during the wait, as for a real sleep. The chip's (30 s) is not: a kernel that stands still is started again.
 
-### `b2l_sleep=2`: and the chip around the processors
+### `sleep chip` (`b2l_sleep=2`): and the chip around the processors
 
 At night the processors' supplies draw some 5 mW of the 324; 200 to 250 hang on supplies without a meter: the memory, the interconnect, the
 PLLs. The power firmware's own counters say why: "the chip went down 0 times, the memory 0". Two hold the memory up: the processors, and the audio block.
