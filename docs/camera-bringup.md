@@ -851,7 +851,7 @@ memory's bandwidth for two are not tried).
 
 `cam_hdr_film=0` leaves them out; `1`, as it is without the argument, offers them: a film is one only for who has turned on *HDR Video* in Settings, Camera,
 Record Video; `2` is as on an iPhone, where who has never touched that switch films in HDR. 1920x1080 at 30 a second, every lens, HEVC Main 10, HLG,
-BT.2020. Written and tried on the PC; **not seen on a phone**.
+BT.2020. Written and tried on the PC; **not seen on a phone** -- but the offer alone took the whole camera away on one: round 180, below.
 
 - **What iOS is offered** (`camera_films.h`, `camera27.c`, `camera_formats.c`): a stream format of its own, `Video-HDR`, as large as the photographs', whose scalers give
   'x420' and nothing else. iOS makes an HDR graph when the device's format is of ten bits, and looks then only at outputs that have ten bits; an output with
@@ -865,7 +865,7 @@ BT.2020. Written and tried on the PC; **not seen on a phone**.
 - **The encoder** ([video-decoder.md](video-decoder.md)). Without the block's (`b2l_mfc_enc`, `b2l_mfc_enc_hevc`, `b2l_mfc_enc_ten` or `b2l_mfc_10bit` 0) nothing is offered. Should the
   block's own test of ten bits fail on the phone, that film goes to iOS's software encoder, which may not keep up: the log says so, and then it is `cam_hdr_film=0`.
 - **Does it keep up?** The phone measures: after the first 15 pictures, the next 150 are timed, all of a frame's together. Over 28 ms on average of the 33 a frame lasts, and this
-  kernel does not offer HDR any more, from cameracaptured's next start on. So also after two HDR graphs that never got to a picture (`b2l-lens-8`).
+  kernel does not offer HDR any more, from cameracaptured's next start on. So also after two graphs that came to nothing (`b2l-lens-8`; round 180 has the rule).
   Reckoned from the phone's logs for eight bits: 12 to 22 ms for the viewfinder's picture and the film's.
 - **The Camera app and Settings** (`b2l-camera-app.h`) are told by a notice's state, `org.hakios.camera.films`. Settings gets CameraUI with the camera's page, long after its start: it is
   told then, and if the page was quicker, the switch is there the second time the page is opened.
@@ -889,3 +889,52 @@ use. The drawing is not: at the 3.1 to 5 ms a million pixels takes on the eight 
 that (5 to 6 ms at best) and the viewfinder drawn beside it: 33 ms do not hold it. What it would take: a drawing without the cells' interpolation (each pixel of the
 sensor is one of the film there), light and focus measured on a quarter of the frame, two buffers of 24.5 MB for the frames and some 12.4 MB for each picture of
 iOS's pools; then the measure above, behind a boot argument until a phone has passed it. Nothing of this is written.
+
+## Round 180: no camera at all, because HDR was offered (boot 199)
+
+With build 167 no viewfinder, no photograph and no film: every graph was given back at the same place, more than a thousand times, at full speed. The log had it:
+`stream: colour space 1`, `colour: the source node's update FAILED (-12780): node colour space properties 3`. Nobody had asked for HDR.
+
+**Who chose P3** (read in CMCapture, AVFCapture and CameraUI of 24B156; told in our words):
+
+1. cameracaptured describes the cameras once. One has *wide colour* if its profile says so -- the iPhone's whose profile is used here does -- and the
+   stream's `SupportedColorSpaces` has **more than one entry**. Which ones is not looked at. Round 179 had added 4, HLG in BT.2020's colours, to the 0 of before.
+2. Every format of 420f of such a camera then lists sRGB and P3. One of 'x420' lists HLG and nothing else, whether the camera has wide colour or not.
+3. AVCaptureSession, inside the app, takes P3 for a camera with wide colour whose format lists it, unless the app has said that it chooses itself. The Camera app
+   leaves it to the session for all that is not HDR or ProRes; so do most others.
+4. The source node makes its *properties* out of that: P3 with BT.601's matrix (3) here. It compares them with what the stream says of each output, and ours are sRGB.
+   For a camera without wide colour the properties are 0, and nothing is compared: that is why it worked until build 166.
+
+It is the same for the front camera, the ultra-wide and the telephoto: the same answer, the same profile. Nothing of it is in a format's own keys or in the x420 format.
+
+**What was done.** `SupportedColorSpaces` is sRGB alone again, so iOS is told to the letter what build 166 told it. No camera has wide colour, no 420f format lists P3, and an app
+that sets `activeColorSpace` to P3 without looking gets AVFoundation's own "not supported", as on an iPhone without it. HDR needs wide colour at one place only, step 4,
+where a source in HLG would get 0 as well. All of cameracaptured asks one class method there, which is told the source's colour space: for HLG, and for nothing else, it is now told that the camera
+has wide colour and BT.2020's space (`camera_colour.c`, `w_wide()`). Should the method not be as it is known, films in HDR are not offered.
+
+**The net** (`camera_graphs.h`). A graph has come to nothing when it is given back before any output was switched on, or after running for two seconds without a picture. Two of those, if
+nothing has worked since cameracaptured's start, or two in HDR if none in HDR has, and the offer is taken back for this kernel: the mark `b2l-lens-8` is written, the Camera app hears of it, and
+cameracaptured ends itself once, to start again without (what it told the programs at its start cannot be unsaid). Whoever leaves early counts for nothing. And from the third
+graph without a picture on, the next one waits: 50 ms, then twice as long each time, a second at most; the lines of each are not said any more after the eighth.
+
+To read: `films in HDR: offered`, then **no** `colour space 1` and **no** `FAILED`, and `PrimaryScaler: the first picture given`. If something else is wrong: `a graph came to nothing (format N): ...`, twice,
+then `films in HDR: TAKEN BACK for this kernel: two graphs failed and none has worked; cameracaptured starts again without them`, then `films in HDR: not offered: this kernel has tried it`.
+
+Tests: `test_camera_spaces.py` (iOS's four steps in our words, with the phone's case: they come to the log's numbers), `test_camera_graphs.py`, `test_camera_films.py`.
+
+### P3, as on the iPhone: work to do
+
+The sensors see more than sRGB, and an iPhone's photographs are in P3. What it takes, all of it together, because iOS turns everything over at once:
+
+- `SupportedColorSpaces` { 0, 1 } (and 4, with HDR): then every automatic graph is in P3, of 420f. One of 420v stays in sRGB, and has properties 1 (its longer side under 960) or 2, sRGB with **BT.709's** matrix: another
+  picture than ours, which are all BT.601's. Apps that ask for 420v ask for that too, and this is the first thing that would go wrong.
+- The picture: the matrix from the sensor's colours to sRGB (`isp_set_ccm()` and what the white balance makes of it) followed by sRGB to P3, before the curve; the curve is the same. One matrix instead of another
+  costs nothing in the drawing. But what the photographs get after the curve (round 170's look, the colour of their lights) was tuned on sRGB's numbers, and a colour that is
+  cut at sRGB's edge today would not be: that is the gain, and the part that wants looking at on a phone's screen.
+- What is said of it: properties 3 for the scalers, the tap and the photograph (P3, BT.709's curve, BT.601's matrix) in `VideoOutputsColorInfo` and on each picture; the photograph's own question as with HDR.
+- Who takes the pictures: the viewfinder's transfer (`camera_transfer.c`) hands the attachments on and does not convert, and the scaler (`camera_scale.c`) keeps the picture's colours where a session
+  names others, which is right only if they all say the same; the block's encoder writes
+  primaries 12 into the stream; iOS's JPEG and HEIC writers put P3's profile into the file from the attachments; the RAW's preview and the thumbnails are made of the photograph.
+- To be shown before it is offered: a chart in sRGB's colours comes out the same by either way on every one of those paths, and the net above.
+
+None of this is written.

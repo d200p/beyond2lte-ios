@@ -68,6 +68,7 @@
 #include <unistd.h>
 #include "camera_exif.h"        /* what the photographs' files say of how they were taken */
 #include "camera_films.h"       /* films in HDR */
+#include "camera_graphs.h"      /* graphs that come to nothing */
 #include "camera_isp.h"
 #include "camera_lenses.h"
 #include "camera_moon.h"
@@ -232,6 +233,23 @@ static CFNumberRef
 number_f(double v)
 {
 	return CFNumberCreate(NULL, kCFNumberDoubleType, &v);
+}
+
+/* some numbers in a row; given away with it */
+CFArrayRef hakios_camera_numbers(const int *n, size_t count);
+
+CFArrayRef
+hakios_camera_numbers(const int *n, size_t count)
+{
+	CFMutableArrayRef a = CFArrayCreateMutable(NULL, (CFIndex)count, &kCFTypeArrayCallBacks);
+
+	for (size_t i = 0; i < count; i++) {
+		CFNumberRef one = number_i(n[i]);
+
+		CFArrayAppendValue(a, one);
+		CFRelease(one);
+	}
+	return a;
 }
 
 static void
@@ -420,6 +438,7 @@ bool hakios_camera_steady_asked(void);                  /* camera27.c: the graph
 CFDictionaryRef (*hakios_camera_colour_info)(int space);        /* VideoOutputsColorInfo the graph has not set (NULL: empty); space: s->colour_space */
 CFDictionaryRef hakios_camera_frame_colour;             /* iOS 27: every picture's colour attachments (camera_colour.c) */
 CFDictionaryRef (*hakios_camera_colours_of)(int properties);    /* iOS's attachments for its number of them (the same) */
+extern bool hakios_camera_hdr_way;      /* the way iOS takes to HLG is as it is known (the same) */
 volatile int hakios_camera_still_colours = COLOURS_SRGB_601;    /* what a photograph's are to be (the same; camera_films.h) */
 
 #ifdef HAKIOS_CAMERA_N104     /* iOS 27's graph also configures IntermediateTap, and reads every configuration back */
@@ -583,6 +602,7 @@ struct stream {
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	volatile bool   ending;         /* it is about to stop, and waits for a photograph (hakios_camera_graph_stops()) */
 	bool            worker_started;
+	struct graph    graph;          /* the one that is being made, or runs (camera_graphs.h; under graphs_lock) */
 	bool            steady;         /* the graph that runs was asked for a film held steady (camera_steady.h) */
 	bool            recording;      /* VideoRecordingInProgress: the frames are a film's, and are not to stand still for a photograph */
 	struct photos   photos;         /* photographs of every pixel, being made */
@@ -590,6 +610,10 @@ struct stream {
 	float           torch_level;    /* TorchLevel as last taken by the kernel (0 to 1) */
 	uint64_t        frames, stills_given;
 };
+
+/* what the graphs came to since this cameracaptured started (camera_graphs.h); the lock is taken last */
+static struct graphs graphs;
+static pthread_mutex_t graphs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct stream *
 stream_of(CMBaseObjectRef o)
@@ -753,12 +777,8 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "ZoomFactor")) {
 		value = number_f(s->zoom);
 	} else if (key_is(key, "SupportedColorSpaces")) {
-		/* (4, where a film in HDR is offered: HLG in BT.2020's colours; without it iOS would want it in P3's) */
-		CFNumberRef space[2] = { number_i(0), number_i(4) };
-
-		value = CFArrayCreate(NULL, (const void **)space, hakios_camera_hdr() != 0 ? 2 : 1, &kCFTypeArrayCallBacks);
-		CFRelease(space[0]);
-		CFRelease(space[1]);
+		/* (sRGB alone, whatever films are offered: with a second entry iOS wants every graph in P3; camera_films.h) */
+		value = hakios_camera_numbers(films_spaces, sizeof(films_spaces) / sizeof(films_spaces[0]));
 	} else if (key_is(key, "ColorSpace")) {
 		value = number_i(s->hdr_chosen ? s->colour_space : 0);
 	} else if (key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
@@ -858,8 +878,14 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			return ERR_PARAM;
 		}
 		s->format_index = (int)i;
-		say("stream: format %lld", (long long)i);
 		s->hdr_chosen = dict_number(CFArrayGetValueAtIndex(s->formats, (CFIndex)i), "VideoMaxFrameRate", 0) == FILMS_HDR_FPS;
+		pthread_mutex_lock(&graphs_lock);
+		graph_asked(&s->graph, s->hdr_chosen);
+		const bool quiet = graphs.row >= GRAPH_QUIET;
+		pthread_mutex_unlock(&graphs_lock);
+		if (!quiet) {
+			say("stream: format %lld", (long long)i);
+		}
 		if (s->hdr_chosen) {
 			hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, true);         /* (until its first picture is given) */
 		}
@@ -901,7 +927,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			return 0;
 		}
 #ifdef HAKIOS_CAMERA_N104
-		scioncam_say_outputs(s->camera->name, key, value);
+		if (graphs.row < GRAPH_QUIET) {
+			scioncam_say_outputs(s->camera->name, key, value);
+		}
 #endif
 		pthread_mutex_lock(&s->lock);
 		CFIndex n = CFDictionaryGetCount(value);
@@ -955,6 +983,11 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 					CFNumberGetValue(values[i], kCFNumberSInt64Type, &on);
 				}
 				out->enabled = on != 0;
+				if (out->enabled) {
+					pthread_mutex_lock(&graphs_lock);
+					s->graph.on = true;
+					pthread_mutex_unlock(&graphs_lock);
+				}
 			} else {
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
@@ -1713,6 +1746,11 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 	picture_end(&m, metadata);
 	picture_give(out, &m, f->time);
+	if (strcmp(out->name, "StillImage") != 0 && !s->graph.given) {
+		pthread_mutex_lock(&graphs_lock);
+		graph_gives(&s->graph, &graphs);
+		pthread_mutex_unlock(&graphs_lock);
+	}
 	return true;
 }
 
@@ -1853,34 +1891,109 @@ hakios_camera_sixty(void)
 
 /*
  * The same kind of answer: every camera there is, or none. On trial, and by measure: a graph in HDR that never gets to a picture, twice, or pictures that
- * take too long, and this kernel does not offer it any more. Not without the video block's encoder of ten bits: iOS's own would have to do it, and that
- * is the processor again. cam_hdr_film: 0 never; 1, as here, for who chooses "HDR Video" in Settings; 2 for who has not chosen anything too.
+ * take too long, and this kernel does not offer it any more; nor after two graphs of any kind that failed when nothing had worked yet (camera_graphs.h).
+ * Not without the video block's encoder of ten bits: iOS's own would have to do it, and that is the processor again. cam_hdr_film: 0 never; 1, as here,
+ * for who chooses "HDR Video" in Settings; 2 for who has not chosen anything too.
  */
+static struct {
+	pthread_mutex_t lock;
+	bool            decided;
+	uint32_t        is;             /* the sensors, a bit each */
+} films = { PTHREAD_MUTEX_INITIALIZER, false, 0 };
+
+/* the Camera app hears of it, one that is open too (films.lock is held) */
+static void
+films_tell(uint32_t state)
+{
+	static int notice = -1;
+
+	if (notice < 0 && notify_register_check(FILMS_NOTICE, &notice) != NOTIFY_STATUS_OK) {
+		notice = -1;
+		return;
+	}
+	(void)notify_set_state(notice, state);
+	(void)notify_post(FILMS_NOTICE);
+}
+
 uint32_t
 hakios_camera_hdr(void)
 {
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	static bool decided;
-	static uint32_t is;
-	static int notice;
-
-	pthread_mutex_lock(&lock);
-	if (!decided) {
+	pthread_mutex_lock(&films.lock);
+	if (!films.decided) {
 		const long wanted = scion_boot_arg_number("cam_hdr_film", 1);
 		const bool block = scion_boot_arg_number("b2l_mfc_enc", 1) != 0 && scion_boot_arg_number("b2l_mfc_enc_hevc", 1) != 0 &&
 		    scion_boot_arg_number("b2l_mfc_enc_ten", 1) != 0 && scion_boot_arg_number("b2l_mfc_10bit", 1) != 0, fell = hakios_camera_tries(HAKIOS_CAMERA_TRY_HDR) >= HAKIOS_CAMERA_TRIES;
 
-		decided = true;
-		is = wanted > 0 && block && !fell ? 0x1e : 0;
-		if (notify_register_check(FILMS_NOTICE, &notice) == NOTIFY_STATUS_OK) {
-			(void)notify_set_state(notice, is | (is != 0 && wanted == 2 ? FILMS_UNASKED : 0));
-		}
-		say("films in HDR: %s", is != 0 ? "offered, 1920x1080 at 30" : wanted <= 0 ? "not offered (cam_hdr_film=0)" : !block ?
-		    "not offered: the video block is not to encode ten bits" : "not offered: it ended cameracaptured twice, or was too slow");
+		films.decided = true;
+		films.is = wanted > 0 && block && hakios_camera_hdr_way && !fell ? 0x1e : 0;
+		films_tell(films.is | (films.is != 0 && wanted == 2 ? FILMS_UNASKED : 0));
+		say("films in HDR: %s", films.is != 0 ? "offered, 1920x1080 at 30" : wanted <= 0 ? "not offered (cam_hdr_film=0)" : !block ?
+		    "not offered: the video block is not to encode ten bits" : !hakios_camera_hdr_way ? "not offered: iOS makes its graphs in another way" :
+		    "not offered: this kernel has tried it: no camera with it, or too slow");
 	}
-	const uint32_t answer = is;
-	pthread_mutex_unlock(&lock);
+	const uint32_t answer = films.is;
+	pthread_mutex_unlock(&films.lock);
 	return answer;
+}
+
+static void *
+films_go(void *none)
+{
+	(void)none;
+	usleep(300000);         /* (the line above gets out, and the stream that is given back) */
+	_exit(0);
+}
+
+/*
+ * The offer is taken back. What iOS was told at cameracaptured's start -- a format more for each camera -- is with every program by now: launchd starts
+ * cameracaptured again, and that one does not offer it. Once: only if the mark that says so can be read back.
+ */
+static void
+films_back(const char *why)
+{
+	pthread_t going;
+
+	hakios_camera_refused(HAKIOS_CAMERA_TRY_HDR);
+	pthread_mutex_lock(&films.lock);
+	films.is = 0;
+	films_tell(0);
+	pthread_mutex_unlock(&films.lock);
+	const bool again = hakios_camera_tries(HAKIOS_CAMERA_TRY_HDR) >= HAKIOS_CAMERA_TRIES;
+
+	say("films in HDR: TAKEN BACK for this kernel: %s; cameracaptured %s", why, again ? "starts again without them" : "goes on: no mark can be written");
+	if (again && pthread_create(&going, NULL, films_go, NULL) == 0) {
+		(void)pthread_detach(going);
+	}
+}
+
+/* ---- graphs that come to nothing (camera_graphs.h) ---- */
+
+static uint64_t camera_now_ms(void);
+
+static void
+graph_end(struct stream *s)
+{
+	const bool offered = hakios_camera_hdr() != 0;
+
+	pthread_mutex_lock(&graphs_lock);
+	const struct graph was = s->graph;
+	const int end = graph_ends(&s->graph, &graphs, offered, camera_now_ms());
+	const unsigned row = graphs.row;
+	pthread_mutex_unlock(&graphs_lock);
+
+	if (end == GRAPH_SAYS_NOTHING) {
+		if (was.asked && was.hdr) {
+			hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, false);
+		}
+		return;
+	}
+	if (row < GRAPH_QUIET || row % 100 == 0) {
+		say("a graph came to nothing (format %d%s): %s; %u without a picture one after the other", s->format_index, was.hdr ? ", HDR" : "",
+		    was.started ? "it ran, and no picture could be given" : "it was given back before its outputs were switched on", row);
+	}
+	if (end == GRAPH_TAKE_BACK) {
+		films_back(was.hdr ? "two graphs in HDR failed" : "two graphs failed and none has worked");
+	}
 }
 
 /* so many numbers in a row; given away with it */
@@ -3133,10 +3246,14 @@ stream_begin(CMBaseObjectRef o, bool graph)
 {
 	struct stream *s = stream_of(o);
 
-	bool running;
+	bool running, moving = false;
 
 	pthread_mutex_lock(&s->lock);
 	if (graph) {
+		for (int i = 0; i < OUTPUTS; i++) {
+			moving = moving || (strcmp(s->out[i].name, "StillImage") != 0 && s->out[i].handler != NULL && s->out[i].config != NULL &&
+			    (s->out[i].enabled || i == 0));
+		}
 		s->graph_running = true;
 		s->steady = hakios_camera_steady_asked();
 		s->out[output_index(CFSTR("StillImage"))].on_its_way = NULL;
@@ -3146,6 +3263,9 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	if (graph) {
 		say("stream: the graph starts the stream (format %d)", s->format_index);
 		hakios_camera_lens_try(s->camera->sensor, true);
+		pthread_mutex_lock(&graphs_lock);
+		graph_starts(&s->graph, moving, camera_now_ms());
+		pthread_mutex_unlock(&graphs_lock);
 	}
 	if (running) {
 		return 0;
@@ -3264,6 +3384,9 @@ stream_stop(CMBaseObjectRef o)
 		s->worker_started = false;
 	}
 	hakios_camera_lens_try(s->camera->sensor, false);
+	if (s->graph.started) {
+		graph_end(s);
+	}
 	if (s->out[0].delivered != 0) {
 		raw_tried(false);
 		hakios_camera_try(HAKIOS_CAMERA_TRY_SIXTY, false);
@@ -3485,6 +3608,13 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 {
 	(void)o;
 	hakios_camera_trace_callers("device: RequestStreams", NULL);
+
+	pthread_mutex_lock(&graphs_lock);
+	const uint32_t waits = graph_waits(&graphs, camera_now_ms());
+	pthread_mutex_unlock(&graphs_lock);
+	if (waits != 0) {
+		usleep(waits * 1000);           /* (after graphs that came to nothing: not again at once, for ever) */
+	}
 	if (requests++ < 3 || hakios_camera_trace) {
 		say("device: streams asked for (%ld)%s", streams ? (long)CFArrayGetCount(streams) : 0L, options ? ", with options" : "");
 		if (options != NULL) {
@@ -3538,6 +3668,13 @@ device_relinquish_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef
 		say("device: streams given back (%ld)", streams ? (long)CFArrayGetCount(streams) : 0L);
 	} else if (relinquishes % 1000 == 0) {
 		say("device: streams given back %u times", relinquishes);
+	}
+	for (CFIndex i = 0; streams != NULL && i < CFArrayGetCount(streams); i++) {
+		CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
+
+		if (st != NULL && stream_of(st)->graph.asked && !stream_of(st)->graph.started) {
+			graph_end(stream_of(st));
+		}
 	}
 	return 0;
 }

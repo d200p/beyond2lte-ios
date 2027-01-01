@@ -112,7 +112,7 @@ def agree():
     for what in ('CFSTR("Video-HDR")', 'CFSTR("1080p30HDR")', 'CFSTR("MaxFrameRate"), FILMS_HDR_FPS', 'CFSTR("MaxFrameRateOverride"), 30', 'CFSTR("PixelFormatType"), 0x78343230', "1920", "1080", "steady_offered()"):
         assert what in piece, what
     device = read["camera_device.c"]
-    for what in ("hakios_camera_hdr() != 0 ? 2 : 1", "hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, true)", "hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, false)", "hakios_camera_refused(HAKIOS_CAMERA_TRY_HDR)",
+    for what in ("hakios_camera_numbers(films_spaces, ", "hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, true)", "hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, false)", "hakios_camera_refused(HAKIOS_CAMERA_TRY_HDR)",
                  'scion_boot_arg_number("cam_hdr_film", 1)', 'scion_boot_arg_number("b2l_mfc_enc_ten", 1)', "s->hdr_chosen ? s->colour_space : 0"):
         assert what in device, what
     # a graph without HDR is told what it always was

@@ -38,6 +38,11 @@
  * (camera_device.c, isp_render_hlg()): those are the answer for them. For the photograph it is whatever the node asks for, which hangs on more
  * than is seen here (24B156: 7, 3 or the scalers' own); what it was is remembered, and the photographs are made over into it
  * (camera_films.h, still_colours_rows()). NOT RUN ON A PHONE either.
+ *
+ * Round 180: the node has properties for HLG only of a camera with wide colour, and these are not to be that for the sake of every other graph
+ * (camera_films.h says why, and boot 199 what comes of it). Everybody in cameracaptured gets a graph's properties from one class method, which is told
+ * whether the camera has wide colour and in which space the source is: for a source in HLG, and for no other, it is told yes. Without that method as
+ * it is known films in HDR are not offered (hakios_camera_hdr_way).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
@@ -49,6 +54,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include "camera_films.h"
+#include "camera_lenses.h"
 #include "scion_bootline.h"
 #include "camera_trace.h"
 
@@ -58,7 +65,10 @@ void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1,
 extern CFDictionaryRef (*hakios_camera_colour_info)(int space);                          /* camera_device.c */
 extern CFDictionaryRef hakios_camera_frame_colour;                                      /* camera_device.c */
 extern CFDictionaryRef (*hakios_camera_colours_of)(int properties);                      /* camera_device.c */
+extern CFArrayRef hakios_camera_numbers(const int *n, size_t count);                    /* camera_device.c */
 extern volatile int hakios_camera_still_colours;                                        /* the same: 1, or what an HDR graph asked for */
+
+bool hakios_camera_hdr_way;      /* (for camera_device.c) */
 
 #define SRGB_601        1       /* BWColorSpaceProperties: "sRGB/601" (24A446's BWColorSpacePropertiesToString) */
 
@@ -66,7 +76,7 @@ static bool any_colour;         /* cam_colour_any=1: the diagnostic entries (bel
 
 static __thread id current_node;        /* the source node whose stream is being brought up to date on this thread */
 static ptrdiff_t properties_offset = -1;
-static IMP o_allocate, o_attachments;
+static IMP o_allocate, o_attachments, o_wide;
 
 /* what +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:] gave last on this thread, and what it was asked */
 static __thread CFTypeRef last_attachments;
@@ -91,6 +101,28 @@ w_attachments(id self, SEL sel, int properties)
 	}
 	asked += current_node != nil;
 	return r;
+}
+
+struct size32 {
+	int32_t width, height;
+};
+
+static int
+w_wide(id self, SEL sel, bool wide, int space, uint32_t from, struct size32 size, uint32_t to, id spaces)
+{
+	static CFArrayRef hlg;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	const bool made = !wide && films_wide(wide, space, hakios_camera_hdr() != 0);
+
+	if (made && spaces != nil) {
+		pthread_mutex_lock(&lock);
+		if (hlg == NULL) {
+			hlg = hakios_camera_numbers(films_spaces_hlg, sizeof(films_spaces_hlg) / sizeof(films_spaces_hlg[0]));
+		}
+		spaces = (id)hlg;
+		pthread_mutex_unlock(&lock);
+	}
+	return ((int (*)(id, SEL, bool, int, uint32_t, struct size32, uint32_t, id))o_wide)(self, sel, wide || made, space, from, size, to, spaces);
 }
 
 /* ---- the entry every output gets: equal to the attachments just asked for ----------------------------------------- */
@@ -330,6 +362,25 @@ scioncam_colour_info(void)
 			any_colour = scion_boot_arg_number("cam_colour_any", 0) > 0;
 			hakios_camera_colour_info = colour_info;
 			hakios_camera_colours_of = colours_of;
+			const SEL wide = sel_registerName("colorSpacePropertiesForSourceThatSupportsWideColor:sourceColorSpace:sourcePixelFormat:"
+			    "sourceDimensions:requestedPixelFormat:supportedColorSpaces:");
+			const Method w = class_getClassMethod(format, wide);
+			static const char *const takes[] = { "@", ":", "B", "i", "I", "{?=ii}", "I", "@" };
+			bool same = w != NULL && method_getNumberOfArguments(w) == sizeof(takes) / sizeof(takes[0]);
+
+			for (unsigned i = 0; same && i < sizeof(takes) / sizeof(takes[0]); i++) {
+				char is[24] = "";
+
+				method_getArgumentType(w, i, is, sizeof(is));
+				same = strcmp(is, takes[i]) == 0;
+			}
+			if (same) {
+				o_wide = method_getImplementation(w);
+				method_setImplementation(w, (IMP)w_wide);
+				hakios_camera_hdr_way = true;
+			} else {
+				say("colour: the properties of a graph are not made as on iOS 27.2.1: no films in HDR");
+			}
 			say("colour: the stream's colour info will be %s, and the pictures carry sRGB/601's attachments from the first "
 			    "session on", any_colour ? "the diagnostic's (cam_colour_any=1)" : "sRGB/601 for every output");
 		}
