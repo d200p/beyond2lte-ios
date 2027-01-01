@@ -373,7 +373,7 @@ get(struct apple80211req *request)
 	switch (request->req_type) {
 	case 43:
 	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
-		static const char name[256] = "hakios: ath11k for the WCN6750";
+		static const char name[256] = "b2l: the radio of a Galaxy S10";
 
 		return give(request, name, sizeof(name));
 	}
