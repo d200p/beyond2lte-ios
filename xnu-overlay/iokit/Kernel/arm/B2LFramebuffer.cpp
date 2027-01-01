@@ -347,9 +347,7 @@ public:
 	/* S10, build 40: the stripes after a wake, located. The panel's own state
 	 * read over DSI (power mode, signal mode, DSI error count, error flags),
 	 * and the scanout compared with the frame the GPU last put there. */
-	unsigned      fPanelReads;
 	bool dsimRead(uint8_t reg, uint8_t *buf, unsigned want, unsigned *got, uint32_t *intsrc, uint32_t *report);
-	void panelRead(const char *when);
 	B2LSurface   *fLastSource;      /* surface of the last GPU present, retained */
 	uint32_t      fLastSeed;
 	uint64_t      fLastGpuFrame;    /* fGpuFrames after it; 0 once a CPU copy followed */
@@ -1884,7 +1882,6 @@ AppleCLCD::applyBlank(void)
 		if (dark) {
 			done = firstLight() && done;
 		}
-		panelRead("lit");
 		bool held = holdFrames(false);
 		b2l_diag_record("B2L FB: DCS sleep out + display on %s, frames %s\n", done ? "sent" : "FAILED",
 		    held ? "released" : "never held");
@@ -1923,7 +1920,6 @@ AppleCLCD::applyBlank(void)
 	if (sleepPanel) {
 		IOSleep(50);                                    /* the black frame reaches the panel */
 		bool idle = holdFrames(true);
-		panelRead("before off");
 		bool dark, slept;
 		if (fPanelInit) {
 			unsigned sent = panelOff();
@@ -2026,46 +2022,6 @@ AppleCLCD::dsimRead(uint8_t reg, uint8_t *buf, unsigned want, unsigned *got, uin
 	fDsim[B2L_DSIM_INTSRC / 4] = B2L_DSIM_INT_RX_DATA_DONE;
 	*got = n;
 	return n > 0;
-}
-
-/* RDDPM 0x0a, RDDSM 0x0e, DSI error count 0x05, ERR_FG 0xee, ERR 0xea: what
- * Samsung's driver dumps when the panel misbehaves. */
-void
-AppleCLCD::panelRead(const char *when)
-{
-	static const struct { uint8_t reg, length; } regs[] = {
-		{ 0x0a, 1 }, { 0x0e, 1 }, { 0x0f, 1 }, { 0x05, 1 }, { 0xee, 1 }, { 0xea, 3 }, { 0x7a, 4 },
-	};
-	if (fDsim == NULL || !fPanelSleep || fPanelAsleep || fPanelReads >= 40) return;
-	fPanelReads++;
-	dcsWrite(kPanelKey2On, sizeof(kPanelKey2On));          /* 0x7a sits behind level 2 */
-	char line[200];
-	int n = 0;
-	for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]) && n < (int)sizeof(line) - 24; r++) {
-		uint8_t b[8];
-		unsigned got = 0;
-		uint32_t intsrc = 0, report = 0;
-		bool ok = dsimRead(regs[r].reg, b, regs[r].length, &got, &intsrc, &report);
-		n += snprintf(line + n, sizeof(line) - n, " %02x=", regs[r].reg);
-		if (ok) {
-			for (unsigned i = 0; i < got; i++) n += snprintf(line + n, sizeof(line) - n, "%02x", b[i]);
-		} else {
-			n += snprintf(line + n, sizeof(line) - n, "?(int %08x)", intsrc);
-		}
-		if (report) n += snprintf(line + n, sizeof(line) - n, "!%04x", report);
-	}
-	dcsWrite(kPanelKey2Off, sizeof(kPanelKey2Off));
-	uint32_t intsrc = fDsim[B2L_DSIM_INTSRC / 4];
-	b2l_diag_record("B2L PANEL READ %s:%s dsim intsrc=%08x%s\n", when, line, intsrc,
-	    (intsrc & B2L_DSIM_INT_UNDER_RUN) ? " UNDERRUN" : "");
-	/* Round 171: whether the link's clock generator may sleep between two pictures as in the stock kernel (DSIM 0x4c bit 29, DECON
-	 * 0x90 bit 0) and its clock lane be let go (0x20 bit 25); and the panel's own word that its supply is there (gpg2-2). Only read. */
-	static volatile uint32_t *pin;
-	if (pin == NULL) {
-		pin = panelPowerPlace(0x104300c4ull);
-	}
-	b2l_diag_record("B2L PANEL LINK %s: dsim 4c=%08x 20=%08x decon 90=%08x, the panel's supply %s\n", when, fDsim[0x4c / 4],
-	    fDsim[0x20 / 4], fDecon != NULL ? fDecon[0x90 / 4] : 0, pin == NULL ? "unknown" : *pin >> 2 & 1u ? "there" : "GONE");
 }
 
 void

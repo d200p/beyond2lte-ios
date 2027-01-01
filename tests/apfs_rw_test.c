@@ -1620,6 +1620,8 @@ case_mapped(void)
 	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_FILES, &files) == 0 && files.filled == 0 && files.buffer == 1);
 	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_TAGGED, &tagged) == 0 && tagged.filled == 0 && tagged.next == 0 && tagged.buffer == 1);
 	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_BYTES, some) == 0 && some[0] == 0 && some[0x80] == 0 && some[231] == 0);
+	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_ABOVE, &(struct rw_purgeable_above){ 1, 5ull << 30 }) == 0);
+	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_ABOVE, &(struct rw_purgeable_above){ 0, 0 }) == ENOTSUP);
 	CHECK(ioctl_it(root, RW_APFSIOC_CLONE_GROUP, some) == ENOTSUP && ioctl_it(root, RW_APFSIOC_FETCHED_AHEAD, some) == ENOTSUP);
 	vnode_put(three);
 	vnode_put(two);

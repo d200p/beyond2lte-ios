@@ -3364,6 +3364,11 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RW_APFSIOC_PURGEABLE_BYTES      0xc0e84a70u
 #define RW_APFSIOC_CLONE_GROUP          0xc0684a87u
 #define RW_APFSIOC_FETCHED_AHEAD        0xc0f84a7eu
+/* deleted, when it starts: "say so when more than this is purgeable" {1, bytes}. Heard: nothing here ever is, so there is never anything to say. */
+#define RW_APFSIOC_PURGEABLE_ABOVE      0xc0104a84u
+struct rw_purgeable_above {
+	uint64_t what, bytes;
+};
 struct rw_purgeable_files {
 	uint64_t ours_not[5];
 	uint32_t zero, filled;          /* (in: how large the buffer is) */
@@ -3372,7 +3377,7 @@ struct rw_purgeable_files {
 struct rw_purgeable_tagged {
 	uint64_t ours_not[5], next, filled, buffer;
 };
-_Static_assert(sizeof(struct rw_purgeable_files) == 56 && sizeof(struct rw_purgeable_tagged) == 64, "the requests iOS 27 sends");
+_Static_assert(sizeof(struct rw_purgeable_above) == 16 && sizeof(struct rw_purgeable_files) == 56 && sizeof(struct rw_purgeable_tagged) == 64, "the requests iOS 27 sends");
 #define RW_HFSIOC_SET_VERY_LOW_DISK     _IOW('h', 20, uint32_t)
 #define RW_HFSIOC_SET_LOW_DISK          _IOW('h', 21, uint32_t)
 #define RW_HFSIOC_SET_DESIRED_DISK      _IOW('h', 22, uint32_t)
@@ -3599,7 +3604,7 @@ rw_dir_stats(vnode_t vp, struct rw_dir_stats *ds)
 		return 0;               /* (to begin to count: there is nothing to begin) */
 	}
 	if (ds->flags & (RW_DS_BY_ORIGIN | RW_DS_BY_KEY)) {
-		return ENOTSUP;         /* what goes with clone maps and attribution tags, which this volume says it has not */
+		return ENOTSUP;         /* by a tag put on files, which nobody here keeps */
 	}
 	if (node->n_type != VDIR) {
 		return ENOTDIR;
@@ -3683,6 +3688,8 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		((struct rw_purgeable_tagged *)(void *)ap->a_data)->next = 0;
 		((struct rw_purgeable_tagged *)(void *)ap->a_data)->filled = 0;
 		return 0;
+	case RW_APFSIOC_PURGEABLE_ABOVE:
+		return ((struct rw_purgeable_above *)(void *)ap->a_data)->what == 1 ? 0 : ENOTSUP;
 	case RW_APFSIOC_PURGEABLE_BYTES:
 		bzero(ap->a_data, 232);
 		return 0;

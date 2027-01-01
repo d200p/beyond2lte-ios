@@ -1,0 +1,21 @@
+S10 port, round 179: a list of snapshots with none in it.
+
+getattrlistbulk(FSOPT_LIST_SNAPSHOT), which is fs_snapshot_list(): the volumes here have no snapshots, and nothing makes one.
+iOS's cleaner of the disk (deleted) took "not supported" for a fault each time it looked for room.
+
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -4307,6 +4307,13 @@
+ 
+ 		/* switch directory to snapshot directory */
+ 		error = vnode_get_snapdir(dvp, &snapdvp, ctx);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/* This APFS makes no snapshots: a list with none in it, and not "what is that?" (deleted, every time it looks for room). */
++		if (error == ENOTSUP && strcmp(vfs_statfs(vnode_mount(dvp))->f_fstypename, "apfs") == 0) {
++			error = 0;
++			goto out;
++		}
++#endif
+ 		if (error) {
+ 			goto out;
+ 		}

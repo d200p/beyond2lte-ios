@@ -184,7 +184,7 @@ The system starts from APFS (25 December 2026, boot 163). Its log had four thing
 - **Room.** The levels at which iOS is told that the room runs out (`HFSIOC_GET_LOW_DISK` and its kin, for Camera and `deleted`) are
   kept, and crossing one is announced after the commit.
 
-What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Not here: snapshots (`fs_snapshot_list`).
+What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Snapshots: there are none, and the list of them is empty (`fs_snapshot_list`, `patches/0118`, round 179).
 
 ## Round 154: Files stood still on a tap (boot 164)
 
@@ -327,7 +327,11 @@ shares its blocks with a clone counts whole in each place, and the part that is 
 The log: `B2L STORAGE: disk0 of 127943 MB in the registry, with the system volume; the sizes of the apps are measured`, once at a start, and
 `B2L APFS: a directory's sum was asked, number N: ... names, ... KiB, counted in ... us; ... ms for them all` for the 1st, 10th, 100th, 1000th
 and each 10,000th. Boot-args: `b2l_disk0=0` (none of it), `b2l_app_sizes=0` (the disk, without spaceattributiond), `b2l_dir_sums=0` (zeroes
-again). Tests: `tests/test_apfs_rw.py`, case `sums`, and `broken`: the driver with a fault put in, which the case has to find;
+again). Seen in boot 197 (build 166): the size of the flash was right and the apps' list never came. spaceattributiond ends at once on a volume that does
+not say that it can tell a clone (`VOL_CAP_FMT_CLONE_MAPPING`), who asked it asks on, and launchd started it 7,637 times in a day. Since round 179
+the volume says so, and can (`apfs_fs_clone`: `ATTR_CMNEXT_CLONEID` and `_CLONE_REFCNT` by the file's first block; `b2l_clone_map=0` leaves it out). What
+it goes on to ask is answered with what there is: no purgeable files, no lists of a group of clones (ENOTSUP, which it has a branch for). CacheDelete's
+"say so when more than this is purgeable" is heard, and never comes true. Tests: `tests/test_apfs_rw.py`, cases `sums` and `mapped`, and `broken`: the driver with a fault put in, which the case has to find;
 `tests/test_storage_registry.py`.
 ## Round 177: our own old libraries, off the system volume
 
