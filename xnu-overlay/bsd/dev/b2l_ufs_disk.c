@@ -30,6 +30,7 @@
 #include "../kern/b2l_native_cache.h"
 #include "b2l_build_profile.h"
 #include "../kern/b2l_cache_core.h"
+#include <kern/kalloc.h>
 #include <os/atomic_private.h>
 extern void thread_set_thread_name(thread_t, const char *);
 

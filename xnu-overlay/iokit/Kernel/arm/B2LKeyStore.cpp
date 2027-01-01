@@ -17,6 +17,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <arm64/b2l_arm64e_compat.h>
 #include <sys/codesign.h>
+#include <sys/errno.h>
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -29,6 +30,8 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" uint8_t b2l_amfi_cred_fence(struct ucred *);         /* bsd/kern/b2l_amfi.c: 0, one of iOS's own */
 extern "C" void b2l_code_before_init(void);
 extern "C" int b2l_code_file(unsigned place, uint8_t *bytes, bool write);       /* bsd/kern/b2l_code_file.h */
+extern "C" void apfs_rw_vault_unlock(void);     /* bsd/miscfs/apfs/apfs_rw.c, docs/vault.md: the files sealed under the code */
+extern "C" bool apfs_rw_early;
 #endif
 #include "B2LMemoryIO.h"
 extern "C" {
@@ -112,7 +115,10 @@ static void acm_in(void *){IOLockLock(acm_lock);}
 static void acm_out(void *){IOLockUnlock(acm_lock);}
 /* what keybagd and SpringBoard listen for: the state is another one; the first unlock since the start */
 static void code_tell(void *,bool first)
-{if(code_service)code_service->messageClients(first?0xe3ffd00fu:0xe3ffd00du);}
+{
+    if(first)apfs_rw_vault_unlock();    /* (before anybody who then reads those files hears of it) */
+    if(code_service)code_service->messageClients(first?0xe3ffd00fu:0xe3ffd00du);
+}
 static void code_say(void *,const char *what,uint32_t a,uint32_t b)
 {IOLog("B2L CODE: %s: %u, %u\n",what,a,b);}
 static const struct b2l_code_board code_board={
@@ -136,6 +142,23 @@ extern "C" void b2l_code_before_init(void)
     }
     PE_parse_boot_argn("b2l_code_forget",&forget,sizeof(forget));
     b2l_aks_code_start(&code_board,forget==1);
+    /* Round 179: with no code to ask for, sealed files are opened now; with one, who wants a protected file before it is entered is noted */
+    if(b2l_aks_code_locked())apfs_rw_early=true;
+    else apfs_rw_vault_unlock();
+}
+/* For apfs_rw.c (b2l_vault.h says what it answers) */
+extern "C" bool b2l_code_there(void);
+extern "C" int b2l_code_vault(bool wrap,uint8_t key[32],uint8_t item[52]);
+extern "C" bool b2l_code_there(void){return b2l_aks_code_set();}
+extern "C" int b2l_code_vault(bool wrap,uint8_t key[32],uint8_t item[52])
+{
+    switch(b2l_aks_code_vault(wrap,key,item)){
+    case B2L_AKS_SUCCESS:return 0;
+    case B2L_AKS_NOT_PERMITTED:return EPERM;
+    case B2L_AKS_LOST:return ESTALE;
+    case B2L_AKS_UNSUPPORTED:return ENOTSUP;
+    default:return EINVAL;
+    }
 }
 
 /* ---- the cable (bsd/dev/b2l_usb_gadget.c) ---- */

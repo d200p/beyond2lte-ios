@@ -45,6 +45,24 @@ static bool PE_parse_boot_argn(const char*name,void*v,size_t){if(strcmp(name,boo
 static uint8_t file[2][4096];static bool file_there=false;
 static int b2l_code_file(unsigned place,uint8_t*bytes,bool write){if(!write&&!file_there)return 2;file_there=true;
  memcpy(write?file[place]:bytes,write?bytes:file[place],4096);return 0;}
+/* the data volume's side (round 179): its key is asked for when it is told that the phone is open */
+#ifndef EPERM
+#define EPERM 1
+#endif
+#ifndef EINVAL
+#define EINVAL 22
+#endif
+#ifndef ENOTSUP
+#define ENOTSUP 45
+#endif
+#ifndef ESTALE
+#define ESTALE 70
+#endif
+extern "C" int b2l_code_vault(bool wrap,uint8_t key[32],uint8_t item[52]);
+extern "C" bool b2l_code_there(void);
+extern "C" bool apfs_rw_early;bool apfs_rw_early=false;
+static unsigned vault_told=0;static int vault_opens=-1;static uint8_t vault_item[52],vault_key[32];static unsigned first_then=0;
+extern "C" void apfs_rw_vault_unlock(void);
 static unsigned out_there=0;
 static void*IOMallocData(size_t n){out_there++;return malloc(n);}
 static void*IOMallocZeroData(size_t n){out_there++;return calloc(1,n);}
@@ -87,6 +105,7 @@ class IOService:public OSObject{public:
  int messageClients(unsigned what){(what==0xe3ffd00f?told_first:told)++;return 0;}
  static inline unsigned registered=0,told=0,told_first=0;
 };
+extern "C" void apfs_rw_vault_unlock(void){vault_told++;apfs_rw_early=false;first_then=IOService::told_first;memset(vault_key,0,32);vault_opens=b2l_code_vault(false,vault_key,vault_item);}
 class IOUserClient:public IOService{public:
  virtual bool initWithTask(task_t,void*,UInt32,OSDictionary*){return baseInit;}
  virtual void free(){}virtual IOReturn clientClose(){return 0;}
@@ -116,6 +135,8 @@ int main(){
  uc.free();assert(allocated==1&&freed==1&&!held);allocated=freed=0;
  /* the whole of it: a code through the door, on a file, with the chip's number, and what is told to whom listens */
  b2l_code_before_init();assert(!file_there);
+ assert(vault_told==1&&!apfs_rw_early&&vault_opens==EINVAL&&!b2l_code_there());uint8_t number[32];for(int i=0;i<32;i++)number[i]=(uint8_t)(i*7+1);
+ assert(b2l_code_vault(true,number,vault_item)==EPERM);           /* no record yet: nothing to wrap it with */
  AppleKeyStoreUserClient door;assert(door.initWithTask(nullptr,nullptr,0,nullptr)&&door.start(&service));
  a={};assert(door.externalMethod(0,&a,nullptr,nullptr,nullptr)==0);
  const char code[]="13579",other[]="1357";uint64_t in[12]={0,4,0,0,0,(uint64_t)(uintptr_t)code,5};
@@ -124,13 +145,17 @@ int main(){
  assert(call(15,12,1)==0&&a.scalarOutputCount==1&&out>1&&!file_there);
  in[0]=out;assert(call(5,5,0)==0&&file_there&&IOService::told==1);in[0]=0;
  assert(call(7,1,1)==0&&out==4&&!b2l_aks_code_locked());
+ assert(b2l_code_there()&&b2l_code_vault(true,number,vault_item)==0&&b2l_code_vault(false,vault_key,vault_item)==0&&!memcmp(vault_key,number,32));
  assert(call(32,1,0)==0&&IOService::told==2&&b2l_aks_code_locked());assert(call(7,1,1)==0&&out==5);
  b2l_code_before_init();assert(call(7,1,1)==0&&out==1);        /* a new start */
+ assert(vault_told==1&&apfs_rw_early&&b2l_code_vault(false,vault_key,vault_item)==EPERM);      /* shut, and who asks is noted */
  in[1]=(uint64_t)(uintptr_t)other;in[2]=4;in[3]=0;
  for(int i=0;i<5;i++)assert(call(9,4,0)==kIOReturnNotPermitted);
  assert(call(9,4,0)==(IOReturn)0xe007c008);clock_ns+=60*NSEC_PER_SEC;
  in[1]=(uint64_t)(uintptr_t)code;in[2]=5;
- assert(call(9,4,0)==0&&IOService::told_first==1);assert(call(7,1,1)==0&&out==4&&!held&&!out_there);
+ assert(call(9,4,0)==0&&IOService::told_first==1);
+ assert(vault_told==2&&!apfs_rw_early&&first_then==0&&vault_opens==0&&!memcmp(vault_key,number,32));      /* open, before anybody is told */
+ assert(call(7,1,1)==0&&out==4&&!held&&!out_there);
  /* over the cable: on a thread of its own, one at a time */
  assert(!b2l_code_asked_for()&&call(32,1,0)==0&&b2l_code_asked_for());
  assert(!b2l_code_by_cable("",0)&&b2l_code_by_cable("1357",4)&&b2l_code_cable_answer()==-1&&!b2l_code_by_cable("13579",5));
@@ -139,6 +164,7 @@ int main(){
  assert(b2l_code_by_cable("13579",5));later(nullptr,0);assert(b2l_code_cable_answer()==0&&!b2l_code_asked_for());
  boot_argument="b2l_code_forget";boot_value=1;b2l_code_before_init();boot_argument="";
  assert(call(7,1,1)==0&&out==4);assert(call(32,1,0)==kIOReturnUnsupported);
+ assert(vault_told==3&&!b2l_code_there()&&vault_opens==ESTALE);            /* the code forgotten: only the number on paper is left */
  /* the contexts' door */
  AppleCredentialManager contexts;AppleCredentialManagerUserClient one;
  assert(!one.initWithTask(nullptr,nullptr,1,nullptr)&&one.initWithTask(nullptr,nullptr,0,nullptr));

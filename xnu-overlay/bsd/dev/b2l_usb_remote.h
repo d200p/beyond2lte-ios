@@ -52,8 +52,8 @@ b2l_remote_opens(const volatile struct b2l_remote_slot *slot, const char *digits
 
 /* ---- what is asked for ---- */
 
-enum b2l_remote_kind { B2L_REMOTE_TOUCH, B2L_REMOTE_PRESS, B2L_REMOTE_WAIT, B2L_REMOTE_SCREEN, B2L_REMOTE_CODE };
-#define B2L_REMOTE_CODE_MOST    128u    /* bytes of an unlock code */
+enum b2l_remote_kind { B2L_REMOTE_TOUCH, B2L_REMOTE_PRESS, B2L_REMOTE_WAIT, B2L_REMOTE_SCREEN, B2L_REMOTE_CODE, B2L_REMOTE_VAULT };
+#define B2L_REMOTE_CODE_MOST    128u    /* bytes of an unlock code, or of what the vault is asked */
 
 struct b2l_remote_act {
 	uint8_t  kind;
@@ -123,6 +123,7 @@ b2l_remote_place(uint32_t at, uint32_t size)
  * screen [N]                           a picture of what iOS shows, one pixel out of N each way, 2 without it
  * code CODE                            the phone's unlock code (round 177): until it is entered, here or on the phone, there are neither
  *                                      pictures nor fingers
+ * vault [on | off | paper | key NUMBER]   files sealed under that code (round 179, docs/vault.md)
  *
  * Places are in the picture's own pixels, width x height. NULL: understood; else what is wrong with it.
  */
@@ -152,14 +153,15 @@ b2l_remote_parse(const char *verb, char *arg, uint32_t width, uint32_t height, s
 		}
 		return act->number == 6 || n < 0 || n > 1 || act->ms < 30 || act->ms > 5000 ? "press power|louder|quieter|action|home [30 to 5000 ms]" : 0;
 	}
-	if (b2l_remote_same(verb, "code")) {
+	if (b2l_remote_same(verb, "code") || b2l_remote_same(verb, "vault")) {
+		const bool code = *verb == 'c';
 		unsigned length = 0;
 
 		while (arg[length] != 0 && length <= B2L_REMOTE_CODE_MOST) {
 			length++;
 		}
-		act->kind = B2L_REMOTE_CODE;
-		return length == 0 || length > B2L_REMOTE_CODE_MOST ? "code CODE" : 0;
+		act->kind = code ? B2L_REMOTE_CODE : B2L_REMOTE_VAULT;
+		return (code && length == 0) || length > B2L_REMOTE_CODE_MOST ? code ? "code CODE" : "vault [on | off | paper | key NUMBER]" : 0;
 	}
 	const int n = b2l_remote_numbers(arg, v);
 

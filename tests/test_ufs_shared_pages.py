@@ -85,6 +85,11 @@ static uint32_t buf_count(struct buf *b) { return b->count; }
 static void buf_setresid(struct buf *b, uint32_t n) { b->resid = n; }
 static int buf_flags(struct buf *b) { return b->flags; }
 static int64_t buf_blkno(struct buf *b) { return b->blkno; }
+/* (round 179: none of these is one to be sealed) */
+#define buf_attr(b) (b)
+static uint64_t bufattr_cpoff(struct buf *b) { (void)b; return 0; }
+#define B2L_SEAL_MARK 0x42324c5365616c00ull
+#define b2l_seal_request(io, v, mark, offset, count, write, data, done) EINVAL
 static void buf_seterror(struct buf *b, int e) { b->error = e; }
 
 /* Mapping: with the lock held. */

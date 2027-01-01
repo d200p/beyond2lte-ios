@@ -138,6 +138,13 @@ int b2l_launch_follow(const char *name) { if (followed[0]) return 0; snprintf(fo
 #define ENODATA 96
 #endif
 static unsigned allocated;
+typedef void *thread_t; typedef int wait_result_t;
+#define KERN_SUCCESS 0
+#define memset_s(p, room, v, n) memset(p, v, n)
+static void (*vault_runs)(void *, wait_result_t); static bool no_thread;
+static int kernel_thread_start(void (*f)(void *, wait_result_t), void *a, thread_t *t) { (void)a; if (no_thread) return 5; assert(!vault_runs); vault_runs = f; *t = NULL; return 0; }
+static void thread_deallocate(thread_t t) { (void)t; }
+static void let_run(void) { void (*f)(void *, wait_result_t) = vault_runs; assert(f); vault_runs = NULL; f(NULL, 0); }
 static void *kalloc_data(size_t n, int f) { allocated++; void *p = malloc(n); memset(p, f & Z_ZERO ? 0 : 0xdd, n); return p; }
 static void kfree_data(void *p, size_t n) { memset(p, 0xdd, n); free(p); allocated--; }
 static uint32_t crc32(uint32_t crc, const void *p, size_t n)
@@ -311,6 +318,14 @@ int b2l_send_close(const char *name, uint32_t n)
 	return 0;
 }
 int b2l_send_begin(struct b2l_send *s) { assert(!disk); disk = s; return 0; }
+/* files sealed under the code: apfs_rw.c's side; its thread runs when the test lets it */
+static char vault_verb[200], vault_word[200]; static const char *vault_says = "", *vault_number = ""; static unsigned vaults;
+void apfs_rw_vault(const char *path, const char *verb, const char *arg, char *out, size_t room, char aside[45])
+{
+	assert(strcmp(path, "/private/var") == 0);
+	snprintf(vault_verb, sizeof(vault_verb), "%s", verb); snprintf(vault_word, sizeof(vault_word), "%s", arg);
+	vaults++; snprintf(out, room, "%s", vault_says); snprintf(aside, 45, "%s", vault_number);
+}
 /* the unlock code: B2LKeyStore.cpp's side */
 static bool asked_for, code_busy; static char code_given[200]; static int code_came; static unsigned codes;
 bool b2l_code_asked_for(void); bool b2l_code_by_cable(const char *code, size_t n); int b2l_code_cable_answer(void);
@@ -581,6 +596,41 @@ static void code_scenes(void)
 	type("code 5553555\r"); pass(50); assert(codes == 3 && !said("5553555"));
 }
 
+/* round 179: files sealed under the code: the number on paper goes to the PC and into no log */
+static void vault_scenes(const char *open)
+{
+	static const char number[] = "0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ-0000";
+	char head[64];
+
+	take_all(); type("vault\r"); pass(50); assert(vaults == 0 && said("remote: shut (open KEY)"));
+	type(open); assert(remote.open); take_all(); taken_n = 0;
+	/* how it stands, line by line; what is asked meanwhile waits behind it */
+	vault_says = "vault: on; open\n  class C (protected): 3 files\n  0 not as they should be\n";
+	type("vault\r"); type("press power\r"); key_n = 0; pass(200); assert(vault_runs && vaults == 0 && key_n == 0 && !said("vault:"));
+	let_run(); pass(300); assert(vaults == 1 && vault_verb[0] == 0 && vault_word[0] == 0 && key_n == 2);
+	assert(said("remote: vault: on; open") && said("remote: vault: class C (protected): 3 files") && said("remote: vault: 0 not as they should be"));
+	/* switched on: not from a locked phone */
+	asked_for = true; type("vault on encrypt\r"); pass(50); assert(!vault_runs && said("remote: vault: no: the phone is locked")); asked_for = false;
+	take_all(); taken_n = 0; vault_says = "vault: it is on. Write it down\n"; vault_number = number;
+	type("vault on encrypt\r"); pass(50); let_run(); assert(strcmp(vault_verb, "on") == 0 && strcmp(vault_word, "encrypt") == 0); pass(50);
+	snprintf(head, sizeof(head), "<<B2L-PAPER 44 %08x>>\r\n%s\r\n", (unsigned)crc32(0, number, 44), number);
+	assert(said("remote: vault: it is on. Write it down") && !said("0123-4567")); take_all();
+	taken[taken_n] = 0;
+	assert(strstr(taken, head) && !remote.pixels && !vault.number[0] && !vault.out[0]);
+	/* the number typed, on a phone that is locked: into no log either, and nowhere kept; only one thing is done at a time */
+	take_all(); asked_for = true; vault_says = "vault: open\n"; vault_number = "";
+	type("vault key 0123-4567-89ab\r"); pass(50); assert(!remote.code[0] && vault_runs);
+	type("shut\r"); pass(50); assert(!remote.open); type(open); assert(remote.open); type("vault\r"); pass(50); assert(said("still being done"));
+	let_run(); assert(strcmp(vault_verb, "key") == 0 && strcmp(vault_word, "0123-4567-89ab") == 0 && !vault.ask[0]); asked_for = false;
+	assert(!said("4567"));
+	/* who asked goes: what was for that PC alone is for no other */
+	vault_number = number; type("vault paper\r"); pass(50); type("shut\r"); pass(50); let_run(); assert(vault.number[0]); pass(50); assert(!vault.number[0] && !vault.state);
+	type(open); take_all(); taken_n = 0; vault_number = ""; type("vault\r"); pass(50); let_run(); pass(100); take_all();
+	taken[taken_n] = 0; assert(!strstr(taken, "0123-4567"));
+	no_thread = true; type("vault\r"); pass(50); assert(said("remote: vault: no: no thread") && remote.count == 0); no_thread = false;
+	type("shut\r"); pass(50); assert(!remote.pixels);
+}
+
 static void remote_scenes(void)
 {
 	static const char good[] = "open 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1eff\r";
@@ -664,6 +714,7 @@ static void remote_scenes(void)
 	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) { const unsigned done = remote.done; type(bad[i]); pass(300); assert(remote.done == done && remote.count == 0); }
 	assert(fingers == 0 && key_n == 0 && grabs == had);
 	code_scenes();
+	vault_scenes(good);
 	type(good); assert(remote.open); pass(100);
 
 	/* a picture: whole, right, at once; the log before and after it as it was, nothing missing, nothing twice */
@@ -1231,7 +1282,10 @@ def main():
     taken = 'memset(remote.code, 0, sizeof(remote.code));\n\t\t\tif (!taken) {'
     for old, new in ((either, 'act->kind == B2L_REMOTE_TOUCH && b2l_code_asked_for()'), (either, 'act->kind == B2L_REMOTE_SCREEN && b2l_code_asked_for()'),
                      ('b2l_code_asked_for() ? "the phone is locked" : ', ''), (taken, 'if (!taken) {'),
-                     ('{ "off", "on", "chip" }', '{ "on", "off", "chip" }')):
+                     ('{ "off", "on", "chip" }', '{ "on", "off", "chip" }'),
+                     # round 179: the number on paper in the log, or for the next who opens; a locked phone that is switched on or off
+                     ('if (vault.number[0] != 0) {\n\t\tremote.room', 'say("%s\\n", vault.number);\n\tif (vault.number[0] != 0) {\n\t\tremote.room'),
+                     ('/* (who asked has gone) */', 'vault.state = VAULT_SAID;'), ('strncmp(what, "key ", 4) != 0 && b2l_code_asked_for()', 'false')):
         assert driver.count(old) == 1, old
         assert run(driver.replace(old, new), quiet=True).returncode != 0, 'not noticed: ' + new
 

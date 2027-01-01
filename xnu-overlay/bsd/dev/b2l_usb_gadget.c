@@ -31,6 +31,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/kalloc.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/crc.h>
 #include <libkern/libkern.h>
@@ -487,6 +488,18 @@ extern void b2l_cpu_touch_boost(void);          /* B2LMali.cpp */
 extern bool b2l_code_asked_for(void);
 extern bool b2l_code_by_cable(const char *code, size_t n);
 extern int b2l_code_cable_answer(void);
+/*
+ * Round 179, docs/vault.md: what the vault is asked for, by whoever has opened the remote. It walks the files' tree and waits for the
+ * disk, so a thread of its own does it. Its answer is in the log; the number on paper, which opens the files without the code, goes
+ * to the PC beside the log, as a picture does, and is kept nowhere.
+ */
+#define VAULT_NUMBER            45u             /* B2L_VAULT_TEXT */
+extern void apfs_rw_vault(const char *path, const char *verb, const char *arg, char *out, size_t room, char aside[VAULT_NUMBER]);
+enum { VAULT_IDLE, VAULT_ASKED, VAULT_SAID };
+static struct {
+	uint32_t state;
+	char ask[B2L_REMOTE_CODE_MOST + 1], out[3072], number[VAULT_NUMBER];
+} vault;
 volatile struct b2l_remote_slot b2l_remote_slot_image = { B2L_REMOTE_MAGIC_INIT, { 0 } };
 static struct {
 	bool open, running, finger, key;
@@ -497,7 +510,8 @@ static struct {
 	struct b2l_remote_act acts[REMOTE_ACTS];
 	struct b2l_remote_shot shot;
 	uint8_t *pixels;                        /* the picture on its way; NULL: none */
-	char code[B2L_REMOTE_CODE_MOST + 1];    /* until it is handed over */
+	char code[B2L_REMOTE_CODE_MOST + 2];    /* until it is handed over; or what the vault is asked */
+	bool secret;                            /* (what is on its way is the number, not a picture) */
 	uint32_t room;
 } remote;
 /*
@@ -1358,9 +1372,13 @@ static void
 remote_shot_drop(void)
 {
 	if (remote.pixels != NULL) {
+		if (remote.secret) {
+			memset_s(remote.pixels, remote.room, 0, remote.room);
+		}
 		kfree_data(remote.pixels, remote.room);
 	}
 	remote.pixels = NULL;
+	remote.secret = false;
 	remote.shot = (struct b2l_remote_shot){ .at = 0 };
 }
 
@@ -1434,6 +1452,84 @@ remote_look(unsigned by)
 	    w, h, by, answer, remote.room, (uint32_t)crc32(0, remote.pixels, remote.room));
 }
 
+static void
+vault_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	char *word = vault.ask;
+
+	while (*word != 0 && *word != ' ') {
+		word++;
+	}
+	while (*word == ' ') {
+		*word++ = 0;
+	}
+	apfs_rw_vault("/private/var", vault.ask, word, vault.out, sizeof(vault.out), vault.number);
+	memset_s(vault.ask, sizeof(vault.ask), 0, sizeof(vault.ask));
+	__atomic_store_n(&vault.state, VAULT_SAID, __ATOMIC_RELEASE);
+}
+
+/* The vault asked; what is wrong, or NULL: it is being done. */
+static const char *
+vault_ask(const char *what)
+{
+	thread_t th;
+
+	if (__atomic_load_n(&vault.state, __ATOMIC_ACQUIRE) == VAULT_ASKED) {
+		return "what it was asked before is still being done";
+	}
+	/* (how it stands may be read, and the number on paper typed, on a phone that is locked: they open nothing that the code does not) */
+	if (*what != 0 && strncmp(what, "key ", 4) != 0 && b2l_code_asked_for()) {
+		return "the phone is locked (code CODE)";
+	}
+	snprintf(vault.ask, sizeof(vault.ask), "%s", what);
+	vault.state = VAULT_ASKED;
+	if (kernel_thread_start(vault_thread, NULL, &th) != KERN_SUCCESS) {
+		vault.state = VAULT_IDLE;
+		return "no thread";
+	}
+	thread_deallocate(th);
+	return NULL;
+}
+
+/* What it said, and the number to the PC alone; false: not yet. */
+static bool
+vault_say(void)
+{
+	char *line = vault.out;
+
+	if (__atomic_load_n(&vault.state, __ATOMIC_ACQUIRE) == VAULT_ASKED || (vault.number[0] != 0 && remote.pixels != NULL)) {
+		return false;                   /* (the picture before it first) */
+	}
+	while (*line != 0) {
+		char *end = line;
+
+		while (*end != 0 && *end != '\n') {
+			end++;
+		}
+		const bool more = *end != 0;
+		*end = 0;
+		while (*line == ' ') {
+			line++;
+		}
+		say("remote: %s%s\n", strncmp(line, "vault:", 6) == 0 ? "" : "vault: ", line);
+		line = more ? end + 1 : end;
+	}
+	if (vault.number[0] != 0) {
+		remote.room = VAULT_NUMBER - 1;
+		if ((remote.pixels = kalloc_data(remote.room, Z_WAITOK)) == NULL) {
+			say("remote: vault: no memory to send the number with (vault paper makes another)\n");
+		} else {
+			memcpy(remote.pixels, vault.number, remote.room);
+			remote.secret = true;
+			remote.shot = (struct b2l_remote_shot){ .data = remote.pixels, .len = remote.room };
+			remote.shot.head_len = (uint32_t)snprintf(remote.shot.head, sizeof(remote.shot.head), "\r\n<<B2L-PAPER %u %08x>>\r\n", remote.room,
+			    (uint32_t)crc32(0, remote.pixels, remote.room));
+		}
+	}
+	memset_s(&vault, sizeof(vault), 0, sizeof(vault));
+	return true;
+}
+
 /* What the act at hand wants now; true once it is done. */
 static bool
 remote_act(const struct b2l_remote_act *act)
@@ -1484,6 +1580,17 @@ remote_act(const struct b2l_remote_act *act)
 		say("remote: code: %s\n", came[answer & 3]);
 		return true;
 	}
+	case B2L_REMOTE_VAULT:
+		if (begins) {
+			const char *wrong = vault_ask(remote.code + 1);
+
+			memset(remote.code, 0, sizeof(remote.code));
+			if (wrong != NULL) {
+				say("remote: vault: no: %s\n", wrong);
+				return true;
+			}
+		}
+		return vault_say();
 	case B2L_REMOTE_PRESS:
 		if (begins) {
 			b2l_cpu_touch_boost();
@@ -1524,6 +1631,9 @@ static void
 remote_step(void)
 {
 	if (!remote.open) {
+		if (__atomic_load_n(&vault.state, __ATOMIC_ACQUIRE) == VAULT_SAID) {
+			memset_s(&vault, sizeof(vault), 0, sizeof(vault));      /* (who asked has gone) */
+		}
 		return;
 	}
 	if (acm.config == 0 || !(acm.lines & 1)) {
@@ -1616,7 +1726,7 @@ send_step(void)
 static bool
 remote_line(const char *verb, char *arg)
 {
-	static const char *const verbs[] = { "tap", "swipe", "pinch", "press", "wait", "screen", "shut", "send", "code" };
+	static const char *const verbs[] = { "tap", "swipe", "pinch", "press", "wait", "screen", "shut", "send", "code", "vault" };
 	struct b2l_remote_act act;
 	uint32_t w = 0, h = 0;
 	const char *wrong;
@@ -1661,11 +1771,11 @@ remote_line(const char *verb, char *arg)
 		say("remote: no: %s\n", wrong);
 	} else if (remote.count == REMOTE_ACTS) {
 		say("remote: no: %u are waiting\n", REMOTE_ACTS);
-	} else if (act.kind == B2L_REMOTE_CODE && remote.code[0] != 0) {
+	} else if ((act.kind == B2L_REMOTE_CODE || act.kind == B2L_REMOTE_VAULT) && remote.code[0] != 0) {
 		say("remote: no: there is a code before this one\n");
 	} else {
-		if (act.kind == B2L_REMOTE_CODE) {
-			snprintf(remote.code, sizeof(remote.code), "%s", arg);
+		if (act.kind == B2L_REMOTE_CODE || act.kind == B2L_REMOTE_VAULT) {
+			snprintf(remote.code, sizeof(remote.code), "%s%s", act.kind == B2L_REMOTE_VAULT ? " " : "", arg);
 		}
 		remote.acts[(remote.first + remote.count++) % REMOTE_ACTS] = act;
 	}
@@ -1735,7 +1845,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], sleep [on|chip|off|S [chip]], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], sleep [on|chip|off|S [chip]], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, vault, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,

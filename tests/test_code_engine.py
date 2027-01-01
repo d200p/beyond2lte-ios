@@ -49,6 +49,7 @@ with tempfile.TemporaryDirectory() as temporary:
         ('a context that goes with its maker', 'b2l_acm.h', 'if (had && c->maker == 0 && !left) {', 'if (had && c->maker == 0) {'),
         ('the place of one whose maker is there', 'b2l_acm.h', 'if (c->maker == 0 && (oldest', 'if ((oldest'),
         ('the newest first', 'b2l_acm.h', 'c->made < oldest->made', 'c->made > oldest->made'),
+        ('the files\' key by a class that needs no code', 'b2l_code_aks.h', '#define B2L_VAULT_CLASS 7u', '#define B2L_VAULT_CLASS 8u'),
         ('the way out that keeps the lock', 'b2l_code.h', 'b2l_code_fresh(s, r, false);', 'b2l_code_fresh(s, r, true);'),
     ]
     for what, name, old, new in broken:

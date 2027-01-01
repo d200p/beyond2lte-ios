@@ -632,6 +632,39 @@ other_calls(void)
 	assert(call(&system_program, 9, in, 4, NULL, 0, 0, 0) == B2L_AKS_BAD_ARGUMENT);
 	in[1] = AT("1111"); in[2] = ~0ull;
 	assert(call(&system_program, 9, in, 4, NULL, 0, 0, 0) == B2L_AKS_BAD_ARGUMENT && in_state("sfa") == 0);
+	/* the data volume's key (docs/vault.md): shut before the code is entered, open from then on, locked or not; the same after the code was
+	 * changed, and taken away; gone with a code that was forgotten */
+	{
+		uint8_t number[32], back[32] = { 0 }, item[52];
+
+		for (unsigned i = 0; i < 32; i++) {
+			number[i] = (uint8_t)(i * 11 + 3);
+		}
+		assert(unlock("1111") == B2L_AKS_SUCCESS && b2l_aks_code_set());
+		assert(b2l_aks_code_vault(true, number, item) == B2L_AKS_SUCCESS);
+		lock();
+		assert(b2l_aks_code_vault(false, back, item) == B2L_AKS_SUCCESS && memcmp(number, back, 32) == 0);
+		start(false);
+		memset(back, 0, sizeof(back));
+		assert(b2l_aks_code_vault(false, back, item) == B2L_AKS_NOT_PERMITTED && b2l_aks_code_vault(true, number, item) == B2L_AKS_NOT_PERMITTED && back[1] == 0);
+		assert(unlock("1111") == B2L_AKS_SUCCESS && change("1111", "2222") == B2L_AKS_SUCCESS);
+		start(false);
+		assert(unlock("2222") == B2L_AKS_SUCCESS && b2l_aks_code_vault(false, back, item) == B2L_AKS_SUCCESS && memcmp(number, back, 32) == 0);
+		item[30] ^= 1;
+		assert(b2l_aks_code_vault(false, back, item) == B2L_AKS_NOT_PERMITTED);
+		item[30] ^= 1;
+		item[4] = 8;
+		assert(b2l_aks_code_vault(false, back, item) == B2L_AKS_BAD_ARGUMENT);
+		item[4] = 7;
+		assert(change("2222", "") == B2L_AKS_SUCCESS && !b2l_aks_code_set());
+		start(false);
+		memset(back, 0, sizeof(back));
+		assert(!b2l_aks_code_locked() && b2l_aks_code_vault(false, back, item) == B2L_AKS_SUCCESS && memcmp(number, back, 32) == 0);
+		assert(change("", "1111") == B2L_AKS_SUCCESS);
+		start(true);
+		assert(!b2l_aks_code_set() && b2l_aks_code_vault(false, back, item) == B2L_AKS_LOST);
+		assert(change("", "1111") == B2L_AKS_SUCCESS);
+	}
 	/* the cable's way in is the same one */
 	lock();
 	assert(b2l_aks_code_enter("1110", 4) == B2L_AKS_NOT_PERMITTED && in_state("sfa") == 1);

@@ -12,6 +12,8 @@
 #include "b2l_code.h"
 #include "b2l_acm.h"
 
+#define B2L_VAULT_CLASS 7u              /* after the first unlock */
+
 static struct b2l_code the_code;
 static struct b2l_acm the_acm;
 static uint32_t code_on;                /* the_code has been read */
@@ -71,6 +73,18 @@ b2l_aks_code_locked(void)
 	return look.locked;
 }
 
+bool
+b2l_aks_code_set(void)
+{
+	struct b2l_code_look look;
+
+	if (!code_there()) {
+		return false;
+	}
+	b2l_code_look(&the_code, &look);
+	return look.code;
+}
+
 static enum b2l_aks_result
 code_result(enum b2l_code_answer answer)
 {
@@ -89,6 +103,32 @@ enum b2l_aks_result
 b2l_aks_code_enter(const void *code, size_t n)
 {
 	return !code_there() ? B2L_AKS_UNSUPPORTED : code_result(b2l_code_enter(&the_code, (const uint8_t *)code, n, false));
+}
+
+_Static_assert(B2L_ITEM_HEAD + 8 + 32 == 52, "b2l_item_room(32), as b2l_vault.h has it");
+
+enum b2l_aks_result
+b2l_aks_code_vault(bool wrap, uint8_t key[32], uint8_t item[52])
+{
+	uint8_t out[B2L_ITEM_MOST];
+	enum b2l_code_answer answer;
+	size_t n = 0;
+
+	if (!code_there()) {
+		return B2L_AKS_UNSUPPORTED;
+	}
+	if (wrap) {
+		return code_result(b2l_code_wrap(&the_code, B2L_VAULT_CLASS, key, 32, item));
+	}
+	if (!b2l_code_wrapped(item, 52) || item[4] != B2L_VAULT_CLASS) {
+		return B2L_AKS_BAD_ARGUMENT;
+	}
+	answer = b2l_code_unwrap(&the_code, item, 52, out, &n);
+	if (answer == B2L_CODE_DONE && n == 32) {
+		b2l_copy(key, out, 32);
+	}
+	b2l_wipe(out, sizeof(out));
+	return answer == B2L_CODE_BAD ? B2L_AKS_LOST : answer == B2L_CODE_DONE && n != 32 ? B2L_AKS_BAD_ARGUMENT : code_result(answer);
 }
 
 /* ---- DER: a SET of SEQUENCE { UTF8String, INTEGER }, the shorter and the smaller first ---- */

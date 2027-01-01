@@ -11,6 +11,13 @@ The phone from the PC, while iOS runs (docs/usb-bringup.md, "The phone from the 
 A phone that is locked with an unlock code gives no pictures and takes no fingers until the code is entered: on the phone, or here
 with -Code, which asks for it (as `code CODE' it would stay in the shell's history).
 
+  vault              how the files sealed under that code are (docs/vault.md)
+  'vault on'         says what it means, and the word that switches it on; 'vault off' the same for the way back
+  'vault paper'      another number on paper instead of the one there is
+
+The number on paper is shown here once, in the window alone: it is in no log, neither the phone's nor -Log's. With -Paper it is asked
+for and typed, and opens the files of a phone whose key store no longer does.
+
 They are done in their order. Places are in the pixels of the whole screen, whatever N a picture was made with: its
 name says how many of them one of its own is (NNN-by2.png: times 2). Pictures go into DIR and nowhere else; the key is
 read from its file and never printed. Neither is in the phone's log.
@@ -23,6 +30,7 @@ param(
     [string]$Port,
     [int]$Seconds = 60,
     [switch]$Code,
+    [switch]$Paper,
     [Parameter(ValueFromRemainingArguments)][string[]]$Do
 )
 $ErrorActionPreference = 'Stop'
@@ -43,7 +51,7 @@ public static class B2LRemote {
         for (int i = at; i < at + n; i++) c = table[(c ^ b[i]) & 255] ^ c >> 8;
         return c ^ 0xffffffffu;
     }
-    static readonly byte[] mark = System.Text.Encoding.ASCII.GetBytes("<<B2L-SCREEN ");
+    static readonly byte[] mark = System.Text.Encoding.ASCII.GetBytes("<<B2L-");
     static readonly byte[] said = System.Text.Encoding.ASCII.GetBytes("B2L USB: remote: ");
     // where the phone's own words begin again after a picture that lost some of its bytes, and took them for its own
     public static int Words(byte[] b, int from, int n) {
@@ -79,6 +87,7 @@ $secret = (Get-Content -LiteralPath $Key -Raw).Trim()
 if ($secret -cnotmatch '^[0-9a-f]{64}$') { throw 'the key file does not hold 64 digits' }
 $Do = @($Do | Where-Object { $_ })
 if ($Code) { $Do = @('code ' + (Read-Host 'the unlock code' -MaskInput)) + $Do }
+if ($Paper) { $Do = @('vault key ' + (Read-Host 'the number on paper' -MaskInput)) + $Do }
 $pictures = @($Do | Where-Object { $_ -match '^screen' }).Count
 if ($pictures -and -not $Out) { throw 'screen needs -Out' }
 if ($Out) { $null = New-Item -ItemType Directory -Force $Out }
@@ -112,7 +121,7 @@ function Read-Text([byte[]]$bytes, [int]$from, [int]$count) {
             $said = $Matches[1]
             if ($said -match '^open') { $script:opened = $true }
             if ($said -match '^(refused|not yet)') { throw "the phone: $said" }
-            if ($said -match '^(no|code)') { Write-Output "the phone: $said" }
+            if ($said -match '^(no|code|vault)') { Write-Output "the phone: $said" }
             if ($said -match '^no:') { $script:waiting-- }
             if ($said -match '^no picture') { $script:missed++ }
             if ($said -match '^idle after (\d+)') { $script:finished = [int]$Matches[1] }
@@ -147,6 +156,20 @@ try {
             $end = [Array]::IndexOf($got, [byte]10, $at, [Math]::Min(96, $n - $at))
             if ($end -lt 0) { break }
             $head = [Text.Encoding]::Latin1.GetString($got, $at, $end - $at)
+            if ($head -match '^<<B2L-PAPER (\d+) ([0-9a-f]{8})>>') {
+                $bytes = [int]$Matches[1]; $sum = [Convert]::ToUInt32($Matches[2], 16)
+                if ($bytes -gt 64) { $seen = $at + 1; continue }
+                if ($n - ($end + 1) -lt $bytes) { break }
+                # (to the window and not to the output, which may be on its way into a file)
+                if ([B2LRemote]::Sum($got, $end + 1, $bytes) -ne $sum) {
+                    Write-Host 'the number came damaged: ask for another with: vault paper'
+                } else {
+                    Write-Host "`n    $([Text.Encoding]::ASCII.GetString($got, $end + 1, $bytes))`n`nWrite it down now, on paper. It opens your files without the code, and is not shown again."
+                }
+                [Array]::Clear($got, $at, $end + 1 + $bytes - $at)
+                $seen = $end + 1 + $bytes
+                continue
+            }
             if ($head -notmatch '^<<B2L-SCREEN (\d+) (\d+) (\d+) (\d+) (\d+) ([0-9a-f]{8})>>') { $seen = $at + 1; continue }
             $w, $h, $by, $torn, $bytes = 1..5 | ForEach-Object { [int]$Matches[$_] }
             $sum = [Convert]::ToUInt32($Matches[6], 16)

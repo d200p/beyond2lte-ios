@@ -45,6 +45,9 @@ enum b2l_aks_result b2l_aks_dispatch(struct b2l_aks_client *,const struct b2l_ak
 enum b2l_aks_result b2l_aks_call(struct b2l_aks_client *,const struct b2l_aks_caller *,const struct b2l_aks_call *,struct b2l_aks_reply *);
 void b2l_aks_code_start(const struct b2l_code_board *,bool forget);
 bool b2l_aks_code_locked(void);
+bool b2l_aks_code_set(void);
+/* the key of the data volume's sealed files, by the class that opens with the first unlock after a start (docs/vault.md) */
+enum b2l_aks_result b2l_aks_code_vault(bool wrap,uint8_t key[32],uint8_t item[52]);
 enum b2l_aks_result b2l_aks_code_enter(const void *code,size_t n);
 void b2l_aks_acm_start(const struct b2l_acm_board *);
 int32_t b2l_aks_acm_command(uint64_t who,const void *in,size_t n,void *out,size_t room,size_t *out_n);
