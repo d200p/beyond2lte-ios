@@ -296,6 +296,7 @@ python3 tests/test_wifi_beacons.py #63
 python3 tests/test_wake_pins.py #78
 python3 tests/test_idle_chips.py
 python3 tests/test_colours.py
+python3 tests/test_framebuffer_queries.py
 python3 tests/test_low_power.py
 python3 tests/test_weak_notice.py
 python3 tests/test_user_ethernet.py
