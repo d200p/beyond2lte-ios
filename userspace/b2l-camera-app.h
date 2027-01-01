@@ -155,6 +155,7 @@ camera_app_tries(const char *text, const char *boot)
 }
 
 #ifndef B2L_CAMERA_APP_HOST
+#include <objc/message.h>
 typedef id (*camera_init_fn)(id self, SEL cmd, long host);
 typedef signed char (*camera_mode_fn)(id self, SEL cmd, long mode, long device);
 typedef signed char (*camera_flag_fn)(id self, SEL cmd);
