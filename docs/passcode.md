@@ -92,6 +92,8 @@ An item that does not open must be "not permitted" and never "damaged": security
 **AppleCredentialManager** (`b2l_acm.h`): Settings does not pass the code to profiled but the name of a "context" that has it. So there are contexts, in
 memory alone. One has "had the code" only if the key store has just looked at it and found it right, and for five minutes; anything that asks for a
 face, a finger or a watch is not supported. It has been missing until now: coreauthd logged a failure hundreds of times a day.
+A context ends when who made it has it destroyed; who was only given its name never says when it is done. Until build 166 that was waited for: after
+some hours all 128 places were taken (`ACMContextCreate failed: -4`, boot 197) and Settings could not have set a code until the next start.
 
 ## With the phone locked
 

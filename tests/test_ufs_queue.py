@@ -29,6 +29,12 @@ PRE = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <sched.h>
+#ifdef __APPLE__
+/* Round 179: out at once. By abort() the Mac first writes a report of the crash, fourteen threads and all, beside the other tests:
+ * a driver broken on purpose, which falls here within a second on a PC, was not over after 600 s (build 166). */
+#undef assert
+#define assert(x) ((x) ? (void)0 : (fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x), _Exit(1)))
+#endif
 /* Who waits here waits by yield(). The made-up clock goes on when somebody has looked at it since: a machine that takes the
  * processor away from the test's own thread for a millisecond (GitHub's, round 151) must not let half a second go by between
  * two of its lines. With nobody looking it still goes, two hundred times slower. */

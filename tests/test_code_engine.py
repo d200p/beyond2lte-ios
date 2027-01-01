@@ -45,6 +45,10 @@ with tempfile.TemporaryDirectory() as temporary:
         ('a hold for who has not unlocked', 'b2l_code.h', 'yes = !s->locked;', 'yes = true;'),
         ('a context that has every code', 'b2l_code_aks.h', 'if (result == B2L_AKS_SUCCESS && named', 'if (named'),
         ('an app that tries codes', 'b2l_code_aks.h', 'if (!who->may) {                /*', 'if (false) {                /*'),
+        ('a context that waits for who only looked it up', 'b2l_acm.h', '\t\tb2l_acm_end(a, c);\n\t\tbreak;', '\t\tif (c->lent[0] == 0) b2l_acm_end(a, c);\n\t\tbreak;'),
+        ('a context that goes with its maker', 'b2l_acm.h', 'if (had && c->maker == 0 && !left) {', 'if (had && c->maker == 0) {'),
+        ('the place of one whose maker is there', 'b2l_acm.h', 'if (c->maker == 0 && (oldest', 'if ((oldest'),
+        ('the newest first', 'b2l_acm.h', 'c->made < oldest->made', 'c->made > oldest->made'),
         ('the way out that keeps the lock', 'b2l_code.h', 'b2l_code_fresh(s, r, false);', 'b2l_code_fresh(s, r, true);'),
     ]
     for what, name, old, new in broken:

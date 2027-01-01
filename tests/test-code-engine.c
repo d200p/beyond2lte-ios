@@ -798,6 +798,39 @@ contexts(void)
 	begin(0x02);
 	add(name, 16);
 	assert(go(2) == 0 && context_data(2, name, 9, false) == B2L_ACM_CONTEXT);
+	/* looked up by name again and again, as ctkd does, which never says that it is done: gone with the maker's word (boot 197) */
+	for (unsigned i = 0; i < 3 * B2L_ACM_CONTEXTS; i++) {
+		begin(0x24);
+		assert(go(1) == 0);
+		memcpy(name, ans, 16);
+		for (uint64_t who = 2; who < 9; who++) {
+			begin(0x12);
+			add(name, 16);
+			assert(go(who) == 0 && ans_n == 5 && ans[0] == 1);
+		}
+		begin(0x02);
+		add(name, 16);
+		assert(go(1) == 0 && context_data(2, name, 9, false) == B2L_ACM_CONTEXT);
+	}
+	/* the maker leaves: it stays with whom it was given to, until the place is wanted; the oldest goes first */
+	for (unsigned i = 0; i < B2L_ACM_CONTEXTS; i++) {
+		begin(0x24);
+		assert(go(3) == 0);
+		memcpy(i == 0 ? name : i == 1 ? other : ans + 32, ans, 16);
+		memcpy(ans + 48, ans, 16);
+		begin(0x12);
+		add(ans + 48, 16);
+		assert(go(4) == 0 && go(4) == 0);
+	}
+	begin(0x24);
+	assert(go(5) == B2L_ACM_MEMORY);        /* (nobody has left: no place) */
+	b2l_aks_acm_left(3);
+	assert(context_data(4, name, 9, false) == B2L_ACM_NOTHING && context_data(4, other, 9, false) == B2L_ACM_NOTHING);
+	begin(0x24);
+	assert(go(5) == 0 && context_data(4, name, 9, false) == B2L_ACM_CONTEXT && context_data(4, other, 9, false) == B2L_ACM_NOTHING);
+	b2l_aks_acm_left(4);
+	assert(context_data(4, other, 9, false) == B2L_ACM_CONTEXT);
+	b2l_aks_acm_left(5);
 	/* as many as there may be, and then all back */
 	for (unsigned i = 0; i < B2L_ACM_CONTEXTS + 1; i++) {
 		begin(0x24);

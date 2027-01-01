@@ -2,7 +2,7 @@
  * AppleCredentialManager, as little of it as a code needs (docs/passcode.md). Settings puts a new code into a "context" here
  * and hands profiled the context's name instead of the code; LocalAuthentication asks here whether a context has had the
  * right one. A context is a random name of 16 bytes, some data, and the time until which a code counts for it. All of it is in
- * memory, and goes with the last program that had it open.
+ * memory, until it is destroyed or the last program that had it is gone.
  *
  * Nothing is vouched for that did not happen: only the key store, after a code it has looked at, says that a context has one;
  * what asks for a face, a finger or a watch is "not supported"; every command not here is, too.
@@ -16,7 +16,7 @@
 
 #define B2L_ACM_CONTEXTS        128u
 #define B2L_ACM_DATA            6u              /* kinds of data in one context */
-#define B2L_ACM_PROGRAMS        4u              /* that have one open */
+#define B2L_ACM_PROGRAMS        4u              /* that were given one's name, beside its maker */
 #define B2L_ACM_VARIABLES       16u
 #define B2L_ACM_VARIABLE_MOST   128u
 #define B2L_ACM_COUNTS          300u            /* seconds for which a code counts */
@@ -36,7 +36,8 @@ struct b2l_acm_context {
 	uint8_t  name[16];
 	bool     used, code;                    /* code: the right one was entered for it, */
 	uint64_t until;                         /* and counts until then */
-	struct { uint64_t who; uint32_t times; } open[B2L_ACM_PROGRAMS];
+	uint64_t maker, made;                   /* whose it is, 0: of one that has left; which one it was of all */
+	uint64_t lent[B2L_ACM_PROGRAMS];        /* who else has its name; 0: nobody */
 	struct b2l_acm_datum data[B2L_ACM_DATA];
 };
 struct b2l_acm_variable { uint32_t id, n; uint8_t bytes[B2L_ACM_VARIABLE_MOST]; };
@@ -44,6 +45,7 @@ struct b2l_acm {
 	const struct b2l_acm_board *board;
 	struct b2l_acm_context *contexts;       /* taken with the first */
 	struct b2l_acm_variable *variables;     /* and with the first of these */
+	uint64_t made;                          /* contexts so far */
 };
 
 static struct b2l_acm_context *
@@ -87,44 +89,47 @@ b2l_acm_end(struct b2l_acm *a, struct b2l_acm_context *c)
 	b2l_wipe(c, sizeof(*c));
 }
 
-/* WHO has it open once more. */
-static bool
-b2l_acm_open(struct b2l_acm_context *c, uint64_t who)
+/*
+ * WHO was given its name by another program and looks it up: it is WHO's as well from here on, so that it outlives the one that
+ * made it. Nobody says when that is over: iOS's library tells the kernel of a context's end when it is to be destroyed, and of
+ * one that was only looked up it forgets its own copy and says nothing. (Until build 166 each looking up waited for an end of
+ * its own: ctkd's were never over, and after some hours all 128 places were taken and no context could be made, a new code's
+ * neither.)
+ */
+static void
+b2l_acm_lend(struct b2l_acm_context *c, uint64_t who)
 {
-	unsigned at = B2L_ACM_PROGRAMS;
-
-	for (unsigned i = 0; i < B2L_ACM_PROGRAMS; i++) {
-		if (c->open[i].times != 0 && c->open[i].who == who) {
-			c->open[i].times++;
-			return true;
+	for (unsigned i = 0; who != c->maker && i < B2L_ACM_PROGRAMS; i++) {
+		if (c->lent[i] == who) {
+			return;
 		}
-		if (c->open[i].times == 0 && at == B2L_ACM_PROGRAMS) {
-			at = i;
+		if (c->lent[i] == 0) {
+			c->lent[i] = who;
+			return;
 		}
 	}
-	if (at == B2L_ACM_PROGRAMS) {
-		return false;
-	}
-	c->open[at].who = who;
-	c->open[at].times = 1;
-	return true;
 }
 
-/* WHO is done with it, once or (ALL) for good; with the last of them it goes. */
-static void
-b2l_acm_shut(struct b2l_acm *a, struct b2l_acm_context *c, uint64_t who, bool all)
+/* A place for one more: a free one, or that of the oldest whose maker has left. */
+static struct b2l_acm_context *
+b2l_acm_place(struct b2l_acm *a)
 {
-	uint32_t left = 0;
+	struct b2l_acm_context *oldest = 0;
 
-	for (unsigned i = 0; i < B2L_ACM_PROGRAMS; i++) {
-		if (c->open[i].times != 0 && c->open[i].who == who) {
-			c->open[i].times = all ? 0 : c->open[i].times - 1;
+	for (unsigned i = 0; i < B2L_ACM_CONTEXTS; i++) {
+		struct b2l_acm_context *c = &a->contexts[i];
+
+		if (!c->used) {
+			return c;
 		}
-		left += c->open[i].times;
+		if (c->maker == 0 && (oldest == 0 || c->made < oldest->made)) {
+			oldest = c;
+		}
 	}
-	if (left == 0) {
-		b2l_acm_end(a, c);
+	if (oldest != 0) {
+		b2l_acm_end(a, oldest);
 	}
+	return oldest;
 }
 
 static int32_t
@@ -136,19 +141,18 @@ b2l_acm_create(struct b2l_acm *a, uint64_t who, struct b2l_acm_context **out)
 			return B2L_ACM_MEMORY;
 		}
 	}
-	for (unsigned i = 0; i < B2L_ACM_CONTEXTS; i++) {
-		struct b2l_acm_context *c = &a->contexts[i];
+	struct b2l_acm_context *const c = b2l_acm_place(a);
 
-		if (!c->used) {
-			b2l_wipe(c, sizeof(*c));
-			a->board->random(a->board->ctx, c->name, 16);
-			c->used = true;
-			(void)b2l_acm_open(c, who);
-			*out = c;
-			return B2L_ACM_OK;
-		}
+	if (c == 0) {
+		return B2L_ACM_MEMORY;
 	}
-	return B2L_ACM_MEMORY;
+	b2l_wipe(c, sizeof(*c));
+	a->board->random(a->board->ctx, c->name, 16);
+	c->used = true;
+	c->maker = who;
+	c->made = ++a->made;
+	*out = c;
+	return B2L_ACM_OK;
 }
 
 static int32_t
@@ -514,8 +518,8 @@ b2l_acm_command(struct b2l_acm *a, uint64_t who, const uint8_t *in, size_t n, ui
 	in += 16;
 	n -= 16;
 	switch (number) {
-	case 0x02:
-		b2l_acm_shut(a, c, who, false);
+	case 0x02:                              /* only ever sent to destroy it, whoever else has its name */
+		b2l_acm_end(a, c);
 		break;
 	case 0x03:
 		error = b2l_acm_policy(a, c, in, n, out, room, out_n);
@@ -541,9 +545,8 @@ b2l_acm_command(struct b2l_acm *a, uint64_t who, const uint8_t *in, size_t n, ui
 		need = number == 0x12 ? 5 : 9;
 		if (room < need) {
 			error = B2L_ACM_PARAMETER;
-		} else if (!b2l_acm_open(c, who)) {
-			error = B2L_ACM_MEMORY;
 		} else {
+			b2l_acm_lend(c, who);
 			b2l_wipe(out, need);
 			b2l_put_le32(out, 1);
 			if (need == 9) {
@@ -566,20 +569,27 @@ done:
 	return error;
 }
 
-/* A program has closed its door. */
+/* A program has closed its door: what it made goes with it, but for what another was given; and that with the last of those. */
 static void
 b2l_acm_left(struct b2l_acm *a, uint64_t who)
 {
 	a->board->lock(a->board->ctx);
 	for (unsigned i = 0; a->contexts != 0 && i < B2L_ACM_CONTEXTS; i++) {
 		struct b2l_acm_context *c = &a->contexts[i];
-		bool has = false;
+		bool had = c->used && c->maker == who, left = false;
 
-		for (unsigned j = 0; c->used && j < B2L_ACM_PROGRAMS; j++) {
-			has |= c->open[j].times != 0 && c->open[j].who == who;
+		if (had) {
+			c->maker = 0;
 		}
-		if (has) {
-			b2l_acm_shut(a, c, who, true);
+		for (unsigned j = 0; c->used && j < B2L_ACM_PROGRAMS; j++) {
+			if (c->lent[j] == who) {
+				c->lent[j] = 0;
+				had = true;
+			}
+			left |= c->lent[j] != 0;
+		}
+		if (had && c->maker == 0 && !left) {
+			b2l_acm_end(a, c);
 		}
 	}
 	a->board->unlock(a->board->ctx);
