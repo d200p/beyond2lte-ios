@@ -238,6 +238,21 @@ raise_method(Class c, const char *name, const char *types)
 	return has != NULL && strcmp(has, types) == 0 ? m : NULL;
 }
 
+/* Settings, once it runs: it loads CoreMotion only with the page that asks for the gesture (round 178: the class was not there yet) */
+static void
+raise_settings(void *unused)
+{
+	(void)unused;
+	if (dlopen("/System/Library/Frameworks/CoreMotion.framework/CoreMotion", RTLD_NOW) == NULL) {
+		return;
+	}
+	const Method can = raise_method(objc_lookUpClass("CMWakeGestureManager"), "isWakeGestureAvailable", "B16@0:8");
+
+	if (can != NULL) {
+		method_setImplementation(can, (IMP)raise_available);
+	}
+}
+
 static void
 raise_install(void)
 {
@@ -246,22 +261,22 @@ raise_install(void)
 	if ((!board && strcmp(getprogname(), "Preferences") != 0) || !raise_can()) {
 		return;
 	}
+	if (!board) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, raise_settings);
+		return;
+	}
 	const Class apple = objc_lookUpClass("CMWakeGestureManager");
 	const Method can = raise_method(apple, "isWakeGestureAvailable", "B16@0:8");
 	const Method shared = raise_method(apple, "sharedManager", "@16@0:8");
 
-	if (board) {
-		(void)raise_want(0);            /* (a SpringBoard before this one may have left it on) */
-		raise_manager = can != NULL && shared != NULL ? raise_make_manager(apple) : NULL;
-		if (raise_manager == NULL) {
-			console_line("B2L SB RAISE: CoreMotion's manager is not as known: no raise to wake\n");
-			return;
-		}
-		dispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first);
-		method_setImplementation(shared, (IMP)raise_shared);
+	(void)raise_want(0);            /* (a SpringBoard before this one may have left it on) */
+	raise_manager = can != NULL && shared != NULL ? raise_make_manager(apple) : NULL;
+	if (raise_manager == NULL) {
+		console_line("B2L SB RAISE: CoreMotion's manager is not as known: no raise to wake\n");
+		return;
 	}
-	if (can != NULL) {
-		method_setImplementation(can, (IMP)raise_available);
-	}
+	dispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first);
+	method_setImplementation(shared, (IMP)raise_shared);
+	method_setImplementation(can, (IMP)raise_available);
 }
 #endif

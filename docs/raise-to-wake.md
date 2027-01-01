@@ -20,7 +20,7 @@ switched on like any sensor and speak once a gesture was made, one byte.
   [power](power.md), "what still looked, looks no more"), a gesture awaited or not.
 - `kern.b2l_raise` (`xnu-overlay/bsd/dev/b2l_home_screen.c`): SpringBoard writes the switch and one of its threads sleeps in a read
   until the phone is raised. `kern.b2l_raise_can`: is there a hub that tells it?
-- `userspace/b2l-raise.h`: in SpringBoard and Settings alone, CoreMotion's manager answers with that, and in SpringBoard the one
+- `userspace/b2l-raise.h`: in SpringBoard and Settings alone (there once CoreMotion is loaded, which Settings does late: round 178), CoreMotion's manager answers with that, and in SpringBoard the one
   manager is ours. SpringBoard gets CoreMotion's own event.
 
 **Off at first.** On an iPhone the switch is on until it is touched. Here "off" is written once, if it was never touched.

@@ -96,7 +96,10 @@ static int log_handle, logged;
 static uint64_t now_ns(void) { return 12345678900ull; }
 static struct cls made[8]; static int classes;
 static Class cls(const char *n, Class up) { NEED(classes < 8); Class c = &made[classes++]; memset(c, 0, sizeof(*c)); c->name = n; c->up = up; return c; }
-static Class objc_lookUpClass(const char *n) { for (int i = 0; i < classes; i++) if (!strcmp(made[i].name, n)) return &made[i]; return Nil; }
+static bool coremotion = true; static int loads;       /* is it loaded yet */
+#define RTLD_NOW 2
+static void *dlopen(const char *p, int how) { NEED(!strcmp(p, "/System/Library/Frameworks/CoreMotion.framework/CoreMotion") && how == RTLD_NOW); loads++; coremotion = true; return &loads; }
+static Class objc_lookUpClass(const char *n) { if (!coremotion && !strncmp(n, "CM", 2)) return Nil; for (int i = 0; i < classes; i++) if (!strcmp(made[i].name, n)) return &made[i]; return Nil; }
 static SEL sel_registerName(const char *n) { return n; }
 static Method find(Class c, SEL s, int of_class) { for (; c; c = c->up) for (int i = 0; i < c->n; i++) if (c->m[i].of_class == of_class && !strcmp(c->m[i].name, s)) return &c->m[i]; return 0; }
 static Method class_getInstanceMethod(Class c, SEL s) { return find(c, s, 0); }
@@ -173,8 +176,9 @@ int main(void)
 	world("MobileNotes"); raise_install(); NEED(!available() && !shared() && apples == 2 && !tells && !written);
 	world("SpringBoard"); can = 0; raise_install(); NEED(!available() && !shared() && apples == 2 && !tells && !written);
 	world("SpringBoard"); can = -1; raise_install(); NEED(!available() && apples == 1 && !tells && !written);
-	/* Settings: the row, and nothing else */
-	world("Preferences"); raise_install(); NEED(available() && !shared() && apples == 1 && !tells && !written); can = 0; NEED(!available());
+	NEED(!loads);
+	/* Settings: the row, and nothing else; CoreMotion is not there when Settings starts */
+	world("Preferences"); coremotion = false; raise_install(); NEED(loads == 1 && queued == 1); NEED(available() && !shared() && apples == 1 && !tells && !written); can = 0; NEED(!available());
 	/* SpringBoard: off at first, written once */
 	world("SpringBoard"); raise_install(); NEED(available() && stored == no_ && written == 1 && synced == 1 && told_kernel == 0 && !threads);
 	world("SpringBoard"); stored = yes_; raise_install(); NEED(stored == yes_ && !written && let_go == 1);
@@ -219,9 +223,9 @@ BROKEN = [
         ("\tr->hasty[kind] = 0;\n", ""), ("now_ms - r->on_ms[kind] < B2L_RAISE_HASTY_MS", "false"), ("(!dark || now_ms - r->pose_ms > B2L_RAISE_POSE_LASTS_MS)", "!dark"),
         ("(!dark || now_ms", "(now_ms"), ("v[1] <= -65536 * 32 / 100 && ", ""), (" && v[2] < 65536 * 3 / 10", ""), ("v[0] < 65536 * 7 / 10 && ", ""), ("v[0] > -65536 * 7 / 10 && ", ""),
         ("held ? r->poses + 1 : 0", "r->poses + held"), ("#define B2L_RAISE_POSES         2u", "#define B2L_RAISE_POSES         1u"), ("\tif (kind == 0) {\n\t\treturn true;\n\t}\n", "")]),
-    (WHAT, "b2l-raise.h", USER, [('(!board && strcmp(getprogname(), "Preferences") != 0) || ', ""), (" || !raise_can()) {", ") {"), ("\t\t(void)raise_want(0);            /*", "\t\t/*"),
-        ("\t\tdispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first);\n", ""), ("dispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first)", "raise_off_at_first(NULL)"), ("\tif (is != NULL) {\n\t\tCFRelease(is);\n\t\treturn;\n\t}\n", ""), ("\t(void)CFPreferencesSynchronize(", "\tif (0) CFPreferencesSynchronize("),
-        ("\t\tmethod_setImplementation(shared, (IMP)raise_shared);\n", ""), ("!raise_thread && ", ""), ("errno == EINTR", "false"), ("!raise_on || raise_delegate", "raise_delegate"),
+    (WHAT, "b2l-raise.h", USER, [('(!board && strcmp(getprogname(), "Preferences") != 0) || ', ""), (" || !raise_can()) {", ") {"), ("\t(void)raise_want(0);            /*", "\t/*"),
+        ("\tdispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first);\n", ""), ("dispatch_async_f(dispatch_get_main_queue(), NULL, raise_settings)", "(void)raise_settings"), ("dlopen(", "(const char *)("), ("\t\tdispatch_async_f(dispatch_get_main_queue(), NULL, raise_settings);\n\t\treturn;\n", "\t\tdispatch_async_f(dispatch_get_main_queue(), NULL, raise_settings);\n"), ("dispatch_async_f(dispatch_get_main_queue(), NULL, raise_off_at_first)", "raise_off_at_first(NULL)"), ("\tif (is != NULL) {\n\t\tCFRelease(is);\n\t\treturn;\n\t}\n", ""), ("\t(void)CFPreferencesSynchronize(", "\tif (0) CFPreferencesSynchronize("),
+        ("\tmethod_setImplementation(shared, (IMP)raise_shared);\n", ""), ("!raise_thread && ", ""), ("errno == EINTR", "false"), ("!raise_on || raise_delegate", "raise_delegate"),
         (" || raise_delegate == NULL", ""), ("\tif (raise_on) {\n\t\treturn;\n\t}\n", ""), ("\t\traise_want(0);\n", ""), ("\tCFRelease((CFTypeRef)event);\n", ""), ("said < RAISE_LINES", "true"),
         ("room == NULL ? NULL :", "room == (id)1 ? NULL :"), ("init, 1, 2, 0,", "init, 2, 2, 0,"), ("(double)now_ns() / 1e9", "(double)now_ns()"), ("strcmp(has, types) == 0 ? m", "types ? m"),
         ('\tclass_addMethod(c, sel_registerName("setBacklightState:"), (IMP)raise_nothing_of, "v24@0:8q16");\n', "")]),
