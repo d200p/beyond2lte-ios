@@ -368,3 +368,9 @@ beside them (`.b2l-lens-0`, `.b2l-gpu-rest` ...) are none, a kind of which this 
 
 The megabytes count a file when its last name goes. No line: nothing to take away. `b2l_old_copies=0`: never; `b2l_old_copies=N`: at most N a start.
 Not looked at: the keyboard's library in `/usr/lib`, the Metal and audio bundles (small, and folders). Test: `tests/test_old_copies.py`.
+
+## Round 179: files sealed under the unlock code
+
+A volume may have such files, if the owner switches that on: [vault.md](vault.md). What it changes here: each extent says by its `crypto_id` whether it is
+sealed, the superblock has an incompatible bit (`0x2000000000000000`, which earlier kernels refuse) and 256 bytes behind its fields, and a file may have a data stream
+of another number than its own, since it exchanged it with its sealed copy. Without that nothing of it is on the disk.

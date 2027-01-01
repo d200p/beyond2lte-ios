@@ -109,3 +109,6 @@ compared with TongHuaQWQ/MinimalAppleACM (BSD-2-Clause-Patent); how keybagd chan
 SpringBoard may not take its unlock back, with Scion-Project's documents (MIT-0); UniXNU/AppleKeyStoreState (BSD-2-Clause-Patent) was read for the choice
 between it and an engine of our own. Argon2id, AES, the key wrap, HKDF and GCM are written from their standards (RFC 9106, FIPS 197, RFC 3394 and 5649,
 RFC 5869, SP 800-38D). The place of the chip's number is a fact from Samsung's published kernel (GPL, nothing copied).
+
+Round 179, files sealed under the code (`docs/vault.md`): no line of others is in it. AES-XTS is written from IEEE 1619 and the processors' manuals; its test
+has that standard's vector 10. The counts of cycles in the document are those that OpenSSL's `aesv8-armx.pl` (Apache-2.0) publishes, nothing copied.

@@ -25,8 +25,8 @@ phone, and whether another iPhone answers AirDrop over it is not known.
 ## Files under the code, and the fingerprint
 
 A code can be set since round 177 (`passcode.md`): it guards the screen, the cable's remote control and the keychain items written since. It is not on the phone
-yet. **The files are not encrypted**: that takes a key for each file and its class in the APFS driver, and AES on the way to the flash. A round by itself, and a
-data volume written anew.
+yet. Files can be sealed under it since round 179 (`vault.md`), once the owner switches that on over the cable. Left: a class for files that have none, which
+nobody has counted yet, and iOS being told that files are protected.
 
 The fingerprint sensor is ultrasonic and belongs to TrustZone: its lines are not reachable from this kernel.
 

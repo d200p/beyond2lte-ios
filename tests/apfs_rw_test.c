@@ -2661,6 +2661,113 @@ case_vault(void)
 	ALIVE();
 }
 
+/* What is not a plain file with its blocks in a row, sealed: compressed ones, one with holes, cut and lengthened, clones, the swap */
+static void
+case_kinds(void)
+{
+	static const struct { uint32_t kind, size; } all[] = { { 7, 2500 }, { 4, 200000 }, { 8, 200000 }, { 10, 65536 }, { 12, 300000 } };
+	static uint8_t b[400000];
+	const uint64_t size = 8ull << 20;
+	vnode_t vp, dst, other;
+	struct page *pg;
+
+	for (size_t i = 0; i < sizeof(plain_bytes); i++) {
+		plain_bytes[i] = (uint8_t)(rnd(256));
+	}
+	rw_lock(VOLUME);
+	apfs_fs_set_shares(&VOLUME->rm_v, true);
+	rw_mark_dirty(VOLUME);
+	rw_unlock(VOLUME);
+	for (int i = 0; i < 5; i++) {
+		char name[16];
+
+		(void)snprintf(name, sizeof(name), "p%d", i);
+		vp = packed_file(name, all[i].kind, all[i].size);
+		set_class(vp, PROTECTION_CLASS_C);
+		vnode_put(vp);
+	}
+	vp = opened(root, "holes", VREG);
+	set_class(vp, PROTECTION_CLASS_C);
+	CHECK(put_bytes(vp, 100000, secret, 16, 0) == 0 && put_bytes(vp, 3000000, secret, 16, 0) == 0);
+	vnode_put(vp);
+	code_set = code_entered = true;
+	CHECK(vault("on", "encrypt", "it is on") && vault_works() == 0 && sealed_now().wrong == 0);
+
+	/* a clone has the same sealed blocks; each of the two goes its own way, and is cut and lengthened as ever */
+	vp = opened(root, "holes", VREG);
+	CHECK(attribute(vp, 2) <= 8 && clone_name(vp, root, "twin", &dst) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(put_bytes(dst, 100016, secret, 16, 0) == 0 && get_bytes(vp, 100000, b, 40) == 40 && memcmp(b, secret, 16) == 0 && b[16] == 0);
+	CHECK(set_size(dst, 100008) == 0 && set_size(dst, 100032) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(get_bytes(dst, 100000, b, 100) == 32 && memcmp(b, secret, 8) == 0 && b[8] == 0 && b[31] == 0);
+	CHECK(get_bytes(vp, 2999990, b, 100) == 26 && b[9] == 0 && memcmp(b + 10, secret, 16) == 0);
+	CHECK(found_on_disk(secret) == 0 && sealed_now().wrong == 0);
+	/* (and where the class of the one is changed the other's blocks stay as they are) */
+	CHECK(change_class(dst, none_class) == 0 && vault_works() == 0 && sealed_now().wrong == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(get_bytes(vp, 100000, b, 16) == 16 && memcmp(b, secret, 16) == 0 && found_on_disk(secret) == 0);
+	vnode_put(vp);
+	vnode_put(dst);
+
+	/* a start: how a compressed file is kept cannot be read either, and is when the code was entered, by who met it before too */
+	start_again(false);
+	other = opened(root, "p4", VREG);
+	CHECK(open_it(other) == EPERM && get_bytes(other, 0, b, 100) == -EPERM && flags_of(other) == (UF_COMPRESSED | UF_NODUMP));
+	CHECK(chflags_it(other, UF_NODUMP) == EPERM && clone_name(other, root, "no", &dst) == EPERM && put_bytes(other, 5, "x", 1, 0) == EPERM);
+	CHECK(flags_of(other) == (UF_COMPRESSED | UF_NODUMP));
+	ALIVE();
+
+	/* the swap of a start with a vault: its pages go out sealed, whoever holds the volume's lock */
+	vp = opened(root, "swapfile0", VREG);
+	privileged = true;
+	CHECK(set_aside(vp, size, IO_NOZEROFILL, NULL) == 0 && NODE(vp)->n_fixed != NULL && NODE(vp)->n_swap_sealed);
+	vp->swap = true;
+	lock_busy = true;
+	{
+		struct vnop_pageout_args a = { .a_vp = vp, .a_pl = vp, .a_f_offset = 40 * PAGE_SIZE, .a_size = PAGE_SIZE };
+
+		CHECK(page_get(vp, 40, size, true, &pg) == 0);
+		for (uint32_t i = 0; i < PAGE_SIZE; i++) {
+			pg->data[i] = (uint8_t)open_word[i % 16];
+		}
+		pg->dirty = true;
+		CHECK(apfs_rw_pageout(&a) == 0 && !pg->dirty);
+	}
+	lock_busy = privileged = false;
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0 && found_on_disk(open_word) == 0);
+	forget(vp);
+	CHECK(page_get(vp, 40, size, false, &pg) == 0);
+	for (uint32_t i = 0; i < PAGE_SIZE; i++) {
+		CHECK(pg->data[i] == (uint8_t)open_word[i % 16]);
+	}
+	vp->swap = false;
+	vnode_put(vp);
+	CHECK(unlink_name(root, "swapfile0") == 0);
+
+	enter_code();
+	CHECK(open_it(other) == 0);
+	is_plain_bytes(other, all[4].size);
+	vnode_put(other);
+	for (int i = 0; i < 5; i++) {
+		char name[16];
+
+		(void)snprintf(name, sizeof(name), "p%d", i);
+		vp = opened(root, name, VREG);
+		CHECK(open_it(vp) == 0);
+		is_plain_bytes(vp, all[i].size);
+		vnode_put(vp);
+	}
+	/* unpacked by who writes to it, and then as sealed as it was */
+	vp = opened(root, "p4", VREG);
+	CHECK(put_bytes(vp, 70000, secret, 16, 0) == 0 && flags_of(vp) == UF_NODUMP && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(found_on_disk(secret) == 0 && sealed_now().wrong == 0);
+	vnode_put(vp);
+	CHECK(vault("off", "decrypt", "the files are being opened") && vault_works() == 0 && !VOLUME->rm_vault.there);
+	vp = opened(root, "p3", VREG);
+	is_plain_bytes(vp, all[3].size);
+	vnode_put(vp);
+	code_set = apfs_rw_early = false;
+	ALIVE();
+}
+
 /*
  * The power gone after every single write of a vault switched on, of its files sealed, and of the way back: nothing is lost, whether the
  * volume has a vault then or not, and what was begun comes to its end.
@@ -3703,7 +3810,7 @@ main(int argc, char **argv)
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
 		{ "clone", case_clone }, { "mapped", case_mapped }, { "twins", case_twins }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
-		{ "classes", case_classes }, { "vault", case_vault }, { "cuts", case_cuts }, { "swap", case_swap }, { "marks", case_marks },
+		{ "classes", case_classes }, { "vault", case_vault }, { "cuts", case_cuts }, { "kinds", case_kinds }, { "swap", case_swap }, { "marks", case_marks },
 		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep }, { "sums", case_sums },
 	};
 	const uint32_t absent = 0xffffffffu, zeroes = 0xfffffffeu;

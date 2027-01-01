@@ -156,6 +156,9 @@ the port closes, the cable goes or the PC resets the link, and no finger and no 
 **A phone that is locked with an unlock code** (round 177, `passcode.md`) gives no picture and takes no finger and no file, whoever has the key: the code
 first, on the phone or with `code CODE` (`-Code` asks for it, so that it stays out of the shell's history). The keys work, as they do in a hand.
 
+**`vault`** (round 179, `vault.md`) asks how the files sealed under that code are, and switches it on and off. The number it shows once goes to the PC beside
+the log, as a picture does (`<<B2L-PAPER LENGTH SUM>>`), and is in neither log.
+
 **Nothing of it is kept.** The commands are not in the log (a finger on the keyboard types passwords), only how many were
 done. A picture is copied from the surface the GPU last put on the panel (`b2l_fb_grab`), goes out between two pieces of
 the log, with its sum, and its memory is given back. With the display off there is none, and no finger; the keys work.

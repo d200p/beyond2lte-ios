@@ -563,6 +563,7 @@ rw_volume_open(struct apfs_rwmount *rm)
 static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_commit_for(struct apfs_rwmount *rm, bool push, const struct apfs_rwnode *node);
 static void rw_push_all(struct apfs_rwmount *rm, bool every);
+static int rw_late(vnode_t vp);
 
 /* Fewer than RESERVE blocks free, with BLOCKS of new data besides (and, for those, what write(2) was promised)? */
 static bool
@@ -1462,6 +1463,9 @@ rw_plain(vnode_t vp)
 	struct apfs_rwnode *node = NODE(vp);
 	int error;
 
+	if (node->n_shut && (error = rw_late(vp)) != 0) {
+		return error;
+	}
 	if (node->n_packed == NULL) {
 		return 0;
 	}
@@ -1475,7 +1479,7 @@ rw_plain(vnode_t vp)
 static bool
 packed_hides(struct apfs_rwnode *node, const char *name, int options)
 {
-	return node->n_packed != NULL && !(options & XATTR_SHOWCOMPRESSION) &&
+	return (node->n_packed != NULL || node->n_shut) && !(options & XATTR_SHOWCOMPRESSION) &&
 	       (strcmp(name, APFS_DECMPFS_XATTR_NAME) == 0 || strcmp(name, APFS_RSRC_FORK_XATTR_NAME) == 0);
 }
 
@@ -2787,6 +2791,9 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
 		const bool packed = (vap->va_flags & UF_COMPRESSED) != 0;
 
+		if (node->n_shut && (error = rw_late(vp)) != 0) {
+			return error;           /* (without the key it cannot be unpacked, and the flag alone would make it an empty file) */
+		}
 		if (node->n_type == VREG && packed != (node->n_packed != NULL)) {
 			lck_rw_lock_exclusive(&node->n_size);
 			error = !packed ? rw_unpack(node, true) : node->n_packed == NULL ? rw_pack(vp) : 0;
@@ -2857,12 +2864,16 @@ static int
 apfs_rw_read(struct vnop_read_args *ap)
 {
 	vnode_t vp = ap->a_vp;
+	int error;
 
 	if (vnode_isdir(vp)) {
 		return EISDIR;
 	}
 	if (!vnode_isreg(vp) || uio_offset(ap->a_uio) < 0) {
 		return EINVAL;
+	}
+	if (NODE(vp)->n_shut && (error = rw_late(vp)) != 0) {
+		return error;                   /* (exec reads without opening: refused, and not taken for an empty file) */
 	}
 	return cluster_read(vp, ap->a_uio, ubc_getsize(vp), ap->a_ioflag);
 }
@@ -3640,6 +3651,9 @@ rw_cas_flags(vnode_t vp, struct fsioc_cas_bsdflags *cas)
 	uint32_t mask = APFS_SET_FLAGS;
 	int error;
 
+	if (node->n_shut && (error = rw_late(vp)) != 0) {
+		return error;                   /* (see apfs_rw_setattr) */
+	}
 	if (file) {
 		lck_rw_lock_exclusive(&node->n_size);   /* (whether it is a compressed one stays so) */
 	}

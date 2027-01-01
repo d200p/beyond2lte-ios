@@ -28,7 +28,7 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
 CASES = ('cycle', 'names', 'full', 'late', 'lengths', 'discarded', 'ahead', 'packed', 'unpacked', 'tails', 'flush', 'races', 'appends', 'pieces', 'orphan', 'clone', 'mapped', 'twins', 'shared', 'apart', 'settled',
-         'refused', 'emptied', 'classes', 'vault', 'cuts', 'swap', 'marks', 'spared', 'listed', 'deep', 'sums')
+         'refused', 'emptied', 'classes', 'vault', 'cuts', 'kinds', 'swap', 'marks', 'spared', 'listed', 'deep', 'sums')
 # The driver as it must not be, each found by one case: (name, the case, what is there, what is put there, where if not in apfs_rw.c)
 BROKEN = (
     ('links', 'sums', '(st.nlink > 1 && (', '(false && ('),
@@ -44,6 +44,8 @@ BROKEN = (
     ('mapped', 'vault', 'if (node->n_mapped || node->n_fixed != NULL) {\n\t\terror = EBUSY;', 'if (false) {\n\t\terror = EBUSY;'),
     ('before the code', 'vault', 'return protects ? rw_class_now(rm, st.pclass) : 0;', 'return 0;'),
     ('what was there', 'vault', 'for (uint32_t i = 0; i < runs && error == 0; i++) {', 'for (uint32_t i = 0; i < 0; i++) {'),
+    ('the swap', 'kinds', 'bufattr_setcpoff(buf_attr(ap->a_bp), B2L_SEAL_MARK ^ B2L_SEAL_SWAP);', ''),
+    ('compressed, and not known how', 'kinds', 'if (node->n_shut && (error = rw_late(vp)) != 0) {\n\t\t\treturn error;', 'if (false) {\n\t\t\treturn error;'),
     ('attributes', 'cuts', 'for (int swap = 0; swap < 2; swap++) {', 'for (int swap = 0; swap < 0; swap++) {', 'apfs_fsw.c'),
     ('the kind forgotten', 'cuts', 'sealed ? APFS_CRYPTO_B2L : 0 };', '0 };', 'apfs_fsw.c'),
 )

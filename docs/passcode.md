@@ -13,7 +13,7 @@ Settings > Passcode sets it, changes it and turns it off; the lock screen then a
 | The screen and the finger over the USB cable (`scripts/usb-remote.ps1`) | **Yes**: neither until the code is entered |
 | Passwords and keys that apps put into the keychain **from then on** | **Yes**, by their class: "when unlocked" is shut at every lock, "after first unlock" until the first code after a restart. "Always" is not, by its meaning |
 | Keychain items from **before** the code | **No**, until iOS writes them anew. They were wrapped with a pattern anybody can undo, and have to stay readable |
-| **Files**: photographs, messages, apps' data, the keychain's file itself | **NO.** Nothing on the disk is encrypted. Who can read the phone's storage reads them, code or no code |
+| **Files**: photographs, messages, apps' data, the keychain's file itself | **Not by the code alone.** Who can read the phone's storage reads them, until the owner switches the vault on (round 179, [vault.md](vault.md)) |
 | The phone against somebody who writes other software to it | **No.** The bootloader is open; `b2l_code=0` opens the screen without the code (not the keychain items above) |
 
 There is no Secure Enclave in this phone that this kernel could use. On an iPhone the code cannot be tried outside of it; here whoever copies
@@ -133,7 +133,7 @@ broken variants it must notice.
 
 ## Not there
 
-- **Files are not encrypted.** It needs keys for each file in the APFS driver, a class for each file, and AES on the way to the flash: a work of its own.
+- Files are encrypted only once the vault is switched on, and only those of a protected class: [vault.md](vault.md).
 - Items from before the code are wrapped again only when iOS writes them.
 - Face and fingerprint: `what-remains.md`.
 - Escrow for a computer that backs the phone up, and what a company's management asks for.

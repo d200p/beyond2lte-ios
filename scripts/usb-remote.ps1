@@ -137,7 +137,9 @@ try {
     while ((Get-Date) -lt $until) {
         if ($opened) {
             # a few at a time: the phone keeps 64
-            while ($next -lt $Do.Count -and $waiting - $finished -lt 40) { $serial.Write("$($Do[$next])`r"); $next++; $waiting++ }
+            # (a code, and what the vault is asked, by themselves: it keeps one of them until it is at it)
+            while ($next -lt $Do.Count -and $waiting - $finished -lt 40 -and
+                   ($finished -ge $waiting -or -not (@($Do[$next]; if ($next) { $Do[$next - 1] }) -match '^(code|vault)'))) { $serial.Write("$($Do[$next])`r"); $next++; $waiting++ }
             if ($next -ge $Do.Count -and $finished -ge $waiting -and ($saved + $missed) -ge $pictures) { $ended = $true; break }
         }
         $chunk = $reader.Take(); $read = $chunk.Length
