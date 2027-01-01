@@ -1,0 +1,53 @@
+S10 port, round 180: the space taken by a volume that is a folder here.
+
+An iPhone has volumes of their own on /private/preboot, /private/xarts and /private/var/hardware; here they are folders. Settings' "iPhone
+Storage" (spaceattributiond) adds up what "/" and those three take and calls that iOS. getattrlist() answers for the volume a folder lies in,
+so the system was counted three times and the whole of /private/var once: 121 GB of 128 (boot 198). The folder is in that volume's own count
+already; as the volume it stands for, it takes nothing.
+
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -989,6 +989,10 @@
+ }
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++extern bool b2l_folder_for_volume(vnode_t vp);          /* bsd/miscfs/apfs/apfs_rw.c */
++#endif
++
+ static int
+ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+     user_addr_t attributeBuffer, size_t bufferSize, uint64_t options,
+@@ -1009,6 +1013,9 @@
+ 	const char      *fstypename = NULL;
+ 	size_t          fstypenamelen = 0;
+ 	size_t          attr_max_buffer;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	bool            folder = false; /* ... where an iPhone has a volume */
++#endif
+ 
+ 	_ATTRLIST_BUF_INIT(&ab);
+ 	VATTR_INIT(&va);
+@@ -1041,6 +1048,10 @@
+ 		bcopy(&alp->commonattr, &ab.valid, sizeof(attribute_set_t));
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* what that volume would take is not what the one around the folder does */
++	folder = (alp->volattr & ATTR_VOL_SPACEUSED) != 0 && !vnode_isvroot(vp) && b2l_folder_for_volume(vp);
++#endif
+ 	/* If we do not have root vnode, look it up and substitute it in */
+ 	if (!vnode_isvroot(vp)) {
+ 		if (mnt != NULL) {
+@@ -1109,6 +1120,11 @@
+ 			VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: filesystem returned %d", error);
+ 			goto out;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (folder) {
++			VFSATTR_RETURN(&vs, f_bused, 0);
++		}
++#endif
+ #if CONFIG_MACF
+ 		error = mac_mount_check_getattr(ctx, mnt, &vs);
+ 		if (error != 0) {

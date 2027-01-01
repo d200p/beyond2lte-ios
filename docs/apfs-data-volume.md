@@ -186,7 +186,7 @@ The system starts from APFS (25 December 2026, boot 163). Its log had four thing
   them (500 MB, 700 MB, 1 GB, and 2 GB or a hundredth of the volume), and a fifth is answered (`_IOR('J', 134)`): 200 MB under the
   last, below which `VQ_IDLE_PURGE_NOTIFY` has `deleted` clear the caches once the phone is at rest.
 
-What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Snapshots: there are none, and the list of them is empty (`fs_snapshot_list`, `patches/0118`, round 179).
+What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Snapshots: there are none, and the list of them is empty (`fs_snapshot_list`, `patches/0118`, round 179). What a volume takes (`ATTR_VOL_SPACEUSED`) is its own count of blocks, as Apple's, and not all that is not free in its container; asked of `/private/preboot`, `/private/xarts` or `/private/var/hardware`, which are volumes on an iPhone and folders here, it is nothing (`patches/0120`, round 180): Settings adds the four up, and iOS was 121 GB large in boot 198.
 
 **Round 179: every question of the last boots.** All the calls of `fcntl`, `fsctl` and `ioctl` of iOS's libraries and of 593 of its programs were
 read beside that count. Answered now:

@@ -5750,7 +5750,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 {
 	struct apfs_rwmount *rm = RM(mp);
 	struct apfs_superblock *vsb;
-	uint64_t free, files, dirs;
+	uint64_t free, files, dirs, used;
 	uuid_t uuid;
 	char name[256];
 
@@ -5759,6 +5759,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 	free = apfs_w_space(&rm->rm_w);
 	files = vsb->apfs_num_files + vsb->apfs_num_symlinks + vsb->apfs_num_other_fsobjects;
 	dirs = vsb->apfs_num_directories;
+	used = vsb->apfs_fs_alloc_count;        /* (round 180) this volume's own, as Apple's: not all that is not free in its container */
 	memcpy(uuid, vsb->apfs_vol_uuid, sizeof(uuid));
 	strlcpy(name, apfs_wvol_name(&rm->rm_v), sizeof(name));
 	rw_unlock_shared(rm);
@@ -5772,7 +5773,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 	VFSATTR_RETURN(fsap, f_blocks, rm->rm_w.block_count);
 	VFSATTR_RETURN(fsap, f_bfree, free);
 	VFSATTR_RETURN(fsap, f_bavail, free);
-	VFSATTR_RETURN(fsap, f_bused, rm->rm_w.block_count - MIN(free, rm->rm_w.block_count));
+	VFSATTR_RETURN(fsap, f_bused, MIN(used, rm->rm_w.block_count));
 	VFSATTR_RETURN(fsap, f_files, rm->rm_w.block_count);
 	VFSATTR_RETURN(fsap, f_ffree, free);
 	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
@@ -5892,3 +5893,26 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 
 SYSCTL_PROC(_kern, OID_AUTO, apfs_rw, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, apfs_rw_sysctl, "A",
     "the read-write APFS volumes: transactions, commits, space");
+
+/*
+ * S10 port, round 180: is VP one of the folders on which an iPhone has a volume of its own (patch 0120)? Settings adds up what those
+ * take and calls it iOS; the volume around one of these has counted it already.
+ */
+bool b2l_folder_for_volume(vnode_t vp);
+bool
+b2l_folder_for_volume(vnode_t vp)
+{
+	static const char *const places[] = { "/private/preboot", "/private/xarts", "/private/var/hardware" };
+	char path[32];                  /* (a longer one is none of them: ENOSPC) */
+	int size = sizeof(path);
+
+	if (vp == NULLVP || !vnode_isdir(vp) || vn_getpath(vp, path, &size) != 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+		if (strncmp(path, places[i], sizeof(path)) == 0) {
+			return true;
+		}
+	}
+	return false;
+}

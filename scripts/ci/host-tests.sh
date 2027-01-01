@@ -174,6 +174,7 @@ python3 tests/test-lifecycle.py
 python3 tests/test_random_seed.py
 python3 tests/test_sandbox_identity.py
 python3 tests/test-sandbox-extensions.py
+python3 tests/test_volume_folders.py
 python3 tests/test_hakios_dev.py
 python3 tests/test_bt_slot.py
 python3 tests/test_bt_site.py
