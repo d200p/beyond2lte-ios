@@ -141,7 +141,20 @@ run_intrinsic(struct nir_run *r, nir_intrinsic_instr *in, nir_const_value (*v)[N
       d[0].u64 = 1;
       return true;
    case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_reduce:                   /* of one thread */
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_quad_broadcast:
       memcpy(d, SRC(0), sizeof(v[0]));
+      return true;
+   case nir_intrinsic_ballot:
+      memset(d, 0, sizeof(v[0]));
+      d[0].u64 = SRC(0)[0].b;
+      return true;
+   case nir_intrinsic_load_num_subgroups:
+      d[0].u64 = 1;
+      return true;
+   case nir_intrinsic_load_ssbo_address:
+      d[0].u64 = (NUM(0, 0) + 1) << 32 | NUM(1, 0);
       return true;
    case nir_intrinsic_barrier:
       return true;

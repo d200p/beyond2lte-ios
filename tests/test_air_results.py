@@ -57,8 +57,8 @@ for f in sorted((ROOT / 'tests/air').glob('*.ll')):
     r = re.search(r'(?m)^; (RESULT .*)$', text)
     if r:
         want[f.stem] = r.group(1)
-        (textures if '"air.texture"' in text else shaders)[f.stem] = text
-assert len(shaders) >= 10 and list(textures) == ['bindless', 'chosen_texture', 'image_level', 'program_scope']
+        (textures if re.search(r'"air.texture"|addrspace\(3\)|@air\.', text) else shaders)[f.stem] = text
+assert len(shaders) >= 10 and list(textures) == ['bindless', 'chosen_texture', 'image_level', 'program_scope', 'small_floats', 'two_threadgroups']
 with tempfile.TemporaryDirectory() as folder:
     for n, name in enumerate(shaders):
         got = run('%s/%d' % (folder, n), name, shaders[name])
@@ -68,6 +68,8 @@ with tempfile.TemporaryDirectory() as folder:
     broken = {'pointer_phi': ('[ %next, %join ]', '[ %1, %join ]'),
               'local_written': ('store i32 %2, ptr %5', 'store i32 1, ptr %5'),
               'returned_nested': ('extractvalue %outer %4, 1, 0, 1', 'extractvalue %outer %4, 1, 0, 0'),
+              'returned_pointer': ('ret ptr addrspace(1) %b', 'ret ptr addrspace(1) %0'),
+              'word_bits': ('i32 %w, i32 %v, i32 0)', 'i32 %w, i32 %v, i32 1)'),
               'two_tables': ('i32 1009', 'i32 1008'),
               'local_crossed': ('store ptr addrspace(1) %1, ptr %5', 'store ptr addrspace(1) %2, ptr %5')}
     for n, (name, (right, wrong)) in enumerate(broken.items()):
@@ -75,9 +77,9 @@ with tempfile.TemporaryDirectory() as folder:
         assert run('%s/broken%d' % (folder, n), name, shaders[name].replace(right, wrong)) != want[name], name + ': the broken variant is not told from the good one'
 first = [100 + 1 + x % 2 + x / 2 + 100 + (0 if x < 6 else 1 + x % 2) for x in range(WORDS)]
 assert want['chosen_texture'].split(' | ')[1] == ' '.join('%08x' % struct.unpack('<I', struct.pack('<f', v)) for v in first)
-def rule(name, values):
+def rule(name, values, kind='<f'):
     got = want[name].split(' | ')
-    assert got[1] == ' '.join('%08x' % struct.unpack('<I', struct.pack('<f', v)) for v in values), name
+    assert got[1] == ' '.join('%08x' % struct.unpack('<I', struct.pack(kind, v)) for v in values), name
     assert got[2:] == want['chosen_texture'].split(' | ')[2:], name
 
 
@@ -85,6 +87,12 @@ def rule(name, values):
 # and its level, which is 0; and two textures and a buffer that are variables of the program
 rule('image_level', [3 * x + 200 + 3 + x % 4 + 1 + 1000 * (16 >> x % 4) + 100000 * x + 1 for x in range(WORDS)])
 rule('program_scope', [(105 + x + 109) * (7 * 4 * x + 13 + 31 * 2 & 255) for x in range(WORDS)])
+rule('two_threadgroups', [3 * x + 1000 * 5 * x + 1000000 * 7 * x for x in range(WORDS)], '<I')
+# the word 1 of b1, as two pixel formats; then the answers of a run of one thread
+word = int.from_bytes(bytes((7 * (4 + j) + 13 + 31) & 255 for j in range(4)), 'little')
+small = [struct.unpack('<f', struct.pack('<f', (word >> 9 * i & 511) * 2.0 ** ((word >> 27) - 24)))[0] for i in range(3)]
+small += [struct.unpack('<e', struct.pack('<H', b))[0] for b in ((word & 0x7ff) << 4, (word >> 11 & 0x7ff) << 4, word >> 22 << 5)]
+rule('small_floats', [struct.unpack('<I', struct.pack('<f', v))[0] for v in small] + [8 * 8 + 0 + 8, 0xa5 | 3 << 8 | 1 << 16], '<I')
 held = [[int.from_bytes(bytes((7 * (4 * i + j) + 13 + 31 * b) & 255 for j in range(4)), 'little') for i in range(WORDS)] for b in range(4)]
 one, second, same = (struct.unpack('<I', struct.pack('<f', v))[0] for v in (100, 101, 1))
 held[0][:3], held[0][5] = [held[3][2], one, second], same          # word 2 (the instance) of the buffer that got number 3

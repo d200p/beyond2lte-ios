@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "nir_builtin_builder.h"
+#include "nir_format_convert.h"
 #include "util/u_math.h"
 
 /* the dot-separated parts of an air.* name, after "air." */
@@ -179,6 +180,28 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
 }
 
 /* -- the families ------------------------------------------------------- */
+
+/* S10 port, round 179: what air.simd_and, air.quad_sum and their kin make of two lanes' numbers; nir_num_opcodes: another name.
+ * (simd_sum, simd_min and simd_max are math_op's own, from before.) */
+static nir_op
+group_reduce(const char *op, bool is_float, bool is_signed)
+{
+   const bool quad = !strncmp(op, "quad_", 5);
+   if (!quad && strncmp(op, "simd_", 5))
+      return nir_num_opcodes;
+   op += 5;
+   if (!strcmp(op, "product"))
+      return is_float ? nir_op_fmul : nir_op_imul;
+   if (!is_float && (!strcmp(op, "and") || !strcmp(op, "or") || !strcmp(op, "xor")))
+      return op[0] == 'a' ? nir_op_iand : op[0] == 'o' ? nir_op_ior : nir_op_ixor;
+   if (quad && !strcmp(op, "sum"))
+      return is_float ? nir_op_fadd : nir_op_iadd;
+   if (quad && !strcmp(op, "min"))
+      return is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
+   if (quad && !strcmp(op, "max"))
+      return is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
+   return nir_num_opcodes;
+}
 
 static bool
 math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
@@ -717,6 +740,47 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
                    nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
       r = nir_load_subgroup_size(&c->b);
+   } else if (!strcmp(op, "get_simdgroup_size") || !strcmp(op, "get_thread_index_in_simdgroup") ||
+              !strcmp(op, "get_simdgroup_index_in_threadgroup") || !strcmp(op, "get_simdgroups_per_threadgroup") ||
+              !strcmp(op, "get_dispatch_simdgroups_per_threadgroup")) {
+      /* S10 port, round 179: iOS 27's names for the same questions, and the numbers of the inputs of those names (the simd_*_and_fill
+       * overloads that take no window, the camera, ComputeGraph) */
+      r = !strcmp(op, "get_simdgroup_size")              ? nir_load_subgroup_size(&c->b)
+          : !strcmp(op, "get_thread_index_in_simdgroup") ? nir_load_subgroup_invocation(&c->b)
+          : strstr(op, "simdgroups_per_threadgroup")     ? nir_load_num_subgroups(&c->b)
+                                                         : nir_load_subgroup_id(&c->b);
+      r = nir_u2uN(&c->b, r, air_nir_bit_size(c, in->base.type));
+   } else if (group_reduce(op, is_float, is_signed) != nir_num_opcodes) {
+      /* S10 port, round 179: the reductions of a SIMD group that are neither a sum, a minimum nor a maximum, and all of a quad's: NIR's
+       * own, over four lanes for a quad. In 32 bits, where a narrower number has the same answer: the lanes change theirs so. */
+      const unsigned bits = a[0]->bit_size;
+      nir_def *x = bits >= 32 ? a[0] : is_float ? nir_f2f32(&c->b, a[0]) : is_signed ? nir_i2i32(&c->b, a[0]) : nir_u2u32(&c->b, a[0]);
+      r = nir_reduce(&c->b, x, .reduction_op = group_reduce(op, is_float, is_signed), .cluster_size = op[0] == 'q' ? 4 : 0);
+      if (bits < 32)
+         r = is_float ? nir_f2fN(&c->b, r, bits) : nir_u2uN(&c->b, r, bits);
+   } else if (!strcmp(op, "quad_active_threads_mask") || !strcmp(op, "quad_is_first")) {
+      /* which of the quad's four lanes are running; the first of them */
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *mask = nir_iand_imm(&c->b, nir_ushr(&c->b, nir_ballot(&c->b, 1, 32, nir_imm_true(&c->b)),
+                                                   nir_iand_imm(&c->b, lane, 0x1c)), 0xf);
+      r = op[5] == 'a' ? nir_u2uN(&c->b, mask, air_nir_bit_size(c, in->base.type))
+                       : nir_ieq(&c->b, nir_find_lsb(&c->b, mask), nir_iand_imm(&c->b, lane, 3));
+   } else if (!strcmp(op, "quad_any") || !strcmp(op, "quad_all")) {
+      const bool all = op[6] == 'l';
+      r = nir_ine_imm(&c->b, nir_reduce(&c->b, nir_b2i32(&c->b, a[0]), .reduction_op = all ? nir_op_iand : nir_op_ior, .cluster_size = 4), 0);
+   } else if (!strcmp(op, "unpack") && n->num >= 3 && !strcmp(n->part[1], "unorm") && !strcmp(n->part[2], "rg11b10f")) {
+      /* S10 port, round 179: the pixel format RG11B10Float's: three small floats, whose bits are a half's without the last ones */
+      r = nir_format_unpack_11f11f10f(&c->b, a[0]);
+      r = nir_f2fN(&c->b, r, air_nir_bit_size(c, in->base.type));
+   } else if (!strcmp(op, "unpack") && n->num >= 3 && !strcmp(n->part[1], "unorm") && !strcmp(n->part[2], "rgb9e5")) {
+      /* S10 port, round 179: three numbers of nine bits and the power of two they share, the pixel format RGB9E5Float's: a number is
+       * m * 2^(e - 24). (Not nir_format_unpack_r9g9b9e5: Mesa 25.0.7's multiplies the bits as if they were a float's.) */
+      nir_def *m[3];
+      for (unsigned i = 0; i < 3; i++)
+         m[i] = nir_u2f32(&c->b, nir_iand_imm(&c->b, nir_ushr_imm(&c->b, a[0], 9 * i), 0x1ff));
+      nir_def *power = nir_ishl_imm(&c->b, nir_iadd_imm(&c->b, nir_ushr_imm(&c->b, a[0], 27), 127 - 24), 23);
+      r = nir_fmul(&c->b, nir_vec(&c->b, m, 3), power);
+      r = nir_f2fN(&c->b, r, air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "all")) {
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
@@ -1999,6 +2063,46 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c, nir_iabs(&c->b, a)));
       return true;
    }
+   /* S10 port, round 179: the bits of a word turned round, its bytes, how many are set; and two words side by side moved to the left,
+    * of which the upper stays (a rotation where they are one word): hashes, and the keys a tree is sorted by. */
+   if (!strncmp(name, "llvm.bitreverse.", 16) || !strncmp(name, "llvm.bswap.", 11) || !strncmp(name, "llvm.ctpop.", 11)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      if (!a)
+         return false;
+      const unsigned bits = a->bit_size;
+      if (bits > 32 || (bits == 8 && name[5] == 'b' && name[6] == 's'))
+         return air_error(c, "intrinsic: %s", name);
+      nir_def *w = nir_u2u32(&c->b, a), *r;
+      if (name[5] == 'c') {
+         r = nir_bit_count(&c->b, w);
+      } else if (name[6] == 'i') {
+         r = nir_ushr_imm(&c->b, nir_bitfield_reverse(&c->b, w), 32 - bits);
+      } else {
+         r = nir_ior(&c->b, nir_ishl_imm(&c->b, nir_iand_imm(&c->b, w, 0x00ff00ff), 8),
+                     nir_iand_imm(&c->b, nir_ushr_imm(&c->b, w, 8), 0x00ff00ff));
+         if (bits == 32)
+            r = nir_ior(&c->b, nir_ishl_imm(&c->b, r, 16), nir_ushr_imm(&c->b, r, 16));
+      }
+      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, r, bits)));
+      return true;
+   }
+   if (!strncmp(name, "llvm.fshl.", 10) || !strncmp(name, "llvm.fshr.", 10)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      nir_def *by = air_get_ssa(c, in->operands[3]);
+      if (!a || !b || !by)
+         return false;
+      const unsigned bits = a->bit_size;
+      if (bits > 32)
+         return air_error(c, "intrinsic: %s", name);
+      /* by 0 the other word is moved by all its bits, which no shift does: by one, and by the rest */
+      by = nir_iand_imm(&c->b, nir_u2u32(&c->b, by), bits - 1);
+      nir_def *rest = nir_isub(&c->b, nir_imm_int(&c->b, bits - 1), by);
+      nir_def *r = name[8] == 'l' ? nir_ior(&c->b, nir_ishl(&c->b, a, by), nir_ushr(&c->b, nir_ushr_imm(&c->b, b, 1), rest))
+                                  : nir_ior(&c->b, nir_ushr(&c->b, b, by), nir_ishl(&c->b, nir_ishl_imm(&c->b, a, 1), rest));
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
    if (!strcmp(name, "llvm.trap"))
       return air_error(c, "intrinsic: llvm.trap");
    return air_error(c, "intrinsic: %s", name);
@@ -3004,6 +3108,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
 
 /* -- the dispatcher ----------------------------------------------------- */
 
+static nir_def *kernel_local_id(nir_builder *b) { return nir_load_local_invocation_id(b); }
+static nir_def *kernel_local_size(nir_builder *b) { return nir_load_workgroup_size(b); }
+static nir_def *kernel_group_id(nir_builder *b) { return nir_load_workgroup_id(b); }
+static nir_def *kernel_num_groups(nir_builder *b) { return nir_load_num_workgroups(b); }
+static nir_def *kernel_global_id(nir_builder *b) { return nir_load_global_invocation_id(b, 32); }
+static nir_def *kernel_global_size(nir_builder *b) { return nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b)); }
+
 bool
 air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
@@ -3032,6 +3143,27 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, true);
    if (!strcmp(n.part[0], "atomic"))
       return atomic_op(c, in, &n);
+   /* S10 port, round 179: a kernel's place asked for by a call and not by an input, one dimension at a time (OpenCL's names: the
+    * camera's kernels, ComputeGraph) */
+   static const struct { const char *name; nir_def *(*of)(nir_builder *); } places[] = {
+      { "get_local_id", kernel_local_id }, { "get_local_size", kernel_local_size }, { "get_group_id", kernel_group_id },
+      { "get_num_groups", kernel_num_groups }, { "get_global_id", kernel_global_id }, { "get_global_size", kernel_global_size },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(places); i++) {
+      uint64_t axis;
+      if (strcmp(n.part[0], places[i].name))
+         continue;
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE || in->num_operands != 2 || !air_const_uint(in->operands[1], &axis) || axis > 2)
+         return air_error(c, "intrinsic: %s outside a kernel, or of a dimension that is not one of three", name);
+      nir_def *of = nir_channel(&c->b, places[i].of(&c->b), axis);
+      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, of, air_nir_bit_size(c, in->base.type))));
+      return true;
+   }
+   if (!strcmp(n.part[0], "get_local_linear_id") && c->nir->info.stage == MESA_SHADER_COMPUTE) {
+      nir_def *at = nir_load_local_invocation_index(&c->b);
+      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, at, air_nir_bit_size(c, in->base.type))));
+      return true;
+   }
    /* S10 port, round 177: texture.fence(): what this thread wrote is seen by what it reads next */
    if (!strncmp(n.part[0], "fence_texture_", 14)) {
       nir_barrier(&c->b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_INVOCATION,

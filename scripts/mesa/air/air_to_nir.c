@@ -1740,7 +1740,7 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG, AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_ONE_LAYER,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX, AIR_SV_QUADS_PER_TG, AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_ONE_LAYER,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1767,6 +1767,12 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     * CS_MiniClusterCompaction take it as an input) */
    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+   /* S10 port, round 179: the quads of a kernel, four lanes one after the other of a SIMD group (quad_shuffle and its kin); and the
+    * threads per threadgroup the dispatch was given, which is the one number for both here (the camera, ImageIO, CoreRE) */
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
+   { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
+   { "air.dispatch_threads_per_threadgroup", AIR_SV_THREADS_PER_TG },
    /* vertex amplification, which the device has one of (Weather's map, boot 121) */
    { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
    { "air.amplification_count", AIR_SV_AMPLIFICATION_COUNT },
@@ -1807,6 +1813,15 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_QUADS_PER_TG: {
+      nir_def *size = nir_load_workgroup_size(&c->b);
+      size = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1)), nir_channel(&c->b, size, 2));
+      return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, size, 3), 2);
+   }
+   case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+   case AIR_SV_QUAD_INDEX:
+      return nir_iadd(&c->b, nir_imul(&c->b, nir_load_subgroup_id(&c->b), nir_ushr_imm(&c->b, nir_load_subgroup_size(&c->b), 2)),
+                      nir_ushr_imm(&c->b, nir_load_subgroup_invocation(&c->b), 2));
    case AIR_SV_AMPLIFICATION_ID: return nir_imm_int(&c->b, 0);
    case AIR_SV_AMPLIFICATION_COUNT: return nir_imm_int(&c->b, 1);
    case AIR_SV_ONE_LAYER: return nir_imm_int(&c->b, 0);
