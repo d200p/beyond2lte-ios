@@ -16,7 +16,6 @@ void hakios_camera_lens_try(uint32_t sensor, bool begins);
 #define HAKIOS_CAMERA_TRY_RAW   6       /* RAW photographs (camera_raw.h) */
 #define HAKIOS_CAMERA_TRY_SIXTY 7       /* films of sixty frames a second (camera_sixty.h) */
 #define HAKIOS_CAMERA_TRY_HDR   8       /* films in HDR (camera_films.h) */
-#define HAKIOS_CAMERA_TRY_UHD   9       /* films of 3840x2160 (camera_uhd.h) */
 #define HAKIOS_CAMERA_TRIES     2       /* so many, and it is not offered any more */
 unsigned hakios_camera_tries(uint32_t which);
 void hakios_camera_try(uint32_t which, bool begins);

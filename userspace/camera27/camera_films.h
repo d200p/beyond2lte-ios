@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /*
- * S10 port, round 179: films in HDR (ten bits a sample, HLG, 1920x1080 at 30 a second), and films of 3840x2160 (camera_uhd.h). What is told of them to
- * the Camera app; whether the processor keeps up with them, measured on the phone itself; and the colours of a photograph taken while one is filmed.
+ * S10 port, round 179: films in HDR (ten bits a sample, HLG, 1920x1080 at 30 a second). What is told of them to the Camera app; whether the processor keeps up with them, measured on the phone itself; and the colours of a photograph taken while one is filmed.
  *
  * iOS (CMCapture, 24B156) makes an HDR graph of a device format whose pixel format is 'x420': the stream's scalers are then to give ten bits, and the
  * graph wants each output's colours told beforehand, as it will ask them of the pictures (camera_colour.c). By its own numbers of them: the scalers'
@@ -17,7 +16,6 @@
 #include <stdint.h>
 
 #define FILMS_NOTICE    "org.hakios.camera.films"       /* its state (userspace/b2l-camera-app.h): the sensors that have HDR, a bit each ... */
-#define FILMS_UHD       8                               /* ... shifted by so many, those that have 3840x2160 ... */
 #define FILMS_UNASKED   (1u << 16)                      /* ... and HDR also where nobody has chosen it in Settings */
 #define FILMS_HDR_FPS   40              /* an HDR stream format's most a second, by which iOS tells it from the others; a film's are 30 */
 
