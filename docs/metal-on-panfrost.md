@@ -2461,6 +2461,15 @@ into one module without knowing the GPU, as it compiles a source (round 172), bu
 line with a reason at its end is a refusal. **To leave it out: `b2l_stitch=0` among the boot arguments**; the caller is told so then, as before this
 round it was told by the base class. Seen to work only against stand-ins on a computer: nothing here has Apple's compiler service.
 
+**Every filter of Core Image that samples was refused until round 180** (boot 198, Maps: `compute pipeline ci_gaussianBlur7 refused: ... argument 0 is
+not a texture`), in build 166 as in 167. In the joined kernel one function (`_ci_sampler_builder`) puts the texture, its sampler, a pointer to its matrix
+and the place into a struct, and hands it to the filter's. A struct that a function returned had its numbers and nothing else: the pointers
+were lost without a word, and one to numbers then read as undefined (`distanceColored`, its matrix). They come back now as a pointer returned by
+itself does since round 179 (`return_place()`): into what it points is known while translating, how far into it is a number. One that by two ways
+points into two places is refused where it is used (`AIR_PTR_LOST`). Joined on a computer as Metal does it, all 411 functions of Core Image's
+stitchable libraries that take such a struct pass (4 of them did), with the same code as when they are handed the texture directly.
+`tests/air/sampler_struct.ll`, `tests/air/returned_places.ll`.
+
 Before it joins them, RenderBox asks each function what it takes, and CoreImage stops the program when a kernel's functions do not answer.
 `-returnType` and `-arguments` come from the module's own metadata now (`air.stitching_info`, `air_signature.c`; `b2l_mtl.h` version 16) as objects
 of Metal's classes, made as Metal makes them of its compiler's answer. All or nothing: an argument that cannot be described leaves both empty and

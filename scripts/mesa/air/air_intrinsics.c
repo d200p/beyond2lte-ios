@@ -2328,6 +2328,8 @@ tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
    struct air_val *v = air_get(c, in->operands[operand]);
    if (!v)
       return false;
+   if (v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_LOST)
+      return air_error(c, "intrinsic: argument %u is a texture or a sampler that a function returned in a struct, by two ways", operand - 1);
    if (v->kind != AIR_VAL_PTR || v->ptr.class != want)
       return air_error(c, "intrinsic: argument %u is not a %s", operand - 1,
                        want == AIR_PTR_TEXTURE ? "texture" : "sampler");
