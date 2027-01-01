@@ -34,9 +34,20 @@ search finds only what has been through its matching (`kIOServiceMatchedState`).
 library was there first and let go of everything. Now both entries are matched on the thread of the call (`kIOServiceSynchronous`), before the
 answer. The line says so if it should ever not be: `BUT NOT YET TO BE FOUND`.
 
+## Round 179: its socket was refused
+
+Second try (boot 197, build 166): a pairing that went well, and half a second later bluetoothd's own `Could not get interface`, `PanConsumerProfile connection
+failed: 3471`. The interface was found this time; the step after it failed. IOKit opens the socket for the frames and says with option 12 which interface it
+is for, by the registry's number, and that number was written down here too early: an entry of the registry has none until it is attached to its parent
+(`IORegistryEntry::attachToParent`), so what was kept was 0 and no socket ever matched. It is written down after the entry is published now. The test
+had asked for the wrong order. A socket that is refused has a line of its own from here on: `a socket of pid N is for no interface of its own`.
+
+What comes after that step was read in bluetoothd and in configd's published source, and is there: the `BSD Name`, the role (`InterfaceRole`, which makes it
+"Bluetooth PAN" for SystemConfiguration), a network service of its own with DHCP, `SIOCGIFMEDIA`. Not seen working yet.
+
 The same interface serves the other way round too (the other phone uses this one's network, iOS's own Personal Hotspot), which this phone, without a modem, has nothing to give
 for. Which of the two it is, is up to who calls: **the phone that wants the network has to be the one that connects**, so: tethering on over there, then tap
 the other phone in this one's Bluetooth settings.
 
-Tests: `tests/test_user_ethernet.py` (on a made-up kernel). With round 177's change not tried on the phone yet. To read there: `B2L BT NET: a program may ask`, then with
+Tests: `tests/test_user_ethernet.py` (on a made-up kernel). With round 179's change not tried on the phone yet. To read there: `B2L BT NET: a program may ask`, then with
 the other phone linked `en2 is there for a program`, `en2: the link is up`; at the end how many frames went each way.

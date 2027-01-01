@@ -129,6 +129,9 @@ b2l_ueth_setopt(__unused kern_ctl_ref ctl, uint32_t unit, __unused void *info, i
 	lck_mtx_lock(&b2l_ueth_lock);
 	const int place = b2l_ueth_bind(b2l_ueth, B2L_UETH_PLACES, id, proc_selfpid(), unit);
 	lck_mtx_unlock(&b2l_ueth_lock);
+	if (place < 0) {
+		printf("B2L BT NET: a socket of pid %d is for no interface of its own: refused\n", proc_selfpid());
+	}
 	return place >= 0 ? 0 : ENOENT;
 }
 

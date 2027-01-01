@@ -237,8 +237,12 @@ IOUserEthernetResourceUserClient::make(IOExternalMethodArguments * args)
 			setNumber(interface, "IOMaxTransferUnit", mtu != NULL ? mtu->unsigned32BitValue() : 1500);
 			interface->setProperty("IOBuiltin", true);
 			interface->setProperty("IOPrimaryInterface", false);
-			b2l_ueth_known(fPlace, interface->getRegistryEntryID());
+			/*
+			 * Round 179: an entry has its number from the moment it is attached, and not before. Written down earlier it was 0, and the
+			 * program's socket, which names the interface by that number, was refused (boot 197: "Could not get interface").
+			 */
 			if (publish(interface, controller, "IOUserEthernetInterface", kIOServiceSynchronous) != NULL) {
+				b2l_ueth_known(fPlace, interface->getRegistryEntryID());
 				found = (interface->getState() & kIOServiceMatchedState) != 0;
 				args->scalarOutput[0] = interface->getRegistryEntryID();
 				args->scalarOutputCount = 1;
