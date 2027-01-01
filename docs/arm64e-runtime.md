@@ -156,6 +156,18 @@ the phone since 25 December 2026; iOS starts with it (boot 168).
 `tests/test_fix_jcvt.py`: the words against the assembler, 60 112 numbers
 against the definition, a made-up cache, each word left out once.
 
+## Round 180: a method's address of zero
+
+`servicesintelligenced` (boot 198) and `audioaccessoryd` (26 December) ended with a jump to zero inside `objc_msgSend`: the method's name had been found in
+the class's table and the address beside it was zero. The Objective-C runtime writes the two with one STP and reads them with one LDP, with no lock, and
+counts on a pair of 16 bytes being seen whole. Apple's processors promise it, as every one with FEAT_LSE2 (ARMv8.4) does; these cores are ARMv8.2 and
+promise 8 bytes at a time. Two of the 161 crash reports kept are that, in programs with nothing in common: any program can meet it, seldom.
+
+`scripts/fix-objc-cache.py` changes one word in each of the four searches of the 36 copies of `objc_msgSend` in iOS's cache (144 words): a name found beside
+an address of zero goes the way of a name that is not there, which takes the runtime's lock. `cache_getImp` asked that already. It is written on
+the phone as `fix-jcvt.py`'s words are, and can be undone; the kernel does not change. `tests/test_fix_objc_cache.py`: the search before and after,
+instruction by instruction, with either half of the pair missing.
+
 ## Round 157: WebKit's JIT
 
 Tested on the computer only. Build 151 had it and did not get past its first

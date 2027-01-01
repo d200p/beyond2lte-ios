@@ -25,6 +25,22 @@ Existing patch 0015's op 0x43 fallback is retained. Normal registered-policy dis
 | PRIV_WORK_INTERVAL (`1008`) | Grant through `mpo_priv_grant` |
 | Other privilege grants | EPERM, allowing normal root/other-policy composition |
 
+## Extensions (round 180)
+
+A program that may open a file hands it to another by a token: 73 letters, until round 180, whose meaning the kernel kept in a table. It had room
+for 16,384 tokens not taken yet, freed when their issuer ended. iOS 27's `fileindexerd` issues one for every file it gives to Spotlight; they are
+not taken and it does not end. In boot 198 the table was full eight minutes after the start, and from then on **every** program was told ENOSPC (28):
+
+- geod hands the big tiles of Maps to the app by a file and a token. Without the token GeoServices cannot decode the answer (-15), VectorKit has no
+  `DaVinciMetadata` (its resource 29), the list of what a detailed city is made of, and asks again every five seconds: the ordinary map of a big city was
+  an empty grid from near. Smaller towns, the map from farther away and the satellite's do not ask for it, and were drawn;
+- tccd could not hand out contacts, photos and camera, containermanagerd the containers, assetsd and PosterBoard their files.
+
+Now a token says itself what it is good for (kind, whether it may write, for which process, class, path), behind an HMAC-SHA-256 made with 32 random
+bytes the kernel draws once a start and tells nobody. Any letter changed and it is refused. So any number can be issued, and what is kept is only what
+somebody holds, until it is released or its holder ends. What an app may hand on has not changed: that is asked when it is issued. There is no boot
+argument to go back: the table was the fault, and nothing else here depends on a token's length (libsystem_sandbox sets aside 16,368 bytes for one).
+
 Build 0107 adds the operation 2 and 4 answers (`b2l_sandbox_identity.h`) as an owner-approved exception to "report, don't fabricate": MessagesBlastDoorService refuses to run unless `sandbox_check(getpid(), NULL, 0)` reports a sandbox, and ExtensionKit audio units abort in PlugInKit without a container path. Build 0108 also records the container launchd passes in the Sandbox spawn attributes, through `mpo_proc_check_launch_constraints`, and drops it at process exit (`b2l_sandbox_container.h`). A process counts as sandboxed when it has a recorded container, `com.apple.security.app-sandbox` = true, a `com.apple.private.sandbox.profile:embedded` profile, or `seatbelt-profiles`. This is identity only: nothing is confined, and BlastDoor parses untrusted message content without isolation.
 
 No MAC privilege-check hook is installed. An existing restricting policy still wins through `priv_check_cred`; a grant does not override a MAC denial. Root's normal privilege behavior remains in XNU.

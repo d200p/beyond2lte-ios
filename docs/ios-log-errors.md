@@ -106,5 +106,5 @@ kernel counts as asked in vain (boots 171 to 197) and the errors iOS itself writ
 | Short samples of every stack | UserEventAgent, 54 times in seven boots | statistics for Apple |
 | Room set aside before a file is written (`F_PREALLOCATE`) | the unpacker of downloaded assets, 257 times in a day | writes all the same. Ours to write one day: blocks that were given and never written must not be read |
 | A sandbox extension given back that was never had (22) | PosterBoard | nothing: it has no token, and says so in the line before |
-| "Failed to issue generic sandbox extension" | tccd | nothing: where one of its two kinds is wanted it writes this for the other, by its own code |
+| "Failed to issue generic sandbox extension" | tccd | nothing: where one of its two kinds is wanted it writes this for the other, by its own code. (With `B2L EXT ISSUE: ... error=28` in the kernel's log beside it, until round 180, it was true: [the table was full](sandbox-policy.md#extensions-round-180)) |
 | The list of priorities of a program that has just ended | PerfPowerServices | the next one |

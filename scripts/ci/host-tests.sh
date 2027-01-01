@@ -187,6 +187,7 @@ python3 tests/test_hid_gamepad.py
 python3 tests/test_swift_clock.py
 python3 tests/test_fix_jcvt.py
 python3 tests/test_fix_coreimage.py
+python3 tests/test_fix_objc_cache.py
 python3 tests/test_webkit_jit.py #60
 python3 tests/test_noreturn.py
 python3 tests/test_remote_key.py

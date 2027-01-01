@@ -2515,7 +2515,8 @@ out: `b2l_bindless=0` among the boot arguments**; the pipelines are refused then
 
 `tests/test_bindless.py` computes 20,000 made-up offsets both ways; `tests/air/bindless.ll` is such a shader of ours, run by the Mesa workflow. Apple's own
 pair was drawn on a computer with a driver that only writes down what is bound: each of nine draws had its mesh's three buffers and its texture. It has not
-been seen on the phone: whether the city's data arrives is another question.
+been seen on the phone: whether the city's data arrives is another question. (Boot 198: a city of photographs was drawn. The ordinary map of the same place stayed an
+empty grid, which was not Metal: the kernel had [no more tokens](sandbox-policy.md#extensions-round-180) for geod to hand over the city's file.)
 
 ### Round 179: every library of iOS through the translator
 
