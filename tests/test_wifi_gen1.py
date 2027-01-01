@@ -576,17 +576,8 @@ static void iovar15(uint32_t value) {
         for (unsigned k = 0; k < 32; k++) cnt[8 + 4 * k] = (uint8_t)(k * 3);
         cnt[136] = 0x00; cnt[137] = 0x04; cnt[138] = 32;
         assert(mode >= 24 && length == 2048); data = cnt; resp = sizeof(cnt);
-    } else if (cmd == 262 && !strcmp(input, "cisdump")) {
-        /* boot 95: a CIS with the chip's address (never logged), the board type and revision */
-        static uint8_t cis[48];
-        static const uint8_t rw[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x05, 0, 0 };     /* 1280 bytes from 0 */
-        assert(mode >= 21 && length == 2048 && !memcmp(input + 8, rw, 12));
-        memset(cis, 0, sizeof(cis));
-        cis[0] = 0x80; cis[1] = 7; cis[2] = 0x19; memcpy(cis + 3, firmware_chip_mac, 6);
-        cis[9] = 0x80; cis[10] = 3; cis[11] = 0x1b; cis[12] = 0x8f; cis[13] = 0x08;
-        cis[14] = 0x80; cis[15] = 3; cis[16] = 0x02; cis[17] = 0x00; cis[18] = 0x13;
-        cis[19] = 0xff;
-        data = cis; resp = sizeof(cis);
+    } else if (cmd == 262 && !strcmp(input, "awdl")) {       /* round 181: a name this firmware does not know */
+        assert(mode >= 21 && length == 32); status = -23;
     } else if (cmd == 217) {
         /* mode 20: WLC_GET_VALID_CHANNELS, a wl_uint32_list_t; in, its room */
         static const uint32_t valid[22] = { 21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
@@ -3136,7 +3127,7 @@ int main(void) {
         }
         assert(strstr(logs, "private join record verified (a network to join; its name and password are never logged)\n"));
         assert(strstr(logs, "private join record: the name has only ASCII, no space at either end\n"));
-        assert(strstr(logs, "mode 21: OTP (cisdump, 48 bytes, 3 tuples): board type 0x88f, revision 0x1300\n"));
+        assert(strstr(logs, "mode 21: Apple's direct link (awdl, status -23): this firmware does not have it\n"));
         /* boot 95: each new network against the record's name, verdicts only */
         assert(strstr(logs, fault == 4 || fault == 5 ?
             "mode 23: network 1 (channel 1, RSSI -40 dBm, hidden) against the record's name: another length, not equal "

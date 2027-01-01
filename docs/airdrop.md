@@ -43,6 +43,17 @@ the time.
   Two iPhones, or an iPhone and another Android phone that can listen to Wi-Fi Aware, would show it without this port.
 - Android's Quick Share with AirDrop speaks to iPhones as they are ("Everyone" mode, says Google); the link it uses was not found in a source to be trusted.
 
+## Round 181: looked at again
+
+- A study of 2026 ([arXiv 2606.26967](https://arxiv.org/abs/2606.26967)) with iOS 18.1 and 26.3: AirDrop's data goes over AWDL, its service is
+  reachable over `awdl0` only, and Wi-Fi Aware is not named. So the last row of the table below is, by what is published, "never" up to 26.3.
+  iOS 27 was not in it.
+- Galaxy phones of 2025 and 2026 share with iPhones since One UI 8.5. Which link they use was not found in a source that shows how it knows.
+- The driver now asks the firmware for `awdl` at each start, in the place of a question that was always answered -23 (`mode 21: Apple's direct
+  link (awdl, status ...)`). -23 closes the matter for this firmware.
+- What needs none of this: files from an Android phone over the common Wi-Fi network, by Quick Share's own way for a network (mDNS and TCP). It
+  would be a program of this port's, not AirDrop; not begun.
+
 ## What the kernel must provide for Wi-Fi Aware
 
 1. The chip: `nan` on and off, publish, subscribe, messages, data link; its events (a longer mask of events than the 128 of today); a second

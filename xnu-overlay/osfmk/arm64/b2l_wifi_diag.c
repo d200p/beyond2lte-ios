@@ -1972,40 +1972,6 @@ static struct {
     struct wifi_scan s;
 } wifi_air;
 
-/* Boot 95: the board type and revision the module's OTP carries, from a
- * "cisdump" answer: CIS tuples (tag, length, data) up to 0xff, perhaps after
- * a header, so the walk is tried from 0, 4, 8 and 12. Only Broadcom's HNBU
- * tuples (0x80) for the board type (0x1b) and revision (0x02) are read; the
- * address tuple (0x19) and the rest are passed over and never kept. 1: a
- * well-formed chain with at least one of the two. */
-static int
-wifi_cis_board(const uint8_t *a, unsigned n, unsigned *type, unsigned *rev, unsigned *tuples)
-{
-    static const unsigned starts[4] = { 0, 4, 8, 12 };
-    for (unsigned k = 0; k < 4; k++) {
-        unsigned p = starts[k], count = 0, t = 0, r = 0, ok = 0;
-        int have_t = 0, have_r = 0;
-        while (p < n) {
-            const unsigned tag = a[p];
-            if (tag == 0xff) { ok = count > 0; break; }
-            if (tag == 0x00) { p++; continue; }
-            if (p + 2 > n || p + 2u + a[p + 1] > n) break;
-            const unsigned len = a[p + 1];
-            if (tag == 0x80 && len >= 3 && a[p + 2] == 0x1b) { t = a[p + 3] | (unsigned)a[p + 4] << 8; have_t = 1; }
-            if (tag == 0x80 && len >= 3 && a[p + 2] == 0x02) { r = a[p + 3] | (unsigned)a[p + 4] << 8; have_r = 1; }
-            count++;
-            p += 2 + len;
-        }
-        if (ok && (have_t || have_r)) {
-            *type = have_t ? t : 0;
-            *rev = have_r ? r : 0;
-            *tuples = count;
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static uint8_t
 wifi_lower(uint8_t c)
 {
@@ -5086,27 +5052,17 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         if (r) return r < 0 ? -1 : 0;
         wlog("mode 21: in-firmware supplicant: %s; sup_wpa (status %d): %u\n", idsup ? "listed (idsup)" : "not listed",
             status, status == 0 && bytes >= 4 ? wifi_le32(answer) : 0);
-        /* Boot 95: every network was weak (-69 dBm at best) although the phone
-         * was near its router. Samsung's DHD picks the NVRAM for the module
-         * fitted from its OTP ("cisdump", cis_rw_t source 0, offset 0, 1280
-         * bytes); the one attached is semco CS01 (board type 0x088f), and
-         * murata 1RH (0x0891) is the other for this revision. Only the board
-         * type and revision are logged. */
+        /* Round 181: whether this firmware knows Apple's direct link ("awdl"), which AirDrop goes over (docs/airdrop.md): the
+         * list above names Wi-Fi Aware alone, and only the firmware's answer is the last word. -23: it does not know the name, as
+         * it said of "isup", "sup_wpa" and "cisdump" (the module's OTP, asked here until now and answered so at every start). */
         r = wifi_host_repost(regions, info, last, *next, 9);
         if (r < 0) return -1;
         *next += (unsigned)r;
-        uint8_t cisrw[12];
-        memset(cisrw, 0, sizeof(cisrw));
-        wifi_put(cisrw + 8, 1280, 4);
-        r = wifi_host_var(regions, info, d2h_mb, last, "mode 21", (*next)++, 262, "cisdump", cisrw, sizeof(cisrw),
-            2048, WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
+        r = wifi_host_var(regions, info, d2h_mb, last, "mode 21", (*next)++, 262, "awdl", NULL, 0, 32,
+            WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
         if (r) return r < 0 ? -1 : 0;
-        unsigned btype = 0, brev = 0, tuples = 0;
-        if (status == 0 && wifi_cis_board(answer, bytes, &btype, &brev, &tuples))
-            wlog("mode 21: OTP (cisdump, %u bytes, %u tuples): board type %#x, revision %#x\n", bytes, tuples, btype,
-                brev);
-        else
-            wlog("mode 21: OTP (cisdump, status %d, %u bytes): no board type or revision found\n", status, bytes);
+        wlog("mode 21: Apple's direct link (awdl, status %d): %s\n", status, status == -23 ? "this firmware does not have it" :
+            status == 0 ? "this firmware HAS it" : "the firmware knows the name");
     }
     /* wl_escan_params_t (ESCAN_REQ_VERSION 1) or wl_escan_params_v2_t (2):
      * version, action, sync_id, then the scan parameters at 8. Version 1's

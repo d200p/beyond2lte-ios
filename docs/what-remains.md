@@ -14,11 +14,20 @@ Samsung's own language for calls, messages and data, unpublished; and iOS's `Com
 one that does not exist. **And the modem takes its identity (IMEI, radio calibration) from the EFS partition, and writes there.** A mistake
 there is not undone by going back a build. Not begun, on purpose; EFS is never written by anything of this port.
 
+## Apple's identity of the device
+
+Activation, an Apple account, the App Store, iMessage and FaceTime, Apple Pay, push messages: each asks the phone to prove to Apple's servers that
+it is the iPhone it says, with a key Apple put into that iPhone's Secure Enclave when it was made. This phone has none. The only ways would be another
+iPhone's identity or an answer that says what is not so, and this port does neither: not by lack of code. iOS goes on asking in vain (akd, adid,
+ctkd, featureaccessd, networkserviceproxy); for akd that is about 6 ms of processor a second with the display off.
+
 ## AirDrop
 
 Studied in round 177: `airdrop.md`. It uses AWDL, Apple's own direct link, which this driver has not and the BCM4375's firmware very
 probably has not; iOS 27 asks over Wi-Fi Aware (NAN) too, which this firmware does know. That way is six to ten rounds, each with tries on the
 phone, and whether another iPhone answers AirDrop over it is not known.
+
+Round 181: a study of 2026 found AirDrop reachable over `awdl0` only, up to iOS 26.3; the driver asks the firmware for `awdl` at each start, to have its own word.
 
 `awdl0` is there since round 171 and says that it is down (`docs/power.md`), so that iOS need not look for it every two seconds. It changes nothing in the above. Not on the phone yet.
 
