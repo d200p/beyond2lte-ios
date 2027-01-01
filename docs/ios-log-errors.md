@@ -29,7 +29,9 @@ is made again when it is needed.)
 - Two of the iPhone's thermal sensors, `Tarc` and the storage's: thermalmonitord, 9,876 lines. A made-up value could have iOS slow the phone down.
   Round 177: half of them. iOS's list of sensors (`/System/Library/ThermalMonitor`) says of `Tarc` what to take when it has no reading, and takes
   it silently from a service that is there and gives none: such a service is there now (`B2LHIDHeat.h`; `b2l_hid_tarc=0`). For the storage's it
-  has no such word, and this flash tells no temperature: that line stays, one every five seconds.
+  has no such word, and this flash tells no temperature: that line stayed until round 181, one every five seconds. Since then the storage's sensor
+  is the board's thermistor beside the processor, where the storage is (ADC channel 0, the stock tree's table; 26.0 C in the recovery): measured, of
+  the board there and not of the inside of the flash. iOS's list marks it `infoOnly`: no limit of iOS's follows from it. `b2l_hid_nand=0`.
 - The motion coprocessor. locationd's "Failed to configure motion coprocessor" (593 lines of 990,000 in boot 190) is one line each time a client comes or
   goes, not a timer; a service that takes the settings and never answers would be a lie, and iOS would wait for it. "Unsupported HW type" (465) is
   CoreMotion and CoreLocation in the programs that do not have our library: they work the type out from the product's name, which is kept from them
@@ -79,7 +81,7 @@ an hour, and why:
 | 713 | wifid, answered by securityd | is iCloud's keychain on? Nobody is signed in, which iOS takes for "not known" and asks again in five seconds | the truth, left |
 | 720 | wifid | its own look at the data used, every five seconds | iOS's own |
 | 347 | launchd | spaceattributiond started every ten seconds | round 178: the volume can tell a clone, and the program stays |
-| 704 | thermalmonitord | the storage's temperature, which this flash does not tell | the truth, left |
+| 704 | thermalmonitord | the storage's temperature, which this flash does not tell | the board's thermistor beside it, since round 181 |
 | 20,000 lines, in five minutes of each half hour | networkserviceproxy, akd, adid, ctkd | tokens of Apple's relay, asked of Apple for a device that can prove itself and an account | neither is here; iOS's own half hour |
 | 2,500 lines | modelcatalogd | the language models' catalogue, read twice in that time | the models are not on the phone |
 | 61 | analyticsagent, answered by locationd | a place asked for once, given up after ten seconds, asked again: no place comes in that time | open: why it does not |

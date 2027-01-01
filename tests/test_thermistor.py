@@ -145,7 +145,9 @@ int main(void)
 	assert(b2l_therm_centi(B2L_THERM_CHARGER, 2011, &c) && c == 2500);
 	assert(b2l_therm_centi(B2L_THERM_USB, 2039, &c) && c == 2500);
 	assert(b2l_therm_channel[B2L_THERM_BATTERY] == 4 && b2l_therm_channel[B2L_THERM_CHARGER] == 3 &&
-	    b2l_therm_channel[B2L_THERM_USB] == 1);
+	    b2l_therm_channel[B2L_THERM_USB] == 1 && b2l_therm_channel[B2L_THERM_BOARD] == 0);
+	/* round 181: what the stock system said on the phone, 26.0 C for a reading of 1906; and the board is asked last */
+	assert(b2l_therm_centi(B2L_THERM_BOARD, 1906, &c) && c >= 2590 && c <= 2600 && B2L_THERM_BOARD == B2L_THERM_KINDS - 1);
 	for (unsigned k = 0; k < B2L_THERM_KINDS; k++) {
 		int last = 9001;
 		for (unsigned i = 0; i + 1 < B2L_THERM_POINTS; i++) {

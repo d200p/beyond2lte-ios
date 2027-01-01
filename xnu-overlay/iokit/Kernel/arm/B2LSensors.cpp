@@ -35,7 +35,7 @@ extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" void b2l_light_thread(thread_t);
 
 extern "C" int b2l_fb_display_is_off(void);
-extern "C" bool b2l_battery_thermistors(int centi[3], bool known[3]);           /* B2LBattery.cpp */
+extern "C" bool b2l_battery_thermistors(int centi[4], bool known[4]);           /* B2LBattery.cpp */
 extern "C" bool b2l_chip_temperatures(int to[B2L_TMU_COUNT]);                   /* B2LMali.cpp, and the three below */
 extern "C" bool b2l_gpu_numbers(struct b2l_gpu_numbers *to);
 extern "C" IOService *b2l_accelerator(void);
@@ -288,8 +288,8 @@ B2LSensors::updateReport(IOReportChannelList *channels, IOReportUpdateAction act
 void
 B2LSensors::temperatures(bool dark)
 {
-	int centi[3] = { 0, 0, 0 }, chip[B2L_TMU_COUNT], hottest = -1;
-	bool known[3] = { false, false, false };
+	int centi[4] = { 0, 0, 0, 0 }, chip[B2L_TMU_COUNT], hottest = -1;
+	bool known[4] = { false, false, false, false };
 
 	(void)b2l_battery_thermistors(centi, known);
 	const bool chipKnown = b2l_chip_temperatures(chip);
@@ -300,6 +300,7 @@ B2LSensors::temperatures(bool dark)
 		b2l_hid_heat(3 + i, chipKnown, chip[i] * 100);
 		hottest = chipKnown && chip[i] > hottest ? chip[i] : hottest;
 	}
+	b2l_hid_heat(3 + B2L_TMU_COUNT, known[3], centi[3]);    /* the storage's place on the board (hid/B2LHIDHeat.h) */
 	const unsigned level = b2l_heat_step(&heat, known[0], centi[0], hottest);
 	__atomic_store_n(&gB2LHeatLevel, heatMode == 2 ? 0 : level, __ATOMIC_RELAXED);
 	if (level != heatSaid) {

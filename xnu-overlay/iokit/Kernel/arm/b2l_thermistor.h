@@ -35,6 +35,8 @@
  *     90 C .. -20 C in steps of 5 C (the reading rises as it gets colder).
  *     The battery's table has an uneven step at 15 C; it is kept as the
  *     stock phone has it.
+ *   - round 181: channel 0 is the board's, beside the processor, where the storage
+ *     is too; the stock tree's table for it has the same 23 steps.
  *
  * Nothing here touches the hardware: the driver passes its own register
  * access in, so that the host test can play the converter.
@@ -74,7 +76,8 @@
 #define B2L_THERM_BATTERY       0u
 #define B2L_THERM_CHARGER       1u
 #define B2L_THERM_USB           2u
-#define B2L_THERM_KINDS         3u
+#define B2L_THERM_BOARD         3u      /* beside the processor; the last: what it lacks costs the others nothing */
+#define B2L_THERM_KINDS         4u
 
 #define B2L_THERM_POINTS        23u
 #define B2L_THERM_SAMPLES       5u      /* one reading is five conversions */
@@ -85,7 +88,7 @@
 #define B2L_THERM_SPREAD        60u     /* five conversions further apart are not a reading */
 #define B2L_THERM_AGREE_CENTI   2000    /* how far from the gauge's old value still agrees */
 
-static const uint8_t b2l_therm_channel[B2L_THERM_KINDS] = { 4, 3, 1 };
+static const uint8_t b2l_therm_channel[B2L_THERM_KINDS] = { 4, 3, 1, 0 };
 
 static const uint16_t b2l_therm_adc[B2L_THERM_KINDS][B2L_THERM_POINTS] = {
 	{ 328, 378, 437, 504, 585, 680, 788, 914, 1059, 1224, 1407, 1608, 1828, 2058, 2291, 2425, 2747, 2963, 3153, 3321,
@@ -94,6 +97,8 @@ static const uint16_t b2l_therm_adc[B2L_THERM_KINDS][B2L_THERM_POINTS] = {
 	  3443, 3570, 3673 },
 	{ 294, 346, 408, 482, 567, 667, 780, 911, 1058, 1224, 1405, 1604, 1816, 2039, 2259, 2473, 2688, 2884, 3060, 3213,
 	  3346, 3445, 3544 },
+	{ 251, 314, 371, 437, 521, 591, 702, 821, 965, 1135, 1324, 1517, 1726, 1947, 2178, 2415, 2649, 2881, 3071, 3264,
+	  3406, 3516, 3633 },
 };
 
 /* What the gate has to hold for the converter's registers to answer. */

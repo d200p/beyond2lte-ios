@@ -690,7 +690,7 @@ B2LBattery::bringUpBus()
  * Round 136: the battery's thermistor, read with the processor's own converter as the stock phone does
  * (b2l_thermistor.h has the facts). Until now iOS was told the gauge's Temp register, which only Android
  * writes: the same number for a whole boot. The converter's clock (two gates and two Q-channel words of
- * CMU_CMGP) is opened the stock kernel's way for the reading and put back as it was; fifteen conversions,
+ * CMU_CMGP) is opened the stock kernel's way for the reading and put back as it was; twenty conversions,
  * each a few microseconds.
  */
 uint32_t
@@ -817,7 +817,8 @@ B2LBattery::thermistor(struct b2l_battery_state *s)
 		thermLines++;
 		thermSaid = true;
 		thermSaidCenti = b->centi;
-		b2l_diag_record("B2L BATTERY: thermistor: battery %s, charger %s, USB port %s\n", words[0], words[1], words[2]);
+		b2l_diag_record("B2L BATTERY: thermistor: battery %s, charger %s, USB port %s, board %s\n", words[0], words[1], words[2],
+		    words[3]);
 	}
 	if (thermWatch.trusted && thermHave) {
 		s->temp_centi_c = thermLast;
@@ -1406,7 +1407,7 @@ B2LBattery::sample()
  * b2l_charge=0 as the boot loader left it, 1 only says what it would do; b2l_charge_most the most of either in mA, 1500 without it.
  */
 extern "C" int b2l_usb_has_pc(void);    /* bsd/dev/b2l_usb_gadget.c */
-extern "C" bool b2l_battery_thermistors(int centi[3], bool known[3]);
+extern "C" bool b2l_battery_thermistors(int centi[4], bool known[4]);
 
 bool
 B2LBattery::chargeRead(void *ctx, uint8_t chip, uint8_t reg, uint8_t *to)
@@ -1447,8 +1448,8 @@ unsigned
 B2LBattery::chargeStep(const uint8_t c[3])
 {
 	const struct b2l_charge_io io = { this, chargeRead, chargeWrite, chargeKeep, chargeWait };
-	int centi[3] = { 0, 0, 0 };
-	bool known[3] = { false, false, false }, told = false;
+	int centi[4] = { 0, 0, 0, 0 };
+	bool known[4] = { false, false, false, false }, told = false;
 	struct b2l_charge_seen seen = {};
 
 	(void)b2l_battery_thermistors(centi, known);
@@ -1630,20 +1631,20 @@ static B2LBattery *gB2LBatteryForHalt;
 
 extern "C" bool b2l_battery_temperature_centi(int *centi);
 
-/* Round 151: the three thermistors for B2LSensors.cpp, each as it was last read; not known when the last reading had none, or
+/* Round 151: the thermistors for B2LSensors.cpp (round 181: and the board's, beside the processor), each as it was last read; not known when the last reading had none, or
  * is older than two of them. The battery's is what iOS is given: the gauge's register where the thermistor is not trusted is
  * not a temperature of now, and is not told here. */
-static int gB2LTherm[3];
+static int gB2LTherm[B2L_THERM_KINDS];
 static uint32_t gB2LThermKnown;
 static uint64_t gB2LThermAt;
 
 void
 B2LBattery::thermTell(const struct b2l_therm_reading *got)
 {
-	static const unsigned order[3] = { B2L_THERM_BATTERY, B2L_THERM_CHARGER, B2L_THERM_USB };
+	static const unsigned order[B2L_THERM_KINDS] = { B2L_THERM_BATTERY, B2L_THERM_CHARGER, B2L_THERM_USB, B2L_THERM_BOARD };
 	uint32_t known = 0;
 
-	for (unsigned i = 0; i < 3; i++) {
+	for (unsigned i = 0; i < B2L_THERM_KINDS; i++) {
 		if (got[order[i]].valid) {
 			__atomic_store_n(&gB2LTherm[i], got[order[i]].centi, __ATOMIC_RELAXED);
 			known |= 1u << i;
@@ -1653,9 +1654,9 @@ B2LBattery::thermTell(const struct b2l_therm_reading *got)
 	__atomic_store_n(&gB2LThermAt, uptimeUS(), __ATOMIC_RELEASE);
 }
 
-extern "C" bool b2l_battery_thermistors(int centi[3], bool known[3]);
+extern "C" bool b2l_battery_thermistors(int centi[4], bool known[4]);
 extern "C" bool
-b2l_battery_thermistors(int centi[3], bool known[3])
+b2l_battery_thermistors(int centi[4], bool known[4])
 {
 	const uint64_t at = __atomic_load_n(&gB2LThermAt, __ATOMIC_ACQUIRE);
 	const uint32_t have = __atomic_load_n(&gB2LThermKnown, __ATOMIC_RELAXED);
@@ -1663,7 +1664,7 @@ b2l_battery_thermistors(int centi[3], bool known[3])
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	const bool fresh = at != 0 && ns / 1000 - at < 3 * B2L_BAT_POLL_MS * 1000ull;
-	for (unsigned i = 0; i < 3; i++) {
+	for (unsigned i = 0; i < B2L_THERM_KINDS; i++) {
 		centi[i] = __atomic_load_n(&gB2LTherm[i], __ATOMIC_RELAXED);
 		known[i] = fresh && (have >> i & 1u) != 0;
 	}

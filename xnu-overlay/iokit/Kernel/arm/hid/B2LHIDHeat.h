@@ -11,16 +11,22 @@
  * five seconds, and wrote an error for each one that it did not find: "Tarc" and the storage's, 1308 lines an hour. Tarc is a chip that
  * rests on an iPhone too: iOS's own list says what to take when it has nothing to tell, and takes it without a word when the
  * service is there and gives no event. That is what this one does, always: there is no such chip here, and no number is made up.
- * The storage's stays unanswered: iOS would write the same line for a service without a reading, and this flash (UFS 2.1) has no
- * thermometer that it tells of. Boot-arg b2l_hid_tarc=0: not this one either.
+ * Boot-arg b2l_hid_tarc=0: not this one either.
+ *
+ * Round 181: and the storage's. This flash (UFS 2.1) tells no temperature: the standard has that since 3.0. But the board has a
+ * thermistor beside the processor, where the storage is, and that is what "NAND CH0 temp" says here: a temperature that is
+ * measured, of the board at that place, not of the inside of the flash. iOS's list marks this sensor "for information only": it goes
+ * into what iOS writes down about heat and into no decision of its. Without a reading there is no event, as for the others.
+ * Boot-arg b2l_hid_nand=0: not there.
  */
 #include "../b2l_heat.h"
 
 extern "C" void b2l_hid_heat_publish(void);
 extern "C" void b2l_hid_heat(unsigned which, bool known, int centi);
 
-#define B2L_HID_HEATS 9
-#define B2L_HID_HEATS_READ 8    /* those that B2LSensors.cpp gives readings of */
+#define B2L_HID_HEATS 10
+#define B2L_HID_HEATS_NAND 8
+#define B2L_HID_HEATS_READ 9    /* those that B2LSensors.cpp gives readings of */
 /* in the order of B2LSensors.cpp's */
 static const struct {
 	const char *name;
@@ -34,6 +40,7 @@ static const struct {
 	{ "eACC MTR Temp Sensor0", B2L_SMC_LETTERS('T', 'e', '0', '5') },
 	{ "GPU MTR Temp Sensor1", B2L_SMC_LETTERS('T', 'g', '0', '5') },
 	{ "ISP MTR Temp Sensor5", B2L_SMC_LETTERS('T', 's', '0', '5') },
+	{ "NAND CH0 temp", B2L_SMC_LETTERS('T', 'N', '0', 'n') },
 	{ "Tarc", B2L_SMC_LETTERS('T', 'a', 'r', 'c') },
 };
 
@@ -89,10 +96,14 @@ extern "C" void
 b2l_hid_heat_publish(void)
 {
 	IOService *const provider = IOService::getResourceService();
-	int tarc = 1;
+	int tarc = 1, nand = 1;
 
 	(void)PE_parse_boot_argn("b2l_hid_tarc", &tarc, sizeof(tarc));
+	(void)PE_parse_boot_argn("b2l_hid_nand", &nand, sizeof(nand));
 	for (unsigned i = 0; i < (tarc ? B2L_HID_HEATS : B2L_HID_HEATS_READ) && provider != NULL; i++) {
+		if (i == B2L_HID_HEATS_NAND && nand == 0) {
+			continue;
+		}
 		B2LHIDHeat *sensor = OSTypeAlloc(B2LHIDHeat);
 		if (sensor == NULL) {
 			continue;
