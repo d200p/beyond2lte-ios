@@ -76,3 +76,22 @@ And of the radios, each followed to its cause:
 - symptomsd, "Failed to post LIM kernel metric" and "Wi-Fi loaded LQM event": iOS's own analytics do not want that event. Nothing is lost.
 - bluetoothd, "Failed to add rule", "addScanFilterByUUID failed": filters that Apple's chips have in their firmware. The scan begins right after, and bluetoothd filters by itself.
 - bluetoothd, "Invalid size 68 for serviceData": a device nearby whose advertisement is longer than iOS takes.
+
+## Round 179: everything the kernel refuses
+
+All the calls of IOKit, `sysctl`, `fcntl`, `fsctl`, `ioctl` and their kin in iOS's libraries and in 593 of its programs were listed (24B156), and put beside what the
+kernel counts as asked in vain (boots 171 to 197) and the errors iOS itself writes. What was ours is changed: the volume's answers
+([APFS](apfs-data-volume.md)), several pieces read ahead in one call (`patches/0119`), `awdl0`, an open network's name, Reduce White Point
+([display](brightness-bringup.md)), the NFC reader's device ([NFC](nfc.md)), the headphone jack. What stays refused, and is the truth:
+
+| Asked | By | What iOS does then |
+|---|---|---|
+| The key store's calls 0x2b, 0x39, 0x5d, 0x6b, 0x87, 0x8b, 0x8e | ctkd, keybagd, bluetoothd, securityd | keys inside Apple's security chip, a watch's session, statistics: each goes on without |
+| System calls 432 and 483 | symptomsd, and those asking for macOS's integrity settings | an iPhone's own kernel is built without the first (`config_audit`) |
+| The preboot and xART volumes, keys of single files, the kernel's own authentication of the system, snapshots' sizes, defragmentation | dyld, launchd, apfs_iosd | go on without |
+| `hw.perflevel2`, `vm.ecc`, `kern.exclaves`, `security.mac.image4` | several | there is no third kind of core here, no such memory, no such world beside iOS |
+| Short samples of every stack | UserEventAgent, 54 times in seven boots | statistics for Apple |
+| Room set aside before a file is written (`F_PREALLOCATE`) | the unpacker of downloaded assets, 257 times in a day | writes all the same. Ours to write one day: blocks that were given and never written must not be read |
+| A sandbox extension given back that was never had (22) | PosterBoard | nothing: it has no token, and says so in the line before |
+| "Failed to issue generic sandbox extension" | tccd | nothing: where one of its two kinds is wanted it writes this for the other, by its own code |
+| The list of priorities of a program that has just ended | PerfPowerServices | the next one |
