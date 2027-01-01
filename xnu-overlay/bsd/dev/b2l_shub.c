@@ -217,7 +217,6 @@ static const uint8_t mag_matrix[27] = {
 #define TEXTS_SAID              24
 #define TURNS_SAID              24
 #define FIELDS_SAID             12
-#define TWISTS_SAID             6u              /* lots of steps that told nothing of the gyroscope's axes */
 #define GESTURES_SAID           12u
 
 /* Filled by the script; volatile, because a compiler sees only zeros here. */
@@ -994,7 +993,6 @@ static uint32_t period[B2L_SENSORS];            /* what the hub was told, in ms;
 static struct shub_hid_als als;
 static struct shub_hid_prox prox;
 static struct b2l_turn turn;
-static struct b2l_twist twist;
 static struct b2l_lux lux;
 static uint64_t accel_at_ms;
 static uint32_t samples[B2L_SENSORS];
@@ -1031,82 +1029,6 @@ on_field(const int32_t v[3], uint64_t ms)
 	said++;
 	at = ms;
 	say("field: %d %d %d uT, strength %u\n", v[0] / 65536, v[1] / 65536, v[2] / 65536, b2l_shub_strength(v));
-}
-
-/* the gyroscope's axes, against the accelerometer's: b2l_twist_accel() */
-static void
-on_twist(void)
-{
-	if (twist.answer != B2L_TWIST_ASKED || twist.unclear <= TWISTS_SAID) {
-		say("the gyroscope's axes: %s (the reading moved %llu, of it %llu left as sent, %llu half a turn about the phone's length)\n",
-		    twist.answer == B2L_TWIST_AS_SENT ? "as the accelerometer's" : twist.answer == B2L_TWIST_TURNED ?
-		    "THE OTHER WAY ROUND in x and z, corrected from here on" : "not clear from these steps", twist.moved, twist.sent, twist.turned);
-	}
-	b2l_twist_again(&twist);
-}
-
-/*
- * Round 172, once a boot: a second or two of a phone being turned, as the two sensors saw it. Build 160's level is not right, and
- * fourteen lots of steps said only that the hand moves the reading five times as much as the turn does. With the samples in a row
- * the turn's scale, its axes and how late it comes can be worked out. To go once they are known.
- */
-#define SWING_SAMPLES           160
-#define SWING_FROM              (25 * 256)      /* 25 degrees a second about any axis */
-#define SWING_FRESH_NS          100000000ll
-#define SWING_TURNED            60
-#define SWING_G                 65536ll         /* what v counts in one g */
-static int16_t swing[SWING_SAMPLES][8];         /* 4096 a g; 16 a degree a second; ms since the sample before, and since the turn's */
-static unsigned swinging, swung;                /* samples kept, and those of them that turned */
-
-static void
-swing_note(const int32_t v[3], uint64_t ns)
-{
-	static uint64_t before;
-	const uint64_t since = ns - before;
-
-	if (swinging >= SWING_SAMPLES || !twist.have_w || period[B2L_SENSOR_GYRO] == 0) {
-		return;
-	}
-	before = ns;
-	/* Round 173: boot 185's was a phone being picked up, up to 3 g of the hand's own, and nothing could be made of it. The
-	 * accelerometer is to feel the ground and little else from the first sample to the last; else it is begun again. */
-	const int64_t square = (int64_t)v[0] * v[0] + (int64_t)v[1] * v[1] + (int64_t)v[2] * v[2];
-	if (square < SWING_G * SWING_G / 100 * 85 || square > SWING_G * SWING_G / 100 * 115) {
-		swinging = swung = 0;
-		return;
-	}
-	/* Round 174: and with a turn read now. Boot 187's began with one of the gyroscope's last time on, seconds old, and was 160
-	 * samples of a phone lying still: a stale reading ends it, and one in which the phone hardly turned is begun again. */
-	const int64_t old = (int64_t)(ns - twist.w_ns);
-	if (old > SWING_FRESH_NS || old < -SWING_FRESH_NS) {
-		swinging = swung = 0;
-		return;
-	}
-	const bool turns = twist.w[0] >= SWING_FROM || twist.w[0] <= -SWING_FROM || twist.w[1] >= SWING_FROM || twist.w[1] <= -SWING_FROM ||
-	    twist.w[2] >= SWING_FROM || twist.w[2] <= -SWING_FROM;
-	if (swinging == 0 && !turns) {
-		return;
-	}
-	swung += turns;
-	for (int i = 0; i < 3; i++) {
-		swing[swinging][i] = (int16_t)(v[i] / 16);
-		swing[swinging][3 + i] = (int16_t)(twist.w[i] / 16);
-	}
-	swing[swinging][6] = (int16_t)(since / 1000000 > 999 ? 999 : since / 1000000);
-	swing[swinging][7] = (int16_t)((int64_t)(ns - twist.w_ns) / 1000000);
-	if (++swinging < SWING_SAMPLES) {
-		return;
-	}
-	if (swung < SWING_TURNED) {
-		swinging = swung = 0;
-		return;
-	}
-	for (unsigned k = 0; k < SWING_SAMPLES; k += 2) {
-		const int16_t *a = swing[k], *b = swing[k + 1];
-
-		say("a turn, %u: %d %d %d, %d %d %d, %d %d; %d %d %d, %d %d %d, %d %d\n", k, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
-		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
-	}
 }
 
 /* a sample's time for iOS, from the hub's: b2l_shub_taken() */
@@ -1265,17 +1187,8 @@ on_sample(void *ctx __unused, const struct shub_sample *s)
 	if (!b2l_shub_event(sensor, s->data, ssp.accel_range != 0 ? ssp.accel_range : SSP_ACCEL_RANGE_DEFAULT, v)) {
 		return;
 	}
-	if (sensor == B2L_SENSOR_GYRO) {
-		b2l_twist_gyro(&twist, v, s->time);
-	}
-	if (sensor == B2L_SENSOR_ACCEL && b2l_twist_accel(&twist, v, s->time)) {
-		on_twist();
-	}
-	if (sensor == B2L_SENSOR_ACCEL) {
-		swing_note(v, s->time);
-		if (lift.pose_ms != 0) {
-			on_pose(v, ms);
-		}
+	if (sensor == B2L_SENSOR_ACCEL && lift.pose_ms != 0) {
+		on_pose(v, ms);
 	}
 	if (sensor == B2L_SENSOR_ACCEL && turning < 2 && b2l_turn_step(&turn, v, ms, turning == 1)) {
 		on_turn(turn.now);

@@ -170,9 +170,8 @@ not be followed to their end.
 CoreMotion turns what comes from the service into radians itself, in both of its filters and in `CMGyroData` (read in 24B156). It was
 given radians, so every turn was 57 times too slow for it, and what an app sees followed the accelerometer alone, which the filter
 trusts only over seconds. Now it is degrees. With that the axes begin to matter, and nothing had ever tried them: the hub writes its
-turn rates twice, half a turn about the phone's length apart. So the driver checks them against the accelerometer in the first
-second or two of a turn with both running, turns them round if they are the other way, and says so once ("the gyroscope's axes").
-Tests: `tests/test_gyro_frame.py`. Not yet seen on the phone.
+turn rates twice, half a turn about the phone's length apart. Until round 179 the driver checked them against the accelerometer at each
+start; now it is known that they are right (below). Tests: `tests/test_gyro_frame.py`.
 
 | What | With 0x20 |
 | --- | --- |
@@ -345,6 +344,11 @@ only readings that were different. Now the display wakes the thread, the light s
 given while iOS asks, and if none has come after 150 ms the last one before the dark is given, once. A lamp switched on counts at once: more
 than 24 lux above the lowest is more than the panel's own light can add. At 0 lux the colour is still said.
 
-**The level is not right in build 160.** The driver's own comparison of the gyroscope with the accelerometer said "not clear" fourteen times
-in all: after what the gyroscope explains, 82 to 141 % of the movement is left. So it is not only the axes. Build 161 writes down the first
-160 samples of a turn, both sensors with their times (`a turn, N: ...`); the scale, the axes and the delay can be worked out from them.
+**The level, and the gyroscope's axes (settled in round 179).** The driver's own comparison of the gyroscope with the accelerometer said "not
+clear" in every one of 75 lots of steps, so builds 161 to 166 wrote down 160 samples of a turn (`a turn, N: ...`). Boot 185 has two such
+turns. Tried on the PC: every way the three axes can lie (48), each with seven scales, against how the ground moved in the accelerometer's
+reading. Over the two together the best is what iOS is given, axes as sent and in degrees a second: 0.34 and 0.72 of the movement is left. The
+hub's other way, half a turn about the length, leaves 1.34 and 1.10 at the scale that suits it best: worse than no gyroscope at all. (One more
+comes as near as ours, y and z changed for one another as in a mirror; no chip can be mounted so.) What is left is the hand's own push, which
+the accelerometer feels too; that is why the check in the driver never had an answer. Both the check and the recorder are gone. Whether the level looks right is for an eye on the phone: nobody
+has looked at it since iOS gets degrees.

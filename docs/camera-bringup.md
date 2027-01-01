@@ -759,7 +759,7 @@ processor (reckoned). Nothing is drawn twice: the same drawing begins at another
 
 What it does not do: the roll is measured and not taken out (the drawing works in whole rows); the blur of a long exposure stays; a thing that fills
 the picture and moves while the phone stands still pulls the picture along for a moment. For that last one the gyroscope would be the judge: the
-kernel has its samples (`b2l_shub.c`, where `b2l_twist_gyro()` is called) and could add up the turn between two frames for the frame's header.
+kernel has its samples (`b2l_shub.c`, where `b2l_shub_event()` is called) and could add up the turn between two frames for the frame's header.
 
 To read: `a film held steady is asked for`, and every ten seconds `the film is held: of 0.40% of its width a frame that the hand moved it 0.02% are left; 0 of 300
 frames had nothing to hold on to, 0 were at the edge`. Test: `test_camera_film_steady.py`. Not seen on a phone.

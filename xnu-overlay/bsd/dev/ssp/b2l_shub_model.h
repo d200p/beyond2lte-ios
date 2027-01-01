@@ -164,6 +164,8 @@ b2l_shub_event(unsigned sensor, const uint8_t *data, int32_t range_g, int32_t v[
 		 * A count is 35e-6 degrees a second, 2.29376 in 16.16, and degrees a second is what iOS wants: CoreMotion turns what
 		 * comes into radians itself, in both of its filters and in CMGyroData's rotationRate (read in 24B156). Until round 165 it
 		 * was given radians: every turn 57 times too slow, so that a level followed the accelerometer alone, seconds late.
+		 * The axes are the accelerometer's: the hub says its turn rates twice, half a turn about the phone's length apart, and
+		 * two turns written down by boot 185 tell which one this is (round 179, docs/sensors-bringup.md).
 		 */
 		ssp_gyro_sample(data, raw);
 		for (int i = 0; i < 3; i++) {
@@ -209,109 +211,6 @@ static inline uint64_t
 b2l_shub_taken(uint64_t now_ns, uint64_t hub_ns, uint64_t last_ns)
 {
 	return hub_ns > last_ns && hub_ns <= now_ns && now_ns - hub_ns <= B2L_SHUB_TAKEN_NS ? hub_ns : now_ns;
-}
-
-/*
- * Do the gyroscope's axes lie as the accelerometer's (round 165)? The hub says its own turn rates twice, and the two differ by
- * half a turn about the phone's length (x and z the other way round): one is the chip's, one the phone's, and nothing at rest
- * tells which one is sent. A turn does: what the accelerometer reads of the ground turns by -(rate x reading) in a moment. So
- * while an app has both running, what is left of each step after either turn is added up, over the steps where the two differ by
- * more than the noise; the one that leaves next to nothing is right. It holds for the boot and is not worked out again.
- */
-enum b2l_twist_answer { B2L_TWIST_ASKED, B2L_TWIST_AS_SENT, B2L_TWIST_TURNED };
-#define B2L_TWIST_STEPS         64u
-#define B2L_TWIST_APART         1100            /* 8 mg, squared, at 4096 a g */
-
-struct b2l_twist {
-	uint8_t  answer;
-	bool     have_a, have_w;
-	int32_t  a[3], w[3];            /* 4096 a g; 256 a degree a second */
-	uint64_t a_ns, w_ns;
-	uint32_t steps, unclear;
-	uint64_t moved, sent, turned;   /* what the reading moved by, and what either way of turning leaves of it; squares */
-};
-
-/* the gyroscope's reading as b2l_shub_event() made it; corrected if it is known to be the other way round */
-static inline void
-b2l_twist_gyro(struct b2l_twist *t, int32_t v[3], uint64_t ns)
-{
-	for (int i = 0; i < 3; i++) {
-		t->w[i] = v[i] / 256;
-	}
-	t->w_ns = ns;
-	t->have_w = true;
-	if (t->answer == B2L_TWIST_TURNED) {
-		v[0] = -v[0];
-		v[2] = -v[2];
-	}
-}
-
-/* the accelerometer's; true when there is something to say: an answer, or that this lot of steps gave none */
-static inline bool
-b2l_twist_accel(struct b2l_twist *t, const int32_t v[3], uint64_t ns)
-{
-	const uint64_t dt = (ns - t->a_ns) / 1000;
-	const uint64_t apart = ns > t->w_ns ? ns - t->w_ns : t->w_ns - ns;
-	int32_t was[3], step[3], left[2][3];
-	int64_t square = 0, differ = 0;
-	const bool usable = t->have_a && t->have_w && ns > t->a_ns && dt >= 5000 && dt <= 120000 && apart <= 60000000ull;
-
-	if (t->answer != B2L_TWIST_ASKED) {
-		return false;
-	}
-	for (int i = 0; i < 3; i++) {
-		was[i] = t->a[i];
-		t->a[i] = v[i] / 16;
-		step[i] = t->a[i] - was[i];
-		square += (int64_t)t->a[i] * t->a[i];
-	}
-	t->a_ns = ns;
-	t->have_a = true;
-	/* the ground and next to nothing else: within a tenth of 1 g */
-	if (!usable || square < 13589544 || square > 20300431) {
-		return false;
-	}
-	for (int k = 0; k < 2; k++) {
-		const int64_t s = k == 0 ? 1 : -1, w[3] = { s * t->w[0], t->w[1], s * t->w[2] };
-
-		for (int i = 0; i < 3; i++) {
-			const int j = (i + 1) % 3, l = (i + 2) % 3;
-			const int64_t cross = w[j] * was[l] - w[l] * was[j];
-
-			/* degrees to radians, us to s, 256 a degree: pi / 180 / 1e6 / 256 */
-			left[k][i] = (int32_t)(step[i] + cross / 256 * (int64_t)dt * 17453 / 1000000000000ll);
-		}
-	}
-	for (int i = 0; i < 3; i++) {
-		differ += (int64_t)(left[0][i] - left[1][i]) * (left[0][i] - left[1][i]);
-	}
-	if (differ < B2L_TWIST_APART) {
-		return false;
-	}
-	for (int i = 0; i < 3; i++) {
-		t->moved += (uint64_t)((int64_t)step[i] * step[i]);
-		t->sent += (uint64_t)((int64_t)left[0][i] * left[0][i]);
-		t->turned += (uint64_t)((int64_t)left[1][i] * left[1][i]);
-	}
-	if (++t->steps < B2L_TWIST_STEPS) {
-		return false;
-	}
-	if (t->sent * 4 < t->turned && t->sent * 3 < t->moved) {
-		t->answer = B2L_TWIST_AS_SENT;
-	} else if (t->turned * 4 < t->sent && t->turned * 3 < t->moved) {
-		t->answer = B2L_TWIST_TURNED;
-	} else {
-		t->unclear++;
-	}
-	return true;
-}
-
-/* after b2l_twist_accel() said true and it was told: the next lot of steps */
-static inline void
-b2l_twist_again(struct b2l_twist *t)
-{
-	t->steps = 0;
-	t->moved = t->sent = t->turned = 0;
 }
 
 /* the strength of a field in uT, from its axes in 16.16 uT: the earth's is 25 to 65, about 46 in Italy */

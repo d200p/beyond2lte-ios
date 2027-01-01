@@ -136,7 +136,7 @@ MUTANTS = [
     ("the gestures not asked for again after a fall", "raise", "\tb2l_raise_forget(&lift);\n", ""),
     ("a raise nobody is told of", "raise", "\twakeup(&raise_number);\n", ""),
     ("one raise told twice", "raise", "\t\traise_told = raise_number;\n\t}\n\t*number", "\t}\n\t*number"),
-    ("the pose not looked at", "raise", "\t\tif (lift.pose_ms != 0) {\n\t\t\ton_pose(v, ms);\n\t\t}\n", ""),
+    ("the pose not looked at", "raise", "\tif (sensor == B2L_SENSOR_ACCEL && lift.pose_ms != 0) {\n\t\ton_pose(v, ms);\n\t}\n", ""),
     ("the accelerometer slow for the pose", "raise", "(asked == 0 || asked > B2L_RAISE_POSE_MS) ? B2L_RAISE_POSE_MS : asked", "asked == 0 ? 1000u : asked"),
     ("Settings has the switch for a hub without the gesture", "raise-none", "\t\t\t\traise_can = lift.may != 0;\n", ""),
     ("Settings has the switch for a hub given up", "mute", "\traise_can = false;\n", ""),
