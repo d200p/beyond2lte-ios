@@ -538,7 +538,8 @@ At another time of the same boot it was 3 000 of 12 000, with 20 405 chains wher
   into Panfrost's cache when the passes that read it have been handed over, and is the new memory of a later one. Never for an IOSurface, a texture on a buffer, or one of more than 4 MB; no more
   than 24 MB in a command buffer, and after that the order is Panfrost's as before.
 - "All that counts": Core Animation's textures are larger than its layers (they come in steps of 64 pixels), and its passes are over the layer's part of them, one pixel more than it asked for. What is beside that part was left by
-  other layers, and no pass of this one reaches it. This is so in `backboardd`, and it is taken for granted only there, where the kernel lets the GPU work ahead. In every other program a pass over a
+  other layers, and no pass of this one reaches it. Where it enlarges that part, for the margin of a blur, it does so before the first pass (read for the backdrop's capture, the blur that goes back
+  and forth between two textures and the variable blur; not for its own shadows, rings and distance fields). This is so in `backboardd`, and it is taken for granted only there, where the kernel lets the GPU work ahead. In every other program a pass over a
   part of a texture leaves the texture where it is.
 
 The pictures are the same: every draw is there, in its order, over the same pixels. `tests/test_pass_again.py` runs the layer's code and the patch's against a small Panfrost and compares what every
@@ -548,9 +549,11 @@ texture holds with the passes played in order, 6 000 command buffers made by cha
 buffer, and 5 to 6 in a late picture with more than 20. How many go depends on how often the glass reads the panel in between, and that is not in any log. 60 a second in the Control Center do not follow from this.
 
 **To read**, every 600 command buffers, beside the line with the chains:
-`mtl M4: ... 9000 passes load what they draw on, 4000 of them went on in the open batch; apart: 12 that read it, 0 command buffers with a surface as two, 0 with argument buffers; 2500 textures in new
-memory (900 MB)` (the numbers are made up). The second number is the one that counts, and the job chains must fall with it, by two each. "In new memory" is what was handed out, mostly the same few pieces over and
-over; what the process holds is in the memory lines. If the second stays small while the others are 0, the glass does read the panel each time, and the next thing to try is the first of those below.
+`mtl M4: ... 9000 passes load their targets, 4000 of them went on in the open batch; apart: 12 that read it, 0 buffers with a surface as two, 0 with arguments; 2500 textures in new memory (900 MB)` (the numbers are made up). The second number is the one that counts, and the job chains must fall with it, by two each. "In new memory" is what was handed out, mostly the same few pieces over and
+over; what the process holds is in the memory lines. The first pass of a command buffer on a target has nothing to go on with, so the second number stays below the first by one or more a command buffer. If the second stays small while the others are 0, the glass does read the panel each time, and the next thing to try is the first of those below.
+
+**What it may cost.** New memory comes from the kernel until Panfrost's cache has enough of it, and the cache lets go of what nobody took for two seconds. So the first pictures of a gesture ask for some: a third of
+a millisecond of the processor each, on average, when it was last measured (boot 150). Where an open pass reads many layers, more of them are alive at once.
 
 **Switches**: `b2l_gpu_fresh=0` leaves the memory of textures alone; `b2l_gpu_again=1` is round 144 as it was, without either part; `b2l_gpu_again=0` is every pass by itself.
 

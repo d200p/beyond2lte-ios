@@ -9263,8 +9263,8 @@ execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us
 	}
 	chains_said = chains;
 	if (passes_kept.load != 0) {
-		b2l_drm_note("mtl M4: ... %u passes load what they draw on, %u of them went on in the open batch; apart: %u that read it, "
-		    "%u command buffers with a surface as two, %u with argument buffers; %u textures in new memory (%llu MB)",
+		b2l_drm_note("mtl M4: ... %u passes load their targets, %u of them went on in the open batch; apart: %u that read it, "
+		    "%u buffers with a surface as two, %u with arguments; %u textures in new memory (%llu MB)",
 		    passes_kept.load, passes_kept.on, passes_kept.itself, passes_kept.twice, passes_kept.arguments, passes_kept.fresh,
 		    (unsigned long long)(passes_kept.fresh_bytes >> 20));
 	}
