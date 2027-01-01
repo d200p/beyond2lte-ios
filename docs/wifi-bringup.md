@@ -2124,3 +2124,14 @@ network's own channel (`b2l_wifi_signal.h`, +0x244 and +0x248; `tests/test_wifi_
   registers and not 318, a look at a link where nothing moves 18 and not 31 (in `tests/test_wifi_gen1.py`). `b2l_wifi_light=0`: as before.
 - **en0's queue** holds the stack's own packets: 8 KB for 1.55 MB, and a copy less for each frame. Only the bytes that moved are made coherent.
 - **A repeated group key** is answered and not set again (the group-key case of CVE-2017-13080).
+
+### Round 179: what iOS is told of `awdl0` and of an open network
+
+- **`awdl0`** answers request 12 (what the card can do: nothing). Without it CoreWiFi never took the interface, and AirPlay's server went on asking for
+  it every two seconds ([power](power.md)). `tests/test_awdl.py`, `b2l_awdl=0`.
+- **Request 2**, how the network joined is protected, said WPA2 of every network. Of one whose beacon says that it has no key it says so now
+  (`b2l_wifi_signal_protection`, `tests/test_wifi_signal.py`).
+- Refused still, a few times at each start and never in a loop: figures of Apple's own firmware (the summary of the link's quality, the MCS in use, the
+  beacon's own record), the addresses for its offloads, the state of the display, the roaming thresholds. iOS goes on without each.
+- **Hidden networks.** A scan of iOS's can name up to ten networks to be asked for by name; only the first goes to the radio. In the logs so far iOS
+  named none beyond the first.

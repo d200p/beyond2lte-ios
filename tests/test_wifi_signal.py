@@ -163,6 +163,9 @@ int main(void)
 		assert((q == 20 || q == 50 || q == 100) && b2l_wifi_signal_quality(now, q) == q);     /* and it stays there */
 	}
 	puts("the signal told to iOS: the record, what is not known, how often PASS");
+	/* round 179: a network without a key is not called WPA2; one never heard is not called open */
+	assert(b2l_wifi_signal_protection(100, 0x0421) == 0 && b2l_wifi_signal_protection(100, 0x0431) == 8);
+	assert(b2l_wifi_signal_protection(0, 0) == 8 && b2l_wifi_signal_protection(0, 0x10) == 8);
 	return 0;
 }
 '''
@@ -203,3 +206,15 @@ asked = asked[:asked.index('\n}\n')]
 assert 'return same ? 0 : EOPNOTSUPP;' in asked and 'b2l_wifi_country[0] != 0 &&' in asked
 assert 'b2l_wifi_country[0] == 0 ? ENXIO : give(request, b2l_wifi_country, sizeof(b2l_wifi_country))' in listener
 print('the country: the radio\'s own PASS')
+# round 179: the kind of protection comes from the beacon, and the joined network is the only one it is said of
+kind = listener[listener.index('\n	case 2: {'):]
+kind = kind[:kind.index('\n	}\n')]
+assert 'b2l_wifi_signal_protection(state->bss.beacon_interval, state->bss.capability)' in kind and 'HAKIOS_STA_JOINED ? ENXIO' in kind
+for broken, text in (('open though never heard', SRC.replace('b2l_wifi_signal_protection(0, 0) == 8', 'b2l_wifi_signal_protection(0, 0) == 0')),
+                     ('WPA2 for everybody', SRC.replace('0x0421) == 0', '0x0421) == 8'))):
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / 't.c').write_text(text)
+        subprocess.run(['clang', '-std=c11', '-I' + str(ROOT / 'xnu-overlay/bsd/net'), '-I' + str(ROOT / 'xnu-overlay/osfmk/arm64'),
+                        str(Path(td) / 't.c'), '-o', str(Path(td) / 't')], check=True)
+        assert subprocess.run([str(Path(td) / 't')], stderr=subprocess.DEVNULL).returncode != 0, broken
+print('what protects the network: from its beacon PASS')

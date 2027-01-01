@@ -54,3 +54,25 @@ is made again when it is needed.)
 ## Not followed to the end
 
 - symptomsd's "Wi-Fi LQM Asystole": found in round 175 (`wifi-bringup.md`): the messages came, and stopped with the display off. To be seen on build 164.
+
+## Round 179: what goes round in the dark
+
+Boot 197 (build 166), 1 h 35 min of the night with every line kept, each line with its numbers taken out and counted. What comes more than 300 times
+an hour, and why:
+
+| An hour | Who | Why | Now |
+|---|---|---|---|
+| 1,800 rounds of eight requests | airplayd, answered by wifid | AirPlay's browser waits for the interface with the part "awdl" | `awdl0` is found ([power](power.md)) |
+| 713 | wifid, answered by securityd | is iCloud's keychain on? Nobody is signed in, which iOS takes for "not known" and asks again in five seconds | the truth, left |
+| 720 | wifid | its own look at the data used, every five seconds | iOS's own |
+| 347 | launchd | spaceattributiond started every ten seconds | round 178: the volume can tell a clone, and the program stays |
+| 704 | thermalmonitord | the storage's temperature, which this flash does not tell | the truth, left |
+| 20,000 lines, in five minutes of each half hour | networkserviceproxy, akd, adid, ctkd | tokens of Apple's relay, asked of Apple for a device that can prove itself and an account | neither is here; iOS's own half hour |
+| 2,500 lines | modelcatalogd | the language models' catalogue, read twice in that time | the models are not on the phone |
+| 61 | analyticsagent, answered by locationd | a place asked for once, given up after ten seconds, asked again: no place comes in that time | open: why it does not |
+
+And of the radios, each followed to its cause:
+
+- symptomsd, "Failed to post LIM kernel metric" and "Wi-Fi loaded LQM event": iOS's own analytics do not want that event. Nothing is lost.
+- bluetoothd, "Failed to add rule", "addScanFilterByUUID failed": filters that Apple's chips have in their firmware. The scan begins right after, and bluetoothd filters by itself.
+- bluetoothd, "Invalid size 68 for serviceData": a device nearby whose advertisement is longer than iOS takes.

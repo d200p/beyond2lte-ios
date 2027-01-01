@@ -353,8 +353,13 @@ no meter was ever pointed at: the two chips have 56.
   hours, and Wi-Fi's daemon answered each: with the keychain's question below a quarter of all the work in the dark. `awdl0` is there now
   (`b2l_awdl.h`), says what it is and that it is down: the radio's firmware is Samsung's and does not speak Apple's protocol, so AirDrop does not begin to work by
   this. `b2l_awdl=0`.
+  Round 179: boot 197 had the question still, all night, and wifid first among the programs in the dark. CoreWiFi ties itself to an interface before it
+  asks for its part, and the tie ends with request 12, what the card can do, which `awdl0` refused. It is answered: nothing, no bit is set. To be seen
+  in the kernel's log: `awdl0: wifid gets 12`, then `96` and `97`, each `answered`.
 - **The keychain's question**, every five seconds: Wi-Fi's daemon asks whether iCloud's keychain is on, and is told that nobody is signed in. That is so. An
   iPhone without an account says the same, and nothing here is missing: left alone.
+  Round 179, the gate: it is the help iOS's devices of one account give each other in joining networks (the switch `NearbyAutoJoinAssist`). An account ends it,
+  or an override in iOS's own feature switches; not done, for it would stay lost to an owner who signs in later. It costs some 4 s of securityd in 600 s.
 - **The log.** After ten minutes of dark what is told again and again comes every ten minutes and not every thirty seconds, and the disk is written every
   20 s, not 5 (`b2l_report_apart`). The night's was 3 MB, half of it numbers that had not moved.
 - **The sensor hub** is looked at every 0.1 s in the dark, not every 25 ms: somebody in iOS keeps the accelerometer on all night, and it has five readings a second.

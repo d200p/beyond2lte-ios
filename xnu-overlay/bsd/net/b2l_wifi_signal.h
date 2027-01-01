@@ -106,6 +106,17 @@ b2l_wifi_signal_mode(const uint8_t *elements, size_t length, uint32_t mhz, uint3
 	return mode;
 }
 
+/*
+ * How the network joined is protected, in Apple80211's word for it (the "upper" type of request 2): 8 is WPA2 with a
+ * passphrase, 0 nothing. Round 179: a network without a key can be joined since round 171, and iOS was told WPA2 of it
+ * too. Nothing only when its beacon was heard (the interval) and says so (the privacy bit); not known is as before.
+ */
+static inline uint32_t
+b2l_wifi_signal_protection(uint16_t beacon_interval, uint16_t capability)
+{
+	return beacon_interval != 0 && !(capability & 0x10) ? 0 : 8;
+}
+
 /* The event's data; its size, or 0 when there is no room or no signal. */
 static inline size_t
 b2l_wifi_signal_fill(uint8_t *out, size_t room, const struct b2l_wifi_signal *s)
