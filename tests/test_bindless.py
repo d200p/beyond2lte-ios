@@ -136,10 +136,10 @@ static struct air_resource res[3];
 static struct air_shader_info info = { 3, 0, res, NULL };
 static struct air_ctx ctx = { .info = &info };
 
-static struct b2l_arg arg_of(const struct air_argbuf_pick *p, uint64_t base)
+static struct b2l_pick pick_of(const struct air_argbuf_pick *p)
 {
-   struct b2l_arg a = { B2L_HANDLE_TEXTURE, 0, 1, 1, { (uint32_t)base }, { true, (uint8_t)p->set, (uint8_t)p->steps, { 0 }, p->offset, p->stride, p->scale, p->first, p->end } };
-   memcpy(a.pick.path, p->path, sizeof(a.pick.path));
+   struct b2l_pick a = { (uint8_t)p->set, (uint8_t)p->steps, { 0 }, p->offset, p->stride, p->scale, p->first, p->end };
+   memcpy(a.path, p->path, sizeof(a.path));
    return a;
 }
 
@@ -180,12 +180,13 @@ static void chosen(unsigned rounds)
       assert(air_same_pick(&pick, &pick));
       pick.first = base % 8;
       pick.end = 8 * count;
-      const struct b2l_arg a = arg_of(&pick, from);
+      const struct b2l_arg a = { B2L_HANDLE_TEXTURE, 0, 1, 1, { (uint32_t)from } };
+      const struct b2l_pick by = pick_of(&pick);
       for (instance_now = 0; instance_now < 8; instance_now++) {
          struct b2l_arg got;
          const uint32_t want = (uint32_t)eval(offset, 0);
          const uint8_t *bytes = through ? (const uint8_t *)outer : memory;
-         const bool is = b2l_arg_pick(&a, &handles, bytes, through ? sizeof(outer) : sizeof(memory), instance_now, bytes_of, &handles, &got);
+         const bool is = b2l_arg_pick(&a, &by, &handles, bytes, through ? sizeof(outer) : sizeof(memory), instance_now, bytes_of, &handles, &got);
          assert(is == (want < 8 * count));
          assert(!is || (got.path[0] == want && got.steps == 1 && got.root == 1));
       }
@@ -240,25 +241,27 @@ static void refused(void)
 static void nowhere(void)
 {
    struct air_argbuf_pick p = { .by = AIR_PICK_INSTANCE, .set = 0, .offset = 4, .stride = 8, .scale = 8, .first = 0, .end = 80 };
-   struct b2l_arg a = arg_of(&p, 0), got;
+   const struct b2l_arg a = { B2L_HANDLE_TEXTURE, 0, 1, 1, { 0 } };
+   struct b2l_pick by = pick_of(&p);
+   struct b2l_arg got;
    memset(&got, 0, sizeof(got));
    const uint32_t numbers[4] = { 9, 1, 9, 2 };
    const uint8_t *m = (const uint8_t *)numbers;
-   assert(b2l_arg_pick(&a, &handles, m, 16, 0, bytes_of, &handles, &got) && got.path[0] == 8);
-   assert(b2l_arg_pick(&a, &handles, m, 16, 1, bytes_of, &handles, &got) && got.path[0] == 16);
-   assert(!b2l_arg_pick(&a, &handles, m, 16, 2, bytes_of, &handles, &got));
-   assert(!b2l_arg_pick(&a, &handles, m, 16, ~0u, bytes_of, &handles, &got));
-   assert(!b2l_arg_pick(&a, &handles, m, 3, 0, bytes_of, &handles, &got));
-   assert(!b2l_arg_pick(&a, &handles, NULL, 0, 0, bytes_of, &handles, &got));
-   a.pick.steps = 1;
-   assert(!b2l_arg_pick(&a, &handles, m, 16, 0, bytes_of, &handles, &got));
+   assert(b2l_arg_pick(&a, &by, &handles, m, 16, 0, bytes_of, &handles, &got) && got.path[0] == 8);
+   assert(b2l_arg_pick(&a, &by, &handles, m, 16, 1, bytes_of, &handles, &got) && got.path[0] == 16);
+   assert(!b2l_arg_pick(&a, &by, &handles, m, 16, 2, bytes_of, &handles, &got));
+   assert(!b2l_arg_pick(&a, &by, &handles, m, 16, ~0u, bytes_of, &handles, &got));
+   assert(!b2l_arg_pick(&a, &by, &handles, m, 3, 0, bytes_of, &handles, &got));
+   assert(!b2l_arg_pick(&a, &by, &handles, NULL, 0, 0, bytes_of, &handles, &got));
+   by.steps = 1;
+   assert(!b2l_arg_pick(&a, &by, &handles, m, 16, 0, bytes_of, &handles, &got));
 }
 
 /* -- b2l_mtl.c -- */
 enum { B2L_MTL_VERTEX, B2L_MTL_FRAGMENT };
 #define B2L_MTL_MAX_BUFFERS 31
 struct b2l_mtl_function { const char *name; struct air_shader_info info; };
-struct stage_bindings { bool picks; };
+struct stage_bindings { uint8_t npicks; };
 struct b2l_mtl_render_pipeline { struct b2l_mtl_function *vertex; struct stage_bindings bind[2]; };
 struct b2l_mtl_render_pipeline_desc { struct b2l_mtl_function *vertex, *fragment; struct { uint32_t step_function, step_rate; } layout[B2L_MTL_MAX_BUFFERS]; };
 struct b2l_mtl_draw { uint32_t instances, base_instance; };
@@ -280,7 +283,7 @@ static void layer(void)
    struct air_varying out[2] = { { "place", 0, false }, { "instance", 1, true } };
    struct air_resource rv[1] = { { .pick = { .by = AIR_PICK_INSTANCE } } }, rf[2] = { { .pick = { .by = AIR_PICK_NONE } }, { .pick = { .by = AIR_PICK_INPUT, .link = "instance" } } };
    struct b2l_mtl_function v = { "v", { 1, 2, rv, out } }, f = { "f", { 2, 0, rf, NULL } };
-   struct b2l_mtl_render_pipeline p = { &v, { { true }, { false } } };
+   struct b2l_mtl_render_pipeline p = { &v, { { 1 }, { 0 } } };
    struct encoder_state st = { &p, 0 };
    struct b2l_mtl_draw d = { 5, 3 };
    struct b2l_mtl_render_pipeline_desc desc = { .vertex = &v, .fragment = &f };
@@ -288,11 +291,11 @@ static void layer(void)
    assert(draws == 5);
    for (unsigned i = 0; i < 5; i++) assert(drawn[i].n == 1 && drawn[i].base == 3 + i && drawn[i].instance == 3 + i);
    draws = 0;
-   p.bind[0].picks = false;
+   p.bind[0].npicks = 0;
    exec_draws(NULL, &st, &d, NULL, 0);
    assert(draws == 1 && drawn[0].n == 5 && drawn[0].base == 3);
    draws = 0;
-   p.bind[1].picks = true;
+   p.bind[1].npicks = 2;
    exec_draws(NULL, &st, &d, NULL, 0);
    assert(draws == 5);
 
@@ -352,7 +355,7 @@ WRONG = {
                                 .replace(' || at.of.def->bit_size != 32', '')),
     'two numbers': dict(pick=broken(PICK, ' || (x.has && y.has))\n            return false;\n         *out', ')\n            return false;\n         *out')),
     'what is added before the multiplication': dict(pick=broken(PICK, 'out->base = x.base * y.base;', 'out->base = x.base;')),
-    'past the end of the array': dict(argbuf=broken(ARGBUF, ' && *last < a->pick.end', '')),
+    'past the end of the array': dict(argbuf=broken(ARGBUF, ' && *last < p->end', '')),
     'past the end of the numbers': dict(argbuf=broken(ARGBUF, ' || at > left - sizeof(number)', '')),
     'every instance the first': dict(mtl=broken(MTL, 'one.base_instance = st->instance = d->base_instance + i;', 'one.base_instance = d->base_instance + i;')),
     'an input that is something else': dict(mtl=broken(MTL, 'known = v->instance && v->link', 'known = v->link')),

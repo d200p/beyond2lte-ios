@@ -4534,7 +4534,9 @@ struct stage_bindings {
 	/* round 143: the resources that are members of argument buffers (b2l_argbuf.h) */
 	unsigned nargs, args_left_out;
 	struct b2l_arg args[48];
-	bool picks;                             /* round 179: some of them are chosen by the instance */
+	/* round 179: those chosen by the instance: args[i] by picks[pick_of[i] - 1] */
+	uint8_t npicks, pick_of[48];
+	struct b2l_pick picks[12];
 	/* round 122: the bytes of each constant buffer the shader reads when it
 	 * reads fixed ones only, 0 when it also computes where to read */
 	uint32_t ubo_bytes[B2L_MTL_MAX_BUFFERS];
@@ -5298,7 +5300,7 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 			    r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE ? B2L_MTL_MAX_TEXTURES :
 			    B2L_MTL_MAX_BUFFERS);
 			if (!fits || r->argbuf_set >= B2L_MTL_MAX_BUFFERS || b->nargs == ARRAY_SIZE(b->args) ||
-			    (r->pick.by != AIR_PICK_NONE && r->pick.set >= B2L_MTL_MAX_BUFFERS)) {
+			    (r->pick.by != AIR_PICK_NONE && (r->pick.set >= B2L_MTL_MAX_BUFFERS || b->npicks == ARRAY_SIZE(b->picks)))) {
 				b->args_left_out++;
 				continue;
 			}
@@ -5311,16 +5313,16 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 			a->steps = (uint8_t)r->argbuf_steps;
 			memcpy(a->path, r->argbuf_path, sizeof(a->path));
 			if (r->pick.by != AIR_PICK_NONE) {
-				b->picks = true;
-				a->pick.used = true;
-				a->pick.root = (uint8_t)r->pick.set;
-				a->pick.steps = (uint8_t)r->pick.steps;
-				memcpy(a->pick.path, r->pick.path, sizeof(a->pick.path));
-				a->pick.offset = r->pick.offset;
-				a->pick.stride = r->pick.stride;
-				a->pick.scale = r->pick.scale;
-				a->pick.first = r->pick.first;
-				a->pick.end = r->pick.end;
+				struct b2l_pick *p = &b->picks[b->npicks++];
+				b->pick_of[a - b->args] = b->npicks;
+				p->root = (uint8_t)r->pick.set;
+				p->steps = (uint8_t)r->pick.steps;
+				memcpy(p->path, r->pick.path, sizeof(p->path));
+				p->offset = r->pick.offset;
+				p->stride = r->pick.stride;
+				p->scale = r->pick.scale;
+				p->first = r->pick.first;
+				p->end = r->pick.end;
 			}
 		}
 		switch (r->kind) {
@@ -5364,13 +5366,7 @@ static const char *
 arguments_text(const struct stage_bindings *a, const struct stage_bindings *b, char *text, size_t size)
 {
 	const unsigned n = a->nargs + (b != NULL ? b->nargs : 0), out = a->args_left_out + (b != NULL ? b->args_left_out : 0);
-	unsigned picks = 0;
-	for (unsigned s = 0; s < 2; s++) {
-		const struct stage_bindings *x = s == 0 ? a : b;
-		for (unsigned i = 0; x != NULL && i < x->nargs; i++) {
-			picks += x->args[i].pick.used;
-		}
-	}
+	const unsigned picks = a->npicks + (b != NULL ? b->npicks : 0);
 	text[0] = 0;
 	if (n + out != 0) {
 		snprintf(text, size, "; %u through argument buffers", n);
@@ -7981,10 +7977,11 @@ bind_arguments(struct b2l_mtl_device *dev, struct encoder_state *st, unsigned s,
 		uint64_t left;
 		struct b2l_arg one;
 		const uint8_t *bytes;
-		if (a->pick.used) {                     /* round 179: one of an array, by the instance */
-			bytes = bound_bytes(dev, &st->buffers[s][a->pick.root], &left);
+		if (b->pick_of[i] != 0) {               /* round 179: one of an array, by the instance */
+			const struct b2l_pick *p = &b->picks[b->pick_of[i] - 1];
+			bytes = bound_bytes(dev, &st->buffers[s][p->root], &left);
 			one = *a;
-			if (!b2l_arg_pick(a, &handles, bytes, left, st->instance, argument_bytes, dev, &one)) {
+			if (!b2l_arg_pick(a, p, &handles, bytes, left, st->instance, argument_bytes, dev, &one)) {
 				one.steps = 0;          /* none of it: nothing is bound there, as for an empty member */
 			}
 			a = &one;
@@ -8284,7 +8281,7 @@ exec_draws(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2
 {
 	const struct b2l_mtl_render_pipeline *p = st->pipeline;
 	st->instance = d->base_instance;
-	if (p == NULL || d->instances <= 1 || !(p->bind[B2L_MTL_VERTEX].picks || p->bind[B2L_MTL_FRAGMENT].picks)) {
+	if (p == NULL || d->instances <= 1 || p->bind[B2L_MTL_VERTEX].npicks + p->bind[B2L_MTL_FRAGMENT].npicks == 0) {
 		exec_draw(dev, st, d, first, first_size);
 		return;
 	}

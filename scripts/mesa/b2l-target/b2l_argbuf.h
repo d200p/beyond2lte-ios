@@ -117,17 +117,17 @@ struct b2l_arg {
 	uint8_t root;                           /* Metal's [[buffer(n)]] of the outermost set */
 	uint8_t steps;                          /* addresses to follow: 1 for a member of that set */
 	uint32_t path[B2L_ARG_STEPS];           /* the byte of each, in what the one before it names */
-	/*
-	 * Round 179: one of an array of them, by a number the program keeps for each instance (air_pick.c). The number is the
-	 * word at `offset' + instance * `stride' of the buffer at [[buffer(root)]], or of the one that buffer's path leads to,
-	 * and scale times it goes onto the last byte of `path' above, which then has to be in [first, end).
-	 */
-	struct b2l_pick {
-		bool used;
-		uint8_t root, steps;
-		uint32_t path[B2L_ARG_STEPS];
-		uint32_t offset, stride, scale, first, end;
-	} pick;
+};
+
+/*
+ * Round 179: which of an array of them, by a number the program keeps for each instance (air_pick.c). The number is the word at
+ * `offset' + instance * `stride' of the buffer at [[buffer(root)]], or of the one that buffer's path leads to, and scale times it
+ * goes onto the last byte of the resource's own path, which then has to be in [first, end).
+ */
+struct b2l_pick {
+	uint8_t root, steps;
+	uint32_t path[B2L_ARG_STEPS];
+	uint32_t offset, stride, scale, first, end;
 };
 
 /* The bytes of `buffer` from `offset` on, as the CPU sees them now. */
@@ -164,26 +164,26 @@ b2l_arg_address(const struct b2l_arg *a, struct b2l_handles *h, const uint8_t *b
 	return b2l_arg_follow(a->path, a->steps, h, &bytes, &left, false, next, who);
 }
 
-/* Round 179: `a' as it is for one instance, in *one: `bytes' are those of the buffer at [[buffer(a->pick.root)]].
+/* Round 179: `a' as it is for one instance, in *one: `bytes' are those of the buffer at [[buffer(p->root)]].
  * false: nothing says which of the array it is, or it is none of it. */
 static inline bool
-b2l_arg_pick(const struct b2l_arg *a, struct b2l_handles *h, const uint8_t *bytes, uint64_t left, uint32_t instance,
-    b2l_arg_bytes next, void *who, struct b2l_arg *one)
+b2l_arg_pick(const struct b2l_arg *a, const struct b2l_pick *p, struct b2l_handles *h, const uint8_t *bytes, uint64_t left,
+    uint32_t instance, b2l_arg_bytes next, void *who, struct b2l_arg *one)
 {
 	uint32_t number;
 	if (a->steps == 0 || a->steps > B2L_ARG_STEPS ||
-	    (a->pick.steps != 0 && b2l_arg_follow(a->pick.path, a->pick.steps, h, &bytes, &left, true, next, who) == 0)) {
+	    (p->steps != 0 && b2l_arg_follow(p->path, p->steps, h, &bytes, &left, true, next, who) == 0)) {
 		return false;
 	}
-	const uint64_t at = a->pick.offset + (uint64_t)instance * a->pick.stride;
+	const uint64_t at = p->offset + (uint64_t)instance * p->stride;
 	if (bytes == NULL || left < sizeof(number) || at > left - sizeof(number)) {
 		return false;
 	}
 	memcpy(&number, bytes + at, sizeof(number));
 	*one = *a;
 	uint32_t *last = &one->path[a->steps - 1];
-	*last += number * a->pick.scale;        /* in 32 bits, as the shader's own offset: a number below 0 is one too */
-	return *last >= a->pick.first && *last < a->pick.end;
+	*last += number * p->scale;        /* in 32 bits, as the shader's own offset: a number below 0 is one too */
+	return *last >= p->first && *last < p->end;
 }
 
 #endif

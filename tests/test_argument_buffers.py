@@ -126,10 +126,10 @@ int main(void)
     put(&inner, &in, 32, 0, b2l_handle_address(hd, 0) + 100);
     put(&inner, &in, 32, 1, b2l_handle_address(hm, 0));
 
-    const struct b2l_arg at_texture = { B2L_HANDLE_TEXTURE, 0, 2, 1, { 48 }, { 0 } };
-    const struct b2l_arg at_buffer = { B2L_HANDLE_BUFFER, 5, 2, 2, { 64, 0 }, { 0 } };
-    const struct b2l_arg at_sampler = { B2L_HANDLE_SAMPLER, 1, 2, 2, { 64, 8 }, { 0 } };
-    const struct b2l_arg beyond = { B2L_HANDLE_SAMPLER, 1, 2, 2, { 64, 16 }, { 0 } };
+    const struct b2l_arg at_texture = { B2L_HANDLE_TEXTURE, 0, 2, 1, { 48 } };
+    const struct b2l_arg at_buffer = { B2L_HANDLE_BUFFER, 5, 2, 2, { 64, 0 } };
+    const struct b2l_arg at_sampler = { B2L_HANDLE_SAMPLER, 1, 2, 2, { 64, 8 } };
+    const struct b2l_arg beyond = { B2L_HANDLE_SAMPLER, 1, 2, 2, { 64, 16 } };
     const uint8_t *bytes;
     uint64_t left, a;
     assert(bytes_of(&handles, &sets, second, &bytes, &left));
