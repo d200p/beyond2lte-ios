@@ -140,6 +140,7 @@ int b2l_launch_follow(const char *name) { if (followed[0]) return 0; snprintf(fo
 static unsigned allocated;
 typedef void *thread_t; typedef int wait_result_t;
 #define KERN_SUCCESS 0
+#undef memset_s
 #define memset_s(p, room, v, n) memset(p, v, n)
 static void (*vault_runs)(void *, wait_result_t); static bool no_thread;
 static int kernel_thread_start(void (*f)(void *, wait_result_t), void *a, thread_t *t) { (void)a; if (no_thread) return 5; assert(!vault_runs); vault_runs = f; *t = NULL; return 0; }

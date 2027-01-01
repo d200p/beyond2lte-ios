@@ -4776,6 +4776,9 @@ rw_reseal(vnode_t vp, uint32_t pclass, bool set)
 		rw_unlock(rm);
 		mutex_pause(2);                 /* (who waits for the lock gets it before we do) */
 		rw_lock_at(rm, site);
+		if (error == 0 && rm->rm_vault.stop) {
+			error = EINTR;          /* (the phone goes off: it does not wait for a file of gigabytes) */
+		}
 	}
 	if (error == 0 && (error = rw_may_change(rm, 0)) == 0) {
 		if (node->n_gone) {
