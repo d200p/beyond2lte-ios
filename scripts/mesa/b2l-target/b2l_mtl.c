@@ -3263,6 +3263,38 @@ library_destroy(void *self)
 
 /* b2l_native_metallib (tests/test_native_metallib.py takes it from here) */
 /*
+ * Round 179: that section can hold several metallibs, one after another from a multiple of 16: some with one function made for
+ * given constants, and the one with all of them. That is the one wanted, which in the Celosia wallpaper's file is the last of four
+ * (the library was of no use). The first when they say nothing of how long they are, as before.
+ */
+static const uint8_t *
+fullest_metallib(const uint8_t *data, size_t size, size_t *out_size)
+{
+	const uint8_t *best = data;
+	uint32_t most = 0;
+	for (size_t at = 0; at < size && size - at >= 32 && memcmp(data + at, "MTLB", 4) == 0;) {
+		uint64_t extent[2];                                     /* how long it all is, where its functions are listed */
+		uint32_t count = 0;
+		memcpy(extent, data + at + 16, sizeof(extent));
+		if (extent[0] < 32 || extent[0] > size - at) {
+			break;
+		}
+		if (extent[1] <= extent[0] - sizeof(count)) {
+			memcpy(&count, data + at + extent[1], sizeof(count));
+		}
+		if (count > most) {
+			most = count;
+			if (at != 0) {
+				best = data + at;
+				*out_size = (size_t)extent[0];
+			}
+		}
+		at += (size_t)((extent[0] + 15) & ~(uint64_t)15);
+	}
+	return best;
+}
+
+/*
  * Round 142: a .metallib that is no metallib but a program for Apple's own GPU (a 64-bit Mach-O of the GPU's kind):
  * iOS's astronomy wallpapers come so. The shaders as everyone can read them are inside, whole, in its section
  * "__metallib"; without it, or with a file cut short, NULL.
@@ -3299,7 +3331,7 @@ native_metallib(const uint8_t *data, size_t size, size_t *out_size)
 					return NULL;
 				}
 				*out_size = (size_t)extent[1];
-				return data + where[0];
+				return fullest_metallib(data + where[0], (size_t)extent[1], out_size);
 			}
 		}
 		at += command[1];
