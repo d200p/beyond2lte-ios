@@ -222,6 +222,11 @@ struct air_ctx {
    struct hash_table *fns;
    nir_deref_instr *ret_deref;
 
+   /* S10 port, round 179: a callee that returns a POINTER returns its offset, a number; into what it points is this, one place whatever
+    * the way through the function (fn_returns: of each such nir_function, for the calls of it). NULL: no such callee. */
+   struct air_val *ret_ptr;
+   struct hash_table *fn_returns;
+
    /* ... and, for a callee whose return type is a STRUCT or an array, that type
     * and one out-parameter per NUMBER in it instead of one for the whole value:
     * a NIR function parameter carries a number, and a struct is a tree of

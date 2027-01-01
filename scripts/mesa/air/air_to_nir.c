@@ -4024,6 +4024,16 @@ translate_pointer_cmp(struct air_ctx *c, const struct air_inst *in)
          same = nir_ieq_imm(&c->b, nir_get_ssbo_size(&c->b, nir_imm_int(&c->b, q->binding)), AIR_NO_BUFFER_BYTES);
       else
          return air_error(c, "instruction: whether a pointer (class %u) is null", (unsigned)q->class);
+   } else if (p[0]->class == AIR_PTR_SSBO && p[1]->class == AIR_PTR_SSBO && p[0]->binding != p[1]->binding) {
+      /* S10 port, round 179: two buffers, which the application may have bound the same: that is the question (MPS's recurrent
+       * networks, whether their output is their input). The addresses say it, which the driver gives (of a buffer's beginning only). */
+      nir_def *at[2];
+      for (unsigned i = 0; i < 2; i++) {
+         at[i] = nir_load_ssbo_address(&c->b, 1, 64, nir_imm_int(&c->b, p[i]->binding), nir_imm_int(&c->b, 0));
+         if (p[i]->offset)
+            at[i] = nir_iadd(&c->b, at[i], nir_u2u64(&c->b, p[i]->offset));
+      }
+      same = nir_ieq(&c->b, at[0], at[1]);
    } else if (p[0]->class != p[1]->class || p[0]->binding != p[1]->binding ||
               (p[0]->class != AIR_PTR_UBO && p[0]->class != AIR_PTR_SSBO && p[0]->class != AIR_PTR_SHARED &&
                p[0]->class != AIR_PTR_SCRATCH && p[0]->class != AIR_PTR_CONSTANT_DATA)) {
@@ -4853,6 +4863,31 @@ load_ret_fields(struct air_ctx *c, const struct air_type *t, nir_variable **fiel
    return agg;
 }
 
+/* S10 port, round 179: A POINTER THAT A FUNCTION OF THE MODULE RETURNS (CoreRE's povcGetCrWorldToProjMatrix and its kin: a matrix of one
+ * of the constants it was handed). Where it points is known here, its offset is the value. Into two places by two ways: refused. */
+static bool
+return_pointer(struct air_ctx *c, const struct air_val *v)
+{
+   if (v->kind != AIR_VAL_PTR)
+      return air_error(c, "instruction: a function that returns %s", v->kind == AIR_VAL_PTR_SELECT ?
+                       "a pointer chosen at run time" : "no plain pointer where it promises one");
+   const struct air_ptr *p = &v->ptr;
+   if ((p->class != AIR_PTR_SSBO && p->class != AIR_PTR_UBO && p->class != AIR_PTR_SHARED && p->class != AIR_PTR_CONSTANT_DATA) ||
+       p->handles || p->beside)
+      return air_error(c, "instruction: a function that returns a pointer of class %u", p->class);
+   struct air_ptr at = *p;
+   at.offset = NULL;
+   if (c->ret_ptr->kind == AIR_VAL_NONE) {
+      c->ret_ptr->kind = AIR_VAL_PTR;
+      c->ret_ptr->ptr = at;
+   } else if (c->ret_ptr->ptr.class != at.class || c->ret_ptr->ptr.binding != at.binding || c->ret_ptr->ptr.table != at.table ||
+              c->ret_ptr->ptr.table_size != at.table_size) {
+      return air_error(c, "instruction: a function that returns a pointer into one of two places");
+   }
+   nir_store_deref(&c->b, c->ret_deref, p->offset ? nir_u2u32(&c->b, p->offset) : nir_imm_int(&c->b, 0), 1);
+   return true;
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -4870,6 +4905,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       unsigned at = 0;
       return store_ret_fields(c, c->ret_type, v, &at);
    }
+   if (c->ret_ptr)
+      return return_pointer(c, v);
    if (c->ret_deref) {
       nir_def *d = air_get_ssa(c, in->operands[0]);
       if (!d)
@@ -5494,7 +5531,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          };
       }
    } else if (has_ret) {
-      ret_glsl = param_glsl_type(c, rt);
+      ret_glsl = rt->kind == AIR_TYPE_POINTER ? glsl_uint_type() : param_glsl_type(c, rt);
       fn->params[idx++] = (nir_parameter){
          .num_components = 1, .bit_size = 32,
          .is_return = true,
@@ -5550,6 +5587,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    nir_deref_instr *saved_ret = c->ret_deref;
    nir_deref_instr **saved_ret_fields = c->ret_fields;
    const struct air_type *saved_ret_type = c->ret_type;
+   struct air_val *saved_ret_ptr = c->ret_ptr;
    /* a constant of the caller is a def of the caller's impl, so the place
     * constants are built belongs to the function being translated, like the
     * values table above */
@@ -5570,6 +5608,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->ret_deref = NULL;
    c->ret_fields = NULL;
    c->ret_type = NULL;
+   c->ret_ptr = NULL;
+   if (has_ret && rt->kind == AIR_TYPE_POINTER) {
+      c->ret_ptr = rzalloc(c->mem_ctx, struct air_val);      /* (kept before the body, as the function is) */
+      if (!c->fn_returns)
+         c->fn_returns = _mesa_pointer_hash_table_create(c->mem_ctx);
+      _mesa_hash_table_insert(c->fn_returns, fn, c->ret_ptr);
+   }
 
    /* this function's own globals, built in its own builder */
    materialise_globals(c);
@@ -5681,6 +5726,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->ret_deref = saved_ret;
    c->ret_fields = saved_ret_fields;
    c->ret_type = saved_ret_type;
+   c->ret_ptr = saved_ret_ptr;
    return ok ? fn : NULL;
 }
 
@@ -5932,7 +5978,7 @@ emit_call(struct air_ctx *c, const struct air_inst *in, const struct air_functio
             nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
       }
    } else if (has_ret) {
-      tmp = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt), "callret");
+      tmp = nir_local_variable_create(c->b.impl, rt->kind == AIR_TYPE_POINTER ? glsl_uint_type() : param_glsl_type(c, rt), "callret");
       call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, tmp)->def);
    }
    /* operand 0 is the callee; the arguments follow it. One source per NUMBER
@@ -5985,6 +6031,14 @@ emit_call(struct air_ctx *c, const struct air_inst *in, const struct air_functio
    if (ret_struct) {
       unsigned at = 0;
       air_set(c, &in->base, load_ret_fields(c, rt, fields, &at));
+   } else if (has_ret && rt->kind == AIR_TYPE_POINTER) {
+      const struct hash_entry *e = c->fn_returns ? _mesa_hash_table_search(c->fn_returns, fn) : NULL;
+      const struct air_val *to = e ? e->data : NULL;
+      if (!to || to->kind != AIR_VAL_PTR)
+         return air_error(c, "intrinsic: a call of %s, which returns a pointer and never does", name);
+      struct air_ptr p = to->ptr;
+      p.offset = nir_load_var(&c->b, tmp);
+      air_set(c, &in->base, air_val_ptr(c, p));
    } else if (has_ret) {
       air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
    }
