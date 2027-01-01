@@ -74,6 +74,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include "b2l_vtenc_car.h"
+#include "camera_films.h"
 #include "camera_lenses.h"
 #include "camera_moon.h"
 #include "camera_live_ios.h"
@@ -728,6 +729,24 @@ b2l_cut_profile(CFURLRef original)
 				CFDictionarySetValue(df, CFSTR("1080p60"), sixty);
 				CFRelease(video);
 				CFRelease(sixty);
+			}
+			/* round 179: 1920x1080 in HDR, ten bits a sample, for who picks that format; no preset names it. Steadied as the other is */
+			if ((hakios_camera_hdr() >> (cams[c].lens != 0 ? cams[c].lens : c == 1 ? 2 : 1) & 1) != 0) {
+				CFMutableDictionaryRef video = b2l_dict(), hdr = b2l_dict();
+
+				b2l_set_num(video, CFSTR("SensorWidth"), cams[c].w);
+				b2l_set_num(video, CFSTR("SensorHeight"), cams[c].h);
+				b2l_set_num(video, CFSTR("MaxFrameRate"), FILMS_HDR_FPS);
+				CFDictionarySetValue(sf, CFSTR("Video-HDR"), video);
+				b2l_set_num(hdr, CFSTR("Width"), 1920);
+				b2l_set_num(hdr, CFSTR("Height"), 1080);
+				CFDictionarySetValue(hdr, CFSTR("CaptureStreamFormat"), CFSTR("Video-HDR"));
+				b2l_set_num(hdr, CFSTR("MaxFrameRateOverride"), 30);
+				b2l_set_num(hdr, CFSTR("PixelFormatType"), 0x78343230 /* 'x420' */);
+				if (steady_offered()) CFDictionarySetValue(hdr, CFSTR("VideoStabilizationSupported"), kCFBooleanTrue);
+				CFDictionarySetValue(df, CFSTR("1080p30HDR"), hdr);
+				CFRelease(video);
+				CFRelease(hdr);
 			}
 			/* the presets the original has (the back camera's; the front one has none: the back camera's names) */
 			CFDictionaryRef oms = CFDictionaryGetValue(dev, CFSTR("MultiStream"));

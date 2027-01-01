@@ -168,7 +168,7 @@ the block's old one. `b2l_mfc_rest=0`: as before. To read: `B2L BLOCKS: mfc, the
 
 The Camera app records in 'hvc1', so its films went to iOS's software encoder whatever the block could do. The block encodes HEVC Main of eight
 bits through the same device; the object of round 151 stands in front of the software HEVC encoder in cameracaptured and in videocodecd (the
-apps' exports). What stays with the software: ten bits, stills, a photograph's tiles, a quality asked for without a rate, two passes, a third
+apps' exports). What stays with the software: stills, a photograph's tiles, a quality asked for without a rate, two passes, a third
 film at a time, and whatever the block refuses.
 
 HEVC has its own test (eight pictures encoded, decoded by the block and compared) and its own mark, `/usr/local/lib/.b2l-mfc-enc-hevc`, before
@@ -178,6 +178,11 @@ its first film. A wrong one leaves H.264 as it is. While a car's picture is enco
 **CarPlay's encoder is the same.** Three tests hold, as one number each taken from round 176's files, every register its session writes in
 its order (`test_mfc_enc_same.py`), every byte given to the device and to the client (`test_vtenc_hw.py`), and every call, log line and object
 of its front (`test_vtenc_car.py`). It asks for no clock of its own.
+
+**Ten bits (round 179).** Films in HDR are HEVC Main 10: pictures 'x420' or 'xf20', taken as they are (P010), up to 2048x1152; the film's colours go into the
+header. A test and a mark of their own (`/usr/local/lib/.b2l-mfc-enc-ten`), so a wrong one leaves eight bits as they are. `b2l_mfc_enc_ten=0`: ten bits stay with
+iOS's software encoder, and the Camera app offers no HDR. The clock follows a film that is encoded too, which costs the block about twice a decoded one:
+267 MHz up to 1080p60, 534 for 4K30. Not seen on a phone.
 
 ### "Is it decoded by hardware?"
 
@@ -192,6 +197,7 @@ behind. VP9 and AV1 stay no. `b2l_video_answer=0`.
     B2L MFC: the block's clock: 666 MHz
     B2L MFC: device: the session ends: ... (pictures, time for each, pictures a second)
     B2L MFC: encoder: HEVC: RIGHT: films go to the block
+    B2L MFC: encoder: HEVC of ten bits: RIGHT: films go to the block
     B2L MFC: encoder 0: cameracaptured: HEVC, 1920x1080 in rows of ..., N kbit/s (an average), 30 a second, ...
     b2l-vtenc: in cameracaptured: a film (HEVC), 1920 x 1080, goes to the phone's video block: ...   (or: stays with iOS's encoder: <why>)
     B2LMFC[N]: in mediaplaybackd: H.264 and HEVC said to be decoded by hardware, in videocodecd: 2 of 2

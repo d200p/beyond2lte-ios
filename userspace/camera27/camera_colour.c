@@ -33,6 +33,11 @@
  * With cam_colour_any=1 on the boot line (a diagnostic, off by default), every output's entry is instead a dictionary that
  * reads as whatever attachments the check asked for last on that thread: a session that then runs shows that the colour
  * check was its only stop. NOT RUN ON A PHONE.
+ *
+ * Round 179, films in HDR: the node's properties are then 6 (BT.2020/HLG/BT.2020) or 5 (P3/HLG/709), and so are the scalers' pictures
+ * (camera_device.c, isp_render_hlg()): those are the answer for them. For the photograph it is whatever the node asks for, which hangs on more
+ * than is seen here (24B156: 7, 3 or the scalers' own); what it was is remembered, and the photographs are made over into it
+ * (camera_films.h, still_colours_rows()). NOT RUN ON A PHONE either.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/message.h>
@@ -50,8 +55,10 @@
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));    /* camera_say.c */
 #define say hakios_camera_say
 
-extern CFDictionaryRef (*hakios_camera_colour_info)(void);                               /* camera_device.c */
+extern CFDictionaryRef (*hakios_camera_colour_info)(int space);                          /* camera_device.c */
 extern CFDictionaryRef hakios_camera_frame_colour;                                      /* camera_device.c */
+extern CFDictionaryRef (*hakios_camera_colours_of)(int properties);                      /* camera_device.c */
+extern volatile int hakios_camera_still_colours;                                        /* the same: 1, or what an HDR graph asked for */
 
 #define SRGB_601        1       /* BWColorSpaceProperties: "sRGB/601" (24A446's BWColorSpacePropertiesToString) */
 
@@ -63,7 +70,8 @@ static IMP o_allocate, o_attachments;
 
 /* what +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:] gave last on this thread, and what it was asked */
 static __thread CFTypeRef last_attachments;
-static __thread int asked, asked_props[4], compared;
+static __thread int asked, asked_props[4], compared, last_props;
+static volatile bool still_follows;     /* the graph is one in HDR */
 
 static id
 w_attachments(id self, SEL sel, int properties)
@@ -77,6 +85,7 @@ w_attachments(id self, SEL sel, int properties)
 		CFRelease(last_attachments);
 	}
 	last_attachments = (CFTypeRef)r;
+	last_props = properties;
 	if (current_node != nil && asked < 4) {
 		asked_props[asked] = properties;
 	}
@@ -107,6 +116,10 @@ static unsigned long
 e_count(id self, SEL sel)
 {
 	compared += current_node != nil;
+	if (still_follows && hakios_camera_still_colours != last_props) {
+		hakios_camera_still_colours = last_props;
+		say("colour: the photographs of this film are to have properties %d (3 P3/601, 5 P3/HLG/709, 6 BT2020/HLG/BT2020, 7 P3/HLG/601)", last_props);
+	}
 	return (unsigned long)CFDictionaryGetCount(now());
 }
 
@@ -168,21 +181,26 @@ w_allocate(id self, SEL sel, id source)
    is not looked at) */
 static const char *const outputs[] = { "PrimaryScaler", "SecondaryScaler", "StillImage", "IntermediateTap", "Depth" };
 
-/* the attachments of sRGB/601: what every output of the S9's stream makes (kept: computed once) */
+/* the attachments iOS has for some properties (kept: computed once); sRGB/601's are what every output of the S9's stream makes */
 static CFDictionaryRef
-srgb_601(void)
+colours_of(int properties)
 {
-	static CFDictionaryRef kept;
+	static CFDictionaryRef all[16];
+	CFDictionaryRef kept;
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	Class format = objc_getClass("BWVideoFormat");
 
+	if (properties < 1 || properties >= 16) {
+		return NULL;
+	}
 	pthread_mutex_lock(&lock);
+	kept = all[properties];
 	if (kept == NULL && format != Nil && o_attachments != NULL) {
 		id d = ((id (*)(id, SEL, int))o_attachments)((id)format, sel_registerName("pixelBufferAttachmentsForColorSpaceProperties:"),
-		    SRGB_601);
+		    properties);
 
 		if (d != nil && CFGetTypeID((CFTypeRef)d) == CFDictionaryGetTypeID()) {
-			kept = CFDictionaryCreateCopy(NULL, (CFDictionaryRef)d);
+			kept = all[properties] = CFDictionaryCreateCopy(NULL, (CFDictionaryRef)d);
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -190,9 +208,46 @@ srgb_601(void)
 }
 
 static CFDictionaryRef
-colour_info(void)
+srgb_601(void)
+{
+	return colours_of(SRGB_601);
+}
+
+/* an HDR graph's: each scaler's, as the node's own properties say, and the photograph's, as it asks; `space': the stream's ColorSpace */
+static CFDictionaryRef
+colour_info_hdr(int properties)
 {
 	static int said;
+	const CFDictionaryRef d = colours_of(properties);
+	CFMutableDictionaryRef all = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+	still_follows = true;
+	for (size_t i = 0; i < sizeof(outputs) / sizeof(outputs[0]); i++) {
+		CFStringRef name = CFStringCreateWithCString(NULL, outputs[i], kCFStringEncodingUTF8);
+		const CFTypeRef e = strcmp(outputs[i], "StillImage") == 0 ? (CFTypeRef)entry() : (CFTypeRef)d;
+
+		if (e != NULL) {
+			CFDictionarySetValue(all, name, e);
+		}
+		CFRelease(name);
+	}
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4) {
+		say("colour: a film in HDR: the scalers' pictures have properties %d (6 BT2020/HLG/BT2020, 5 P3/HLG/709)%s", properties, d == NULL ? ": iOS has no colours for them" : "");
+	}
+	return all;
+}
+
+static CFDictionaryRef
+colour_info(int space)
+{
+	static int said;
+	const int node = current_node != nil && properties_offset >= 0 ? *(int *)((uint8_t *)(void *)current_node + properties_offset) : 0;
+
+	if (node == 5 || node == 6 || (node == 0 && (space == 3 || space == 4))) {
+		return colour_info_hdr(node != 0 ? node : space + 2);
+	}
+	still_follows = false;
+	hakios_camera_still_colours = SRGB_601;
 	CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	CFTypeRef e = any_colour && entry() != nil ? (CFTypeRef)entry() : (CFTypeRef)srgb_601();
@@ -274,6 +329,7 @@ scioncam_colour_info(void)
 			method_setImplementation(m, (IMP)w_allocate);
 			any_colour = scion_boot_arg_number("cam_colour_any", 0) > 0;
 			hakios_camera_colour_info = colour_info;
+			hakios_camera_colours_of = colours_of;
 			say("colour: the stream's colour info will be %s, and the pictures carry sRGB/601's attachments from the first "
 			    "session on", any_colour ? "the diagnostic's (cam_colour_any=1)" : "sRGB/601 for every output");
 		}

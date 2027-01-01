@@ -40,6 +40,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "camera_films.h"
 #include "camera_formats.h"
 #include "camera_lenses.h"
 
@@ -71,6 +72,11 @@ static const struct n104_format {
 	/* round 177: sixty a second for films, of the sensors the kernel has it from (camera_sixty.h) */
 	{ 1, "Video-60 (cut profile)", 4224, 3024, 60, false, 0, 0, 0 },
 	{ 3, "Video-60 (cut profile)", 4224, 3024, 60, false, 0, 0, 0 },
+	/* round 179: of ten bits a sample, for films in HDR (camera_films.h) */
+	{ 1, "Video-HDR (cut profile)", 4224, 3024, FILMS_HDR_FPS, false, 0, 0, 0 },
+	{ 2, "Video-HDR (cut profile)", 4032, 3024, FILMS_HDR_FPS, false, 0, 0, 0 },
+	{ 3, "Video-HDR (cut profile)", 4224, 3024, FILMS_HDR_FPS, false, 0, 0, 0 },
+	{ 4, "Video-HDR (cut profile)", 4224, 3024, FILMS_HDR_FPS, false, 0, 0, 0 },
 };
 
 static void
@@ -91,18 +97,17 @@ put_number(CFMutableDictionaryRef d, const char *key, int value)
  * IntermediateTap there the list is empty, its pixel format 0, and cameracaptured aborts: "Unknown pixel format ()"
  * (phone 1, 17 November 23:05, at the shutter-less first configuration). It is offered in BGRA only, at the sensor's
  * size: four bytes a pixel against the scalers' one and a half, so the graph keeps the scalers, which camera_device.c
- * feeds; no frame is made for it.
+ * feeds; no frame is made for it. (`kind': 'BGRA'; of a format of ten bits only what has ten bits is looked at, and the sensor's size alone is more.)
  */
 static void
-add_intermediate_tap(CFMutableDictionaryRef format, int width, int height)
+add_intermediate_tap(CFMutableDictionaryRef format, int width, int height, int kind)
 {
 	CFDictionaryRef outputs = CFDictionaryGetValue(format, CFSTR("SupportedOutputs"));
 	CFMutableDictionaryRef all = outputs != NULL ? CFDictionaryCreateMutableCopy(NULL, 0, outputs) :
 	    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	CFMutableDictionaryRef tap = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
-	int bgra = 0x42475241;  /* 'BGRA' */
-	CFNumberRef pf = CFNumberCreate(NULL, kCFNumberIntType, &bgra);
+	CFNumberRef pf = CFNumberCreate(NULL, kCFNumberIntType, &kind);
 	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)&pf, 1, &kCFTypeArrayCallBacks);
 
 	CFDictionarySetValue(tap, CFSTR("SupportedPixelFormats"), pfs);
@@ -113,6 +118,40 @@ add_intermediate_tap(CFMutableDictionaryRef format, int width, int height)
 	CFRelease(pfs);
 	CFRelease(pf);
 	CFRelease(tap);
+	CFRelease(all);
+}
+
+/* round 179: what the scalers of a format of ten bits give, and nothing else: 'x420' */
+#define KIND_X420       0x78343230
+#define KIND_BGRA       0x42475241
+static void
+only_tenbit(CFMutableDictionaryRef format)
+{
+	CFDictionaryRef outputs = CFDictionaryGetValue(format, CFSTR("SupportedOutputs"));
+	const CFStringRef names[] = { CFSTR("PrimaryScaler"), CFSTR("SecondaryScaler") };
+	const int kind = KIND_X420;
+
+	if (outputs == NULL) {
+		return;
+	}
+	CFMutableDictionaryRef all = CFDictionaryCreateMutableCopy(NULL, 0, outputs);
+	CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &kind);
+	CFArrayRef kinds = CFArrayCreate(NULL, (const void **)&n, 1, &kCFTypeArrayCallBacks);
+
+	for (int i = 0; i < 2; i++) {
+		CFDictionaryRef had = CFDictionaryGetValue(all, names[i]);
+
+		if (had != NULL) {
+			CFMutableDictionaryRef one = CFDictionaryCreateMutableCopy(NULL, 0, had);
+
+			CFDictionarySetValue(one, CFSTR("SupportedPixelFormats"), kinds);
+			CFDictionarySetValue(all, names[i], one);
+			CFRelease(one);
+		}
+	}
+	CFDictionarySetValue(format, CFSTR("SupportedOutputs"), all);
+	CFRelease(kinds);
+	CFRelease(n);
 	CFRelease(all);
 }
 
@@ -175,7 +214,11 @@ scioncam_n104_formats(uint32_t sensor, const char *camera, double fov, scioncam_
 
 	for (size_t i = 0; i < sizeof(n104) / sizeof(n104[0]); i++) {
 		const struct n104_format *e = &n104[i];
+		const bool hdr = e->fps == FILMS_HDR_FPS;
 
+		if (hdr && (hakios_camera_hdr() >> sensor & 1) == 0) {
+			continue;
+		}
 		if (e->sensor != sensor || (e->fps == 60 && !e->sifr && e->height == 3024 && (hakios_camera_sixty() >> sensor & 1) == 0)) {
 			continue;
 		}
@@ -201,7 +244,10 @@ scioncam_n104_formats(uint32_t sensor, const char *camera, double fov, scioncam_
 		if (e->sifr_binning > 0) {
 			put_number(f, "SIFRBinningFactor", e->sifr_binning);
 		}
-		add_intermediate_tap(f, e->width, e->height);
+		if (hdr) {
+			only_tenbit(f);
+		}
+		add_intermediate_tap(f, e->width, e->height, hdr ? KIND_X420 : KIND_BGRA);
 		add_still_tenbit(f);
 		add_still_raw(f, sensor);
 		if (e->fes_width > 0) {

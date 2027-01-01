@@ -117,11 +117,27 @@ scioncam_say_outputs(const char *camera, CFStringRef key, CFDictionaryRef value)
 	hakios_camera_say("outputs: %s: %s: %s", camera, k, c.line[0] != '\0' ? c.line : "none");
 }
 
+/* the format of the graph's pool, where that is one of ten bits (round 179, a film in HDR); else 420f, as it always was */
+static int
+pool_kind(CFDictionaryRef config)
+{
+	CFTypeRef pool = CFDictionaryGetValue(config, CFSTR("BufferPool"));
+	CFDictionaryRef has = pool != NULL && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID() ?
+	    CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)(uintptr_t)pool) : NULL;
+	CFTypeRef kind = has != NULL ? CFDictionaryGetValue(has, kCVPixelBufferPixelFormatTypeKey) : NULL;
+	int n = 0;
+
+	if (kind != NULL && CFGetTypeID(kind) == CFNumberGetTypeID()) {
+		CFNumberGetValue(kind, kCFNumberIntType, &n);
+	}
+	return n == 0x78343230 /* 'x420' */ || n == 0x78663230 /* 'xf20' */ ? n : 0x34323066 /* '420f' */;
+}
+
 CFDictionaryRef
 scioncam_config_read_back(const char *camera, CFStringRef output, CFDictionaryRef config)
 {
 	static int said;
-	int f420 = 0x34323066;  /* '420f' */
+	int f420 = pool_kind(config);
 	char name[48] = "?";
 
 	if (number(config, "PixelFormat") > 0) {        /* phone 1, dylib -19: the graph's is there, and 0 */
@@ -134,8 +150,8 @@ scioncam_config_read_back(const char *camera, CFStringRef output, CFDictionaryRe
 	CFRelease(n);
 	if (said++ < 4) {
 		CFStringGetCString(output, name, sizeof(name), kCFStringEncodingUTF8);
-		hakios_camera_say("outputs: %s: %s's configuration has no PixelFormat (or 0): read back as 420f (its pool's)", camera,
-		    name);
+		hakios_camera_say("outputs: %s: %s's configuration has no PixelFormat (or 0): read back as %s (its pool's)", camera,
+		    name, f420 == 0x34323066 ? "420f" : "ten bits");
 	}
 	return c;
 }

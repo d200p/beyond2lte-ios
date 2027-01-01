@@ -26,6 +26,10 @@
  * which camera27.c registers). Whether a recording is kept nobody has seen yet. b2l_camera_app: 3 as here, 1 without Video,
  * 0 nothing of this.
  *
+ * Films in HDR (round 179, cam_hdr_film): where cameracaptured offers them, of every camera. Apple's own answer for who has never touched "HDR Video"
+ * in Settings is yes; here it is no, until the phone has shown that it can (cam_hdr_film=2: as Apple's). The switch is in Settings, Camera, Record
+ * Video; that page brings CameraUI into Settings long after its start, so there the answers are written when it comes.
+ *
  * Should the app end within 15 s of its start three times in a row, it is given Apple's own answers for the rest of that boot.
  */
 #ifndef B2L_CAMERA_APP_H
@@ -44,6 +48,10 @@
 #define CAMERA_LIVE_NOTICE "org.hakios.camera.live"     /* its LIVE_NOTICE */
 #define CAMERA_SIXTY (1u << 11)         /* nor this: films of sixty frames a second (userspace/camera27/camera_sixty.h) */
 #define CAMERA_SIXTY_NOTICE "org.hakios.camera.sixty"   /* its SIXTY_NOTICE: which of the sensors */
+#define CAMERA_HDR (1u << 12)           /* nor this: films in HDR (userspace/camera27/camera_films.h) */
+#define CAMERA_FILMS_NOTICE "org.hakios.camera.films"   /* its FILMS_NOTICE: which of the sensors ... */
+#define CAMERA_FILMS_UNASKED (1u << 16) /* ... and its FILMS_UNASKED */
+#define CAMERA_SENSORS (CAMERA_WIDE | CAMERA_FRONT | CAMERA_ULTRA | CAMERA_TELE)
 #define CAMERA_APP_TRIES 3u
 #define CAMERA_APP_SECONDS 15
 #define CAMERA_DIGITAL 5.0              /* how much of a lens's picture the app may cut: the middle fifth */
@@ -84,6 +92,8 @@ static const struct camera_app_field {
 	{ "_frontLivePhotoSupported", 'B', CAMERA_LIVE | CAMERA_FRONT, 1 },
 	/* frames a second; which of the cameras, is asked for each (camera_app_sixty()) */
 	{ "_back1080pMaxFPS", 'q', CAMERA_SIXTY | CAMERA_WIDE, 60 },
+	/* the app asks this once for all its cameras */
+	{ "_HDR10BitVideoSupported", 'B', CAMERA_HDR | CAMERA_WIDE, 1 },
 	/* millimetres, in the label under the buttons */
 	{ "_backSuperWideFocalLengthDisplayValue", 'q', CAMERA_WIDE | CAMERA_ULTRA, 13 },
 	{ "_backWideFocalLengthDisplayValue", 'q', CAMERA_WIDE, 26 },
@@ -120,6 +130,20 @@ camera_app_sixty(unsigned sensors, long device)
 	return device == 0 || device == 2 ? (sensors & CAMERA_WIDE) != 0 : device == 5 && (sensors & CAMERA_ULTRA) != 0;
 }
 
+/* Films in HDR: the app knows them of every camera or of none. `state': the notice's. */
+static int
+camera_app_hdr(unsigned lenses, uint64_t state)
+{
+	return (lenses & CAMERA_WIDE) != 0 && (lenses & CAMERA_SENSORS & ~(unsigned)state) == 0;
+}
+
+/* Is the next film to be one? Apple's own answer, but not for who has never chosen (`chosen') unless it is so wanted. */
+static int
+camera_app_hdr_next(int chosen, uint64_t state, int apples)
+{
+	return (chosen || (state & CAMERA_FILMS_UNASKED) != 0) && apples;
+}
+
 /* The mark in the app's own folder: this boot, a space, how many starts have not lived long enough (a digit). */
 static unsigned
 camera_app_tries(const char *text, const char *boot)
@@ -134,20 +158,20 @@ camera_app_tries(const char *text, const char *boot)
 typedef id (*camera_init_fn)(id self, SEL cmd, long host);
 typedef signed char (*camera_mode_fn)(id self, SEL cmd, long mode, long device);
 typedef signed char (*camera_flag_fn)(id self, SEL cmd);
+typedef signed char (*camera_hdr_fn)(id self, SEL cmd, signed char hevc, id capabilities);
 static camera_init_fn camera_init_original;
 static camera_mode_fn camera_mode_original;
 static camera_flag_fn camera_zoom_original;
+static camera_hdr_fn camera_hdr_original;
 static unsigned camera_app_lenses, camera_app_sixties;
+static uint64_t camera_app_films;
 
-static id
-camera_init(id self, SEL cmd, long host)
+/* the answers, in the app's own object; which were written, a bit each */
+static unsigned
+camera_fill(id made)
 {
-	const id made = camera_init_original(self, cmd, host);
 	unsigned written = 0;
 
-	if (made == NULL) {
-		return made;
-	}
 	for (unsigned i = 0; i < CAMERA_APP_FIELDS; i++) {
 		const Ivar v = class_getInstanceVariable(object_getClass(made), camera_app_fields[i].name);
 
@@ -156,6 +180,18 @@ camera_init(id self, SEL cmd, long host)
 			written |= 1u << i;
 		}
 	}
+	return written;
+}
+
+static id
+camera_init(id self, SEL cmd, long host)
+{
+	const id made = camera_init_original(self, cmd, host);
+
+	if (made == NULL) {
+		return made;
+	}
+	const unsigned written = camera_fill(made);
 	char line[128];
 	snprintf(line, sizeof(line), "B2L CAMERA APP: cameras 0x%x, answers written 0x%x of 0x%x\n", camera_app_lenses, written,
 	    (1u << CAMERA_APP_FIELDS) - 1);
@@ -180,6 +216,19 @@ camera_sixty(id self, SEL cmd, long device)
 {
 	(void)self, (void)cmd;
 	return (signed char)camera_app_sixty(camera_app_sixties, device);
+}
+
+/* +[CAMUserPreferences shouldEnableHDR10BitVideoForHEVCEnabled:capabilities:] */
+static signed char
+camera_hdr(id self, SEL cmd, signed char hevc, id capabilities)
+{
+	const CFTypeRef choice = CFPreferencesCopyAppValue(CFSTR("CAMUserPreferenceHDR10BitVideoEnabled"), CFSTR("com.apple.camera"));
+	const int chosen = choice != NULL;
+
+	if (choice != NULL) {
+		CFRelease(choice);
+	}
+	return (signed char)camera_app_hdr_next(chosen, camera_app_films, camera_hdr_original(self, cmd, hevc, capabilities));
 }
 
 struct camera_size {
@@ -251,7 +300,7 @@ camera_app_falls(void)
 }
 
 static void
-camera_app_install(const char *args)
+camera_app_answers(const char *args, int counts)
 {
 	const Class c = objc_lookUpClass("CAMCaptureCapabilities");
 	const long wanted = boot_number(args, "b2l_camera_app", 3);
@@ -277,7 +326,7 @@ camera_app_install(const char *args)
 	    method_getNumberOfArguments(mode) != 4 || method_getNumberOfArguments(zoom) != 2) {
 		return;
 	}
-	if (camera_app_falls()) {
+	if (counts && camera_app_falls()) {
 		console_line("B2L CAMERA APP: ended early three times in this boot: Apple's own answers\n");
 		return;
 	}
@@ -290,6 +339,17 @@ camera_app_install(const char *args)
 		if ((camera_app_sixties & CAMERA_WIDE) != 0) {
 			camera_app_lenses |= CAMERA_SIXTY;
 			method_setImplementation(sixty, (IMP)camera_sixty);
+		}
+	}
+	/* (without a way to say "not unless chosen", films would be in HDR unasked: then they are not offered) */
+	const Class prefs = objc_lookUpClass("CAMUserPreferences");
+	const Method hdr = prefs != Nil ? class_getClassMethod(prefs, sel_registerName("shouldEnableHDR10BitVideoForHEVCEnabled:capabilities:")) : NULL;
+	if (hdr != NULL && method_getNumberOfArguments(hdr) == 4 && boot_number(args, "cam_hdr_film", 1) > 0) {
+		camera_app_films = camera_offered(CAMERA_FILMS_NOTICE);
+		if (camera_app_hdr((unsigned)lenses, camera_app_films)) {
+			camera_app_lenses |= CAMERA_HDR;
+			camera_hdr_original = (camera_hdr_fn)method_getImplementation(hdr);
+			method_setImplementation(hdr, (IMP)camera_hdr);
 		}
 	}
 	/* the originals first: another thread may call a method from the moment it is changed */
@@ -310,6 +370,55 @@ camera_app_install(const char *args)
 	}
 	method_setImplementation(zoom, (IMP)camera_zoom);
 	method_setImplementation(init, (IMP)camera_init);
+}
+
+/* Settings: CameraUI comes with the camera's page. Looked for after every new image, on the main queue and never in dyld's own call (its locks are
+ * held there); what the page has made by then is written too. A page that was quicker than that is right the next time it is opened. */
+static char *camera_late_args;
+static int camera_late;                 /* 1: a look is on its way; 2: it has come */
+
+static void
+camera_look(void *context)
+{
+	const Class c = objc_lookUpClass("CAMCaptureCapabilities");
+
+	(void)context;
+	if (c == Nil) {
+		__atomic_store_n(&camera_late, 0, __ATOMIC_RELEASE);
+		return;
+	}
+	__atomic_store_n(&camera_late, 2, __ATOMIC_RELEASE);
+	camera_app_answers(camera_late_args, 0);
+	if (camera_init_original != NULL && class_getClassMethod(c, sel_registerName("capabilities")) != NULL) {
+		const id made = ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("capabilities"));
+
+		if (made != NULL) {
+			(void)camera_fill(made);
+		}
+	}
+}
+
+static void
+camera_image(const struct mach_header *header, intptr_t slide)
+{
+	int none = 0;
+
+	(void)header, (void)slide;
+	if (__atomic_compare_exchange_n(&camera_late, &none, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, camera_look);
+	}
+}
+
+static void
+camera_app_install(const char *args)
+{
+	if (strcmp(getprogname(), "Preferences") == 0 && objc_lookUpClass("CAMCaptureCapabilities") == Nil) {
+		if ((boot_number(args, "b2l_camera_app", 3) & 1) != 0 && (camera_late_args = strdup(args)) != NULL) {
+			_dyld_register_func_for_add_image(camera_image);
+		}
+		return;
+	}
+	camera_app_answers(args, 1);
 }
 #endif
 #endif

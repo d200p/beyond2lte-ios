@@ -32,6 +32,7 @@ void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1,
 static pthread_mutex_t lenses_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool decided;
 static uint32_t given, trying;          /* a bit a sensor */
+static uint32_t refused;                /* and of what is not to be offered again, though it goes */
 
 /* which kernel this is: another one has its own tries */
 static uint32_t
@@ -165,9 +166,20 @@ void
 hakios_camera_try(uint32_t which, bool begins)
 {
 	pthread_mutex_lock(&lenses_lock);
-	if (which < 32 && begins != ((trying >> which & 1) != 0)) {
+	if (which < 32 && (refused >> which & 1) == 0 && begins != ((trying >> which & 1) != 0)) {
 		trying ^= 1u << which;
 		mark_write(which, begins ? mark_read(which) + 1 : 0);
+	}
+	pthread_mutex_unlock(&lenses_lock);
+}
+
+void
+hakios_camera_refused(uint32_t which)
+{
+	pthread_mutex_lock(&lenses_lock);
+	if (which < 32) {
+		refused |= 1u << which;
+		mark_write(which, MOST);
 	}
 	pthread_mutex_unlock(&lenses_lock);
 }

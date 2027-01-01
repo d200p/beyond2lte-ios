@@ -163,6 +163,7 @@ The step goes after the sensor hub's and before the image is padded.
 | `b2l_camera_focus=0` | the lens motors are left alone |
 | `b2l_camera_iris=` | the wide lens's two apertures: 1 used, and tried 50 s after the start (by itself), 2 without that test, 0 left alone |
 | `cam_hdr=0` | no darker frame for what is white in a photograph |
+| `cam_hdr_film=` | films in HDR: 1 offered, for who turns them on in Settings (by itself), 2 on for who has not chosen, 0 not offered |
 | `cam_look=0` | a photograph without its own black, contrast and sharpness, and with its lights as pale as the curve leaves them, as before round 170 |
 | `cam_super=0` | a photograph's missing colours guessed from its neighbours alone, not from what the other frames saw there, as before round 170 |
 | `cam_stage=0` | a frame's pictures drawn by the thread that reads the next one, as before round 152 |
@@ -827,8 +828,8 @@ them exposed)`. On trial as the lenses are (`b2l-lens-7`). Tests: `test_camera_s
 (2177 Mb/s); neither table is among those `attach-camera-tables.py` takes, which has 4032x3024 at 30, and that would do for 4K30. What stops it is the
 processors: a picture of 1920x1080 is drawn in 6 to 10 ms from a quarter of the pixels, 3840x2160 would be four times that, 25 to 40 ms of 33, with reading 15 MB a
 frame out of memory that is not cached (3 to 4.5 ms for 3.8 MB now) before it. Samsung's image processor (FIMC-IS) does this in hardware; it runs a
-firmware of its own that this port neither loads nor may publish. The video block would take about 43 ms a picture at today's clock (reckoned from
-its 5.2 ns a pixel). A way that could work is the GPU for the drawing and a faster clock for the video block; both are works of their own.
+firmware of its own that this port neither loads nor may publish. The video block would have taken about 43 ms a picture at round 177's clock (reckoned from
+its 5.2 ns a pixel); since round 179 its clock follows a film that is encoded (534 MHz for 4K30, about 22 ms). What is left is the drawing: round 179, below.
 
 **Focus by phase.** The wide sensor sends its focus pixels beside each picture, 2016x378 of them, on the link's second channel; the kernel sets the channel up
 and stores nothing (`vc1_width`, `vc1_height`). To use them: a DMA for that channel with a ring of its own (0.95 MB a frame packed), the
@@ -844,5 +845,47 @@ program ends cameracaptured with this port's Metal (that is why `FigCapturePrelo
 portrait, so nothing is offered. What would change it: both sensors at once (two links and two DMAs are there; the supplies, the clocks and the
 memory's bandwidth for two are not tried).
 
-**HDR films.** They are 10 bits in HLG, HEVC Main10: the port's encoder for the block makes H.264 of 8 bits, and whether iOS's software HEVC
-keeps up with 1920x1080 has never been measured. Not begun, not offered.
+**HDR films** were on this list until round 179: below.
+
+## Round 179: films in HDR
+
+`cam_hdr_film=0` leaves them out; `1`, as it is without the argument, offers them: a film is one only for who has turned on *HDR Video* in Settings, Camera,
+Record Video; `2` is as on an iPhone, where who has never touched that switch films in HDR. 1920x1080 at 30 a second, every lens, HEVC Main 10, HLG,
+BT.2020. Written and tried on the PC; **not seen on a phone**.
+
+- **What iOS is offered** (`camera_films.h`, `camera27.c`, `camera_formats.c`): a stream format of its own, `Video-HDR`, as large as the photographs', whose scalers give
+  'x420' and nothing else. iOS makes an HDR graph when the device's format is of ten bits, and looks then only at outputs that have ten bits; an output with
+  none ends cameracaptured. The formats of the other films are what they were.
+- **The picture** (`camera_isp.c`, `isp_render_hlg()`): the same drawing with ten bits a sample. Up to half of a film's white the light is what eight bits would
+  show; from there on the lights are not pressed together but go on over white. White is at 203 nits (HLG 75%, as BT.2408 has it), the sensor's own at
+  two to three times that (HLG 86 to 88%). On this PC it takes 1.14 times as long as the picture of eight bits.
+- **Colours** (`camera_colour.c`). The source node compares what the stream says of each output with its own idea before it starts. The scalers say BT.2020 with HLG;
+  the photograph's are the node's own question, answered with itself, remembered, and the photographs taken during such a film are made over into
+  that (`still_colours_rows()`), or they would be sRGB under another name.
+- **The encoder** ([video-decoder.md](video-decoder.md)). Without the block's (`b2l_mfc_enc`, `b2l_mfc_enc_hevc`, `b2l_mfc_enc_ten` or `b2l_mfc_10bit` 0) nothing is offered. Should the
+  block's own test of ten bits fail on the phone, that film goes to iOS's software encoder, which may not keep up: the log says so, and then it is `cam_hdr_film=0`.
+- **Does it keep up?** The phone measures: after the first 15 pictures, the next 150 are timed, all of a frame's together. Over 28 ms on average of the 33 a frame lasts, and this
+  kernel does not offer HDR any more, from cameracaptured's next start on. So also after two HDR graphs that never got to a picture (`b2l-lens-8`).
+  Reckoned from the phone's logs for eight bits: 12 to 22 ms for the viewfinder's picture and the film's.
+- **The Camera app and Settings** (`b2l-camera-app.h`) are told by a notice's state, `org.hakios.camera.films`. Settings gets CameraUI with the camera's page, long after its start: it is
+  told then, and if the page was quicker, the switch is there the second time the page is opened.
+
+To read:
+
+    films in HDR: offered, 1920x1080 at 30
+    stream: colour space 4 (3 and 4 are HDR's)
+    colour: a film in HDR: the scalers' pictures have properties 6 (6 BT2020/HLG/BT2020, 5 P3/HLG/709)
+    PrimaryScaler: a film in HDR: ten bits a sample, HLG, BT.2020's colours
+    a film in HDR: its pictures take N ms a frame: the processor keeps up
+    B2L MFC: encoder: HEVC of ten bits: RIGHT: films go to the block
+
+Tests: `test_camera_hdr.py`, `test_camera_films.py`, `test_camera_app.py`.
+
+### 4K: not made, not offered
+
+The block's side is ready: the clock, level 5.0 and room for three copies, tried at 3840x2160 with eight bits on a made-up block (ten bits are refused over
+2048x1152: a picture of 24.9 MB does not fit the block's places of 16). The sensor's side is there too, 4032x3024 at 30, which the photographs
+use. The drawing is not: at the 3.1 to 5 ms a million pixels takes on the eight processors, 3840x2160 is 26 to 41 ms, and the frame is read before
+that (5 to 6 ms at best) and the viewfinder drawn beside it: 33 ms do not hold it. What it would take: a drawing without the cells' interpolation (each pixel of the
+sensor is one of the film there), light and focus measured on a quarter of the frame, two buffers of 24.5 MB for the frames and some 12.4 MB for each picture of
+iOS's pools; then the measure above, behind a boot argument until a phone has passed it. Nothing of this is written.

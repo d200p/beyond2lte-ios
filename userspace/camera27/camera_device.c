@@ -67,6 +67,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "camera_exif.h"        /* what the photographs' files say of how they were taken */
+#include "camera_films.h"       /* films in HDR */
 #include "camera_isp.h"
 #include "camera_lenses.h"
 #include "camera_moon.h"
@@ -323,6 +324,7 @@ supported(const struct prop *p, size_t n)
 #define PF_420V         0x34323076      /* '420v' */
 #define PF_BGRA         0x42475241      /* 'BGRA' */
 #define PF_XF20         0x78663230      /* 'xf20': iOS 27's 10-bit still image pool (camera_tenbit.c) */
+#define PF_X420         0x78343230      /* 'x420': the scalers' of a film in HDR (camera_films.h) */
 
 static CFDictionaryRef
 output_info(int width, int height)
@@ -415,8 +417,10 @@ static void let_go(struct output *out);
 
 bool hakios_camera_steady_asked(void);                  /* camera27.c: the graph that begins is one for a film held steady */
 
-CFDictionaryRef (*hakios_camera_colour_info)(void);     /* VideoOutputsColorInfo the graph has not set (NULL: empty) */
+CFDictionaryRef (*hakios_camera_colour_info)(int space);        /* VideoOutputsColorInfo the graph has not set (NULL: empty); space: s->colour_space */
 CFDictionaryRef hakios_camera_frame_colour;             /* iOS 27: every picture's colour attachments (camera_colour.c) */
+CFDictionaryRef (*hakios_camera_colours_of)(int properties);    /* iOS's attachments for its number of them (the same) */
+volatile int hakios_camera_still_colours = COLOURS_SRGB_601;    /* what a photograph's are to be (the same; camera_films.h) */
 
 #ifdef HAKIOS_CAMERA_N104     /* iOS 27's graph also configures IntermediateTap, and reads every configuration back */
 #define OUTPUTS 4
@@ -552,6 +556,11 @@ struct stream {
 		uint8_t         *dark;  /* and one with less light, taken for the photograph asked for (struct bracket) */
 	} past;
 	int             format_index;
+	int             colour_space;   /* ColorSpace as it was set: 3 and 4 are HDR's */
+	struct isp_hlg  hlg;            /* a film in HDR: its curve and colours (the pictures' thread alone) */
+	struct gate     hdr_gate;       /* and whether the processor keeps up with it (camera_films.h) */
+	bool            hdr_chosen;     /* the format is one for films in HDR */
+	bool            hdr_drawn;      /* a picture of ten bits is among this frame's */
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
 	const struct camera *camera;
@@ -722,7 +731,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 */
 		pthread_mutex_lock(&s->lock);
 		value = s->colour_info != NULL ? CFRetain(s->colour_info) :     /* iOS 27: the node's own (camera_colour.c) */
-		    hakios_camera_colour_info != NULL ? hakios_camera_colour_info() : new_dict();
+		    hakios_camera_colour_info != NULL ? hakios_camera_colour_info(s->hdr_chosen ? s->colour_space : 0) : new_dict();
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(s->supported);
@@ -744,11 +753,15 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "ZoomFactor")) {
 		value = number_f(s->zoom);
 	} else if (key_is(key, "SupportedColorSpaces")) {
-		CFNumberRef srgb = number_i(0);
+		/* (4, where a film in HDR is offered: HLG in BT.2020's colours; without it iOS would want it in P3's) */
+		CFNumberRef space[2] = { number_i(0), number_i(4) };
 
-		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
-		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
+		value = CFArrayCreate(NULL, (const void **)space, hakios_camera_hdr() != 0 ? 2 : 1, &kCFTypeArrayCallBacks);
+		CFRelease(space[0]);
+		CFRelease(space[1]);
+	} else if (key_is(key, "ColorSpace")) {
+		value = number_i(s->hdr_chosen ? s->colour_space : 0);
+	} else if (key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
 		value = number_i(0);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
 	    key_is(key, "DeferAdditionOfAttachments")) {
@@ -846,6 +859,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		s->format_index = (int)i;
 		say("stream: format %lld", (long long)i);
+		s->hdr_chosen = dict_number(CFArrayGetValueAtIndex(s->formats, (CFIndex)i), "VideoMaxFrameRate", 0) == FILMS_HDR_FPS;
+		if (s->hdr_chosen) {
+			hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, true);         /* (until its first picture is given) */
+		}
 		return 0;
 	}
 	if (key_is(key, "ZoomFactor")) {
@@ -970,6 +987,18 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		say_once("stream: a photograph asked for", key, value);
 		return 0;
 	}
+	if (key_is(key, "ColorSpace")) {
+		int64_t space = 0;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt64Type, &space);
+		}
+		if (s->colour_space != (int)space) {
+			say("stream: colour space %lld (3 and 4 are HDR's)", (long long)space);
+		}
+		s->colour_space = (int)space;
+		return 0;
+	}
 	if (key_is(key, "VideoOutputsColorInfo")) {
 		pthread_mutex_lock(&s->lock);
 		if (s->colour_info != NULL) {
@@ -1085,6 +1114,7 @@ struct render_job {
 	const uint8_t *raw;
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
+	const struct isp_hlg *hlg;              /* of a picture of ten bits */
 };
 
 static void
@@ -1203,7 +1233,10 @@ render_piece(void *context, size_t i)
 
 	first &= ~1u;
 	end = i + 1 == j->pieces ? j->height : end & ~1u;
-	if (j->format == PF_BGRA) {
+	if (j->format == PF_X420 || j->format == PF_XF20) {
+		(void)isp_render_hlg(j->isp, j->hlg, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end);
+	} else if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else {
@@ -1388,12 +1421,14 @@ still_zoom(float made_with, float asked)
 struct made {
 	CVPixelBufferRef pb, draw;
 	uint32_t        format, width, height;          /* of what is drawn */
+	bool            still, p3;      /* p3: a film in HDR in P3's colours and not in BT.2020's */
 };
 
 static bool
 picture_begin(struct output *out, struct made *m)
 {
 	CVPixelBufferRef pb = output_buffer(out);
+	const bool still = strcmp(out->name, "StillImage") == 0;
 	uint32_t pf, width, height;
 
 	if (pb == NULL) {
@@ -1405,12 +1440,14 @@ picture_begin(struct output *out, struct made *m)
 	CVPixelBufferRef draw = pb;     /* what is drawn into: pb, or for a 10-bit pool an 8-bit buffer widened after */
 
 #ifdef HAKIOS_CAMERA_N104
-	if (pf == PF_XF20 && width > 0 && height > 0 && (draw = scioncam_tenbit_scratch(pb)) == NULL) {
+	if (still && pf == PF_XF20 && width > 0 && height > 0 && (draw = scioncam_tenbit_scratch(pb)) == NULL) {
 		CVPixelBufferRelease(pb);
 		return false;
 	}
 #endif
-	if (width == 0 || height == 0 || (pf != PF_420F && pf != PF_420V && pf != PF_BGRA && draw == pb)) {
+	const bool ten = !still && (pf == PF_X420 || pf == PF_XF20);    /* a film in HDR's: isp_render_hlg() */
+
+	if (width == 0 || height == 0 || (!ten && pf != PF_420F && pf != PF_420V && pf != PF_BGRA && draw == pb)) {
 		if (out->delivered == 0 && out->said_shape == false) {
 			out->said_shape = true;
 			say("%s: %ux%u %c%c%c%c buffers are not for this ISP", out->name, width, height, pf >> 24, pf >> 16 & 255,
@@ -1423,7 +1460,7 @@ picture_begin(struct output *out, struct made *m)
 	CVPixelBufferLockBaseAddress(draw, 0);
 	out->width = width;
 	out->height = height;
-	*m = (struct made){ pb, draw, draw == pb ? pf : PF_420F, width, height };
+	*m = (struct made){ pb, draw, draw == pb ? pf : PF_420F, width, height, still, false };
 	return true;
 }
 
@@ -1486,14 +1523,56 @@ picture_photograph(const struct made *m, struct isp *isp, uint8_t *const *frame,
 	    (double)isp->wb[2], job.f->focus == HAKIOS_CAMERA_NO_FOCUS ? -1 : (int)(job.f->focus & ~HAKIOS_CAMERA_FOCUS_MOVED), job.f->focus_far, job.f->focus_near);
 }
 
+/* ---- a photograph taken while a film is made in HDR: its colours are to be the graph's (camera_colour.c, camera_films.h) ---- */
+
+struct recolour {
+	const struct made *m;
+	const struct still_colours *to;
+	uint32_t        pieces;
+};
+
+static void
+recolour_piece(void *context, size_t i)
+{
+	const struct recolour *r = context;
+	const struct made *m = r->m;
+	const uint32_t rows = (m->height / r->pieces + 2) & ~1u, first = (uint32_t)i * rows, end = first + rows < m->height ? first + rows : m->height;
+	const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(m->draw, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(m->draw, 1);
+	uint8_t *to = CVPixelBufferGetBaseAddressOfPlane(m->pb, 0), *to_uv = CVPixelBufferGetBaseAddressOfPlane(m->pb, 1);
+	const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(m->draw, 0), us = CVPixelBufferGetBytesPerRowOfPlane(m->draw, 1);
+	const size_t yt = CVPixelBufferGetBytesPerRowOfPlane(m->pb, 0), ut = CVPixelBufferGetBytesPerRowOfPlane(m->pb, 1);
+
+	for (uint32_t row = first; row < end; row += 2) {
+		const uint32_t next = row + 1 < m->height ? row + 1 : row;
+
+		still_colours_rows(r->to, y + row * ys, y + next * ys, uv + row / 2 * us, to + row * yt, to + next * yt, to_uv + row / 2 * ut, m->width, m->draw != m->pb);
+	}
+}
+
+static bool
+picture_recoloured(const struct made *m, int which)
+{
+	static struct still_colours to;                 /* (photographs are made one at a time) */
+	struct recolour r = { m, &to, 12 };
+
+	if (!m->still || !still_colours_other(which) || m->format != PF_420F) {
+		return false;
+	}
+	still_colours_make(&to, which);
+	in_time(r.pieces, &r, recolour_piece);
+	return true;
+}
+
 /* drawn: the buffer is let go of, and says what it is */
 static void
 picture_end(const struct made *m, CFDictionaryRef metadata)
 {
 	CVPixelBufferRef pb = m->pb;
+	const int which = hakios_camera_still_colours;
+	const bool other = picture_recoloured(m, which);
 
 #ifdef HAKIOS_CAMERA_N104
-	if (m->draw != pb) {
+	if (m->draw != pb && !other) {
 		scioncam_tenbit_widen(m->draw, pb);
 	}
 #endif
@@ -1505,6 +1584,13 @@ picture_end(const struct made *m, CFDictionaryRef metadata)
 	    kCVAttachmentMode_ShouldPropagate);
 	if (hakios_camera_frame_colour != NULL) {
 		CVBufferSetAttachments(pb, hakios_camera_frame_colour, kCVAttachmentMode_ShouldPropagate);
+	}
+	if ((other || m->format == PF_X420 || m->format == PF_XF20) && hakios_camera_colours_of != NULL) {
+		CFDictionaryRef colours = hakios_camera_colours_of(other ? which : m->p3 ? COLOURS_P3_HLG_709 : COLOURS_2020_HLG);
+
+		if (colours != NULL) {
+			CVBufferSetAttachments(pb, colours, kCVAttachmentMode_ShouldPropagate);
+		}
 	}
 
 	if (metadata != NULL) {
@@ -1611,7 +1697,17 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		picture_photograph(&m, &made, frame, n, s->past.dark, hakios_camera_at_once);
 	} else {
 		/* (16 pieces: each works out some rows around its own as well, and with 32 of them that was a quarter of the work) */
-		struct render_job job = { isp, f, raw, m.draw, m.format, m.width, m.height, 16 };
+		struct render_job job = { isp, f, raw, m.draw, m.format, m.width, m.height, 16, &s->hlg };
+
+		if (m.format == PF_X420 || m.format == PF_XF20) {
+			m.p3 = s->colour_space == 3;
+			(void)isp_hlg_make(isp, m.p3, m.format == PF_X420, &s->hlg);
+			s->hdr_drawn = true;
+			if (out->delivered == 0) {
+				say("%s: a film in HDR: ten bits a sample, HLG, %s's colours", out->name, m.p3 ? "P3" : "BT.2020");
+			}
+			hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, false);
+		}
 
 		hakios_camera_at_once(job.pieces, &job, render_piece);
 	}
@@ -1747,6 +1843,40 @@ hakios_camera_sixty(void)
 		}
 		say("sixty frames a second: %s%s", is != 0 ? "offered" : off ? "not offered (cam_sixty=0)" : fell ?
 		    "not offered: cameracaptured ended both times it was tried" : "not offered: the kernel has none", (is >> 3 & 1) != 0 ? ", by the ultra-wide too" : "");
+	}
+	const uint32_t answer = is;
+	pthread_mutex_unlock(&lock);
+	return answer;
+}
+
+/* ---- films in HDR (camera_films.h) ---- */
+
+/*
+ * The same kind of answer: every camera there is, or none. On trial, and by measure: a graph in HDR that never gets to a picture, twice, or pictures that
+ * take too long, and this kernel does not offer it any more. Not without the video block's encoder of ten bits: iOS's own would have to do it, and that
+ * is the processor again. cam_hdr_film: 0 never; 1, as here, for who chooses "HDR Video" in Settings; 2 for who has not chosen anything too.
+ */
+uint32_t
+hakios_camera_hdr(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static bool decided;
+	static uint32_t is;
+	static int notice;
+
+	pthread_mutex_lock(&lock);
+	if (!decided) {
+		const long wanted = scion_boot_arg_number("cam_hdr_film", 1);
+		const bool block = scion_boot_arg_number("b2l_mfc_enc", 1) != 0 && scion_boot_arg_number("b2l_mfc_enc_hevc", 1) != 0 &&
+		    scion_boot_arg_number("b2l_mfc_enc_ten", 1) != 0 && scion_boot_arg_number("b2l_mfc_10bit", 1) != 0, fell = hakios_camera_tries(HAKIOS_CAMERA_TRY_HDR) >= HAKIOS_CAMERA_TRIES;
+
+		decided = true;
+		is = wanted > 0 && block && !fell ? 0x1e : 0;
+		if (notify_register_check(FILMS_NOTICE, &notice) == NOTIFY_STATUS_OK) {
+			(void)notify_set_state(notice, is | (is != 0 && wanted == 2 ? FILMS_UNASKED : 0));
+		}
+		say("films in HDR: %s", is != 0 ? "offered, 1920x1080 at 30" : wanted <= 0 ? "not offered (cam_hdr_film=0)" : !block ?
+		    "not offered: the video block is not to encode ten bits" : "not offered: it ended cameracaptured twice, or was too slow");
 	}
 	const uint32_t answer = is;
 	pthread_mutex_unlock(&lock);
@@ -2300,6 +2430,7 @@ pictures_of(void *context)
 	const uint64_t from = camera_now_us();
 
 	w->photographs = false;
+	s->hdr_drawn = false;
 	pthread_mutex_lock(&s->lock);
 	for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 		struct output *out = &s->out[i];
@@ -2358,6 +2489,17 @@ pictures_of(void *context)
 		hakios_camera_lens_try(s->camera->sensor, false);
 	}
 	w->us = camera_now_us() - from;
+
+	uint32_t mean = 0;
+	const int passed = s->hdr_drawn ? gate_passed(&s->hdr_gate, w->us, &mean) : 0;
+
+	if (passed != 0) {
+		say("a film in HDR: its pictures take %.1f ms a frame: %s", (double)mean / 1000, passed == 1 ? "the processor keeps up" :
+		    "TOO LONG; it is not offered any more by this kernel (from the next start on)");
+		if (passed == 2) {
+			hakios_camera_refused(HAKIOS_CAMERA_TRY_HDR);
+		}
+	}
 }
 
 /*

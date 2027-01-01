@@ -61,7 +61,7 @@ void hakios_camera_say(const char *format, ...) { va_list a; size_t l = strlen(s
 #include "lenses.h"
 
 /* another cameracaptured: nothing of the one before but the files */
-static void again(void) { decided = false; given = trying = 0; later = NULL; said[0] = 0; assert(!handles && !lenses_lock); }
+static void again(void) { decided = false; given = trying = refused = 0; later = NULL; said[0] = 0; assert(!handles && !lenses_lock); }
 static unsigned count(void) { unsigned n = 0; for (int i = 0; i < 8; i++) n += files[i].there; return n; }
 static bool both(void) { return hakios_camera_lens(3) && hakios_camera_lens(4); }
 static bool none(void) { return !hakios_camera_lens(3) && !hakios_camera_lens(4); }
@@ -91,6 +91,11 @@ int main(void) {
  /* Live Photos are counted the same way, and take no lens with them */
  for (unsigned i = 0; i < 3; i++) { again(); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_LIVE) == i); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, true); assert(hakios_camera_lens(3)); later(NULL); }
  hakios_camera_try(HAKIOS_CAMERA_TRY_LIVE, false); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_LIVE) == 0); hakios_camera_try(40, true); assert(hakios_camera_tries(40) == 0);
+ /* what goes but is too slow: kept from the next start on, whatever ends well meanwhile, and no lens with it; another kernel tries anew */
+ again(); hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, true); hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, false); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_HDR) == 0);
+ hakios_camera_refused(HAKIOS_CAMERA_TRY_HDR); hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, false); hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, true); hakios_camera_try(HAKIOS_CAMERA_TRY_HDR, false); hakios_camera_refused(40);
+ assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_HDR) == HAKIOS_CAMERA_TRIES); again(); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_HDR) == HAKIOS_CAMERA_TRIES && hakios_camera_lens(3));
+ { const char *was = kernel_is_called; kernel_is_called = "another kernel"; again(); assert(hakios_camera_tries(HAKIOS_CAMERA_TRY_HDR) == 0); kernel_is_called = was; }
  puts("the lenses: offered as the kernel says, taken away after two tries that never ended, only what was tried, only for that kernel");
  return 0;
 }

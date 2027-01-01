@@ -54,6 +54,10 @@ int main(void) {
 		assert(camera_app_sixty(CAMERA_WIDE | CAMERA_ULTRA, d) == (d == 0 || d == 2 || d == 5));
 		assert(camera_app_sixty(CAMERA_WIDE, d) == (d == 0 || d == 2) && !camera_app_sixty(0, d) && !camera_app_sixty(CAMERA_TELE | CAMERA_FRONT, d));
 	}
+	/* films in HDR: of every camera there is, and never for who has not chosen them unless that is asked for */
+	assert(!told("_HDR10BitVideoSupported", all | CAMERA_SIXTY) && told("_HDR10BitVideoSupported", all | CAMERA_HDR) && at.b == 1 && at.bytes[1] == 0xa5);
+	assert(camera_app_hdr(all, 0x1e) && camera_app_hdr(6, 0x1e | CAMERA_FILMS_UNASKED) && !camera_app_hdr(all, 0xe) && !camera_app_hdr(all, 0) && !camera_app_hdr(CAMERA_FRONT, 0x1e) && !camera_app_hdr(0, 0));
+	assert(!camera_app_hdr_next(0, 0x1e, 1) && camera_app_hdr_next(1, 0x1e, 1) && !camera_app_hdr_next(1, 0x1e, 0) && camera_app_hdr_next(0, 0x1e | CAMERA_FILMS_UNASKED, 1) && !camera_app_hdr_next(0, 0x1e | CAMERA_FILMS_UNASKED, 0));
 	/* the lenses say the same thing twice: what the buttons show is what the switch-over is */
 	assert(field("_telephotoDisplayZoomFactor")->value == field("__backDualCameraSwitchOverZoomFactor")->value);
 	assert(field("__backWideDualCameraSwitchOverZoomFactor")->value * field("_superWideDisplayZoomFactor")->value == 1);
@@ -79,6 +83,9 @@ header = (ROOT / 'userspace/b2l-camera-app.h').read_text(encoding='utf-8')
 for ours in ('ULTRA', 'TELE'):
     n = re.search(rf'#define HAKIOS_CAMERA_SENSOR_{ours} (\d+)u', sensors)
     assert n and re.search(rf'#define CAMERA_{ours}\s+\(1u << {n.group(1)}\)', header), f'CAMERA_{ours} is not its sensor'
+films = (ROOT / 'userspace/camera27/camera_films.h').read_text(encoding='utf-8')
+assert '#define FILMS_NOTICE    "org.hakios.camera.films"' in films and '#define CAMERA_FILMS_NOTICE "org.hakios.camera.films"' in header
+assert '#define FILMS_UNASKED   (1u << 16)' in films and '#define CAMERA_FILMS_UNASKED (1u << 16)' in header
 with tempfile.TemporaryDirectory() as tmp:
     source, exe = Path(tmp) / 'test_camera_app.c', Path(tmp) / 'test_camera_app'
     source.write_text(C.replace('@ROOT@', ROOT.as_posix()), encoding='utf-8')
