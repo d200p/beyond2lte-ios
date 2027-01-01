@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Round 178: a SpringBoard that fell over as soon as it had started starts again without what is ours (userspace/b2l-safe-start.h), and
+"""Round 178: a SpringBoard that fell over as soon as it had started starts again without the island's place, and one that fell twice without all that is ours (userspace/b2l-safe-start.h), and
 the kernel's count of the starts (bsd/dev/b2l_home_screen.c, sysctl_home_start). Both as they are, one asking the other; broken variants."""
 from pathlib import Path
 import subprocess, tempfile
@@ -15,7 +15,8 @@ assert "SYSCTL_PROC(_kern, OID_AUTO, b2l_home_start, CTLTYPE_INT | CTLFLAG_RW | 
 
 # before anything of ours, and nothing after it
 start = LIBRARY[LIBRARY.index("\nb2l_kbd_start(void)\n"):]
-assert start.index("if (safe_start(args)) {\n\t\t\treturn;\n\t\t}\n") < start.index("gamut_install()") < start.index("rate_install(args)") < start.index("raise_install()")
+assert start.index("const int without = safe_start(args);\n\n\t\tif (without > 1) {\n\t\t\treturn;\n\t\t}\n") < start.index("gamut_install()") < start.index("rate_install(args)") < start.index("raise_install()")
+assert start.count("island_install(args)") == 1 and "if (without == 0) {\n\t\t\tisland_install(args);\n\t\t}\n" in start
 # while a library is loaded Foundation is not ready: no preference is touched there (boot 194)
 assert "CFPreferences" not in start
 
@@ -73,11 +74,12 @@ int main(void)
 	later(NULL);
 	NEED(kernel(0, false) == 0);
 	NEED(!safe_start("") && laters == 2 && lines == 0);
-	/* that one falls: the next does without, and says so; that falls too: still without */
-	NEED(safe_start("") && laters == 3 && lines == 1 && strstr(said, "fell 1 times"));
-	NEED(safe_start("") && lines == 2 && strstr(said, "fell 2 times"));
+	/* that one falls: the next does without the island's place, and says so; that falls too: without all of it, and so on */
+	NEED(safe_start("") == 1 && laters == 3 && lines == 1 && strstr(said, "fell 1 times") && strstr(said, "the island's place\n"));
+	NEED(safe_start("") == 2 && lines == 2 && strstr(said, "fell 2 times") && strstr(said, "what is ours\n"));
+	NEED(safe_start("") == 2 && lines == 3);
 	later(NULL);                                    /* it stands: the next has ours again */
-	NEED(!safe_start("") && lines == 2);
+	NEED(!safe_start("") && lines == 3);
 	/* asked not to look: nothing is counted */
 	const int is = kernel(0, false);
 	NEED(!safe_start("b2l_sb_safe=0") && kernel(0, false) == is);
@@ -109,7 +111,7 @@ assert good, text
 BROKEN = [
     (0, "before <= 0", "before < 0"), (0, "before <= 0", "before <= 1"), (0, "int before = 0, starts = 1;", "int before = 0, starts = 0;"),
     (0, "int well = 0;", "int well = 1;"), (0, 'strcmp(getprogname(), "SpringBoard") != 0 || ', ""), (0, 'boot_number(args, "b2l_sb_safe", 1) == 0 ||\n', ""),
-    (0, "\tdispatch_after_f(", "\tif (0) dispatch_after_f("), (0, "\tconsole_line(line);\n", ""),
+    (0, "\tdispatch_after_f(", "\tif (0) dispatch_after_f("), (0, "\tconsole_line(line);\n", ""), (0, "return before == 1 ? 1 : 2;", "return 1;"), (0, "return before == 1 ? 1 : 2;", "return 2;"),
     (1, "\tif (!from_springboard()) {\n\t\treturn EPERM;\n\t}\n", ""), (1, "starts != 0 && starts != 1", "starts < 0"), (1, "before < 1000 ?", "true ?"),
     (1, "starts == 0 ? 0 : before < 1000", "before < 1000"),
 ]

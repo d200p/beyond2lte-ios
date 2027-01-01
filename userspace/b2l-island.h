@@ -121,6 +121,7 @@ static island_provided_fn island_provided_original;
 static island_avoid_fn island_avoid_original;
 static island_region_fn island_region_original;
 static struct island_iphone island_iphone;      /* as iOS says it for the model this phone is to it */
+static ptrdiff_t island_finished;               /* in SBSAPreferences: that nothing of them changes any more (island_preferences()) */
 
 #define ISLAND_ASK(t, object, name) ((t)class_getMethodImplementation(object_getClass(object), sel_registerName(name)))
 #define ISLAND_GET(type, object, name) (ISLAND_ASK(type (*)(id, SEL), object, name)(object, sel_registerName(name)))
@@ -182,6 +183,15 @@ island_sensor(id self, SEL cmd)
 	return size;
 }
 
+/* A middle that puts both edges of something so long on the display's pixels, three a point, as iOS has done with its own places by now. */
+static double
+island_on_pixels(double middle, double length)
+{
+	const double edge = (middle - length / 2) * 3;
+
+	return (double)(long)(edge < 0 ? edge - 0.5 : edge + 0.5) / 3 + length / 2;
+}
+
 /* A description with another middle. As the caller of a "copy": to be released. */
 static id
 island_moved(id description, struct island_point middle)
@@ -225,7 +235,7 @@ island_preferences(id preferences, const struct island_set *s)
 	const id dot = ISLAND_GET(id, preferences, "indicatorContainerViewDescription");
 	const CFIndex n = shapes != NULL ? CFArrayGetCount(shapes) : 0;
 	struct island_box was[ISLAND_SHAPES], is[ISLAND_SHAPES];
-	id moved_dot = NULL, made;
+	id moved_dot = NULL, plain, made = NULL;
 	CFMutableArrayRef moved;
 
 	if (n <= 0 || n > ISLAND_SHAPES) {
@@ -245,7 +255,8 @@ island_preferences(id preferences, const struct island_set *s)
 		return NULL;
 	}
 	for (CFIndex k = 0; k < n; k++) {
-		const id one = island_moved((id)CFArrayGetValueAtIndex(shapes, k), (struct island_point){ is[k].x, is[k].y });
+		const id one = island_moved((id)CFArrayGetValueAtIndex(shapes, k), (struct island_point){ island_on_pixels(is[k].x, is[k].width),
+		    island_on_pixels(is[k].y, is[k].height) });
 
 		if (one != NULL) {
 			CFArrayAppendValue(moved, one);
@@ -257,15 +268,30 @@ island_preferences(id preferences, const struct island_set *s)
 		return NULL;
 	}
 	if (dot != NULL) {
-		moved_dot = island_moved(dot, (struct island_point){ s->dot / 10.0, s->y / 10.0 });
+		const struct island_rect bounds = ISLAND_GET(struct island_rect, dot, "bounds");
+
+		moved_dot = island_moved(dot, (struct island_point){ island_on_pixels(s->dot / 10.0, bounds.width), island_on_pixels(s->y / 10.0, bounds.height) });
 	}
-	made = ISLAND_ASK(id (*)(id, SEL, island_change), preferences, "copyWithBlock:")(preferences, sel_registerName("copyWithBlock:"), ^(id mutator) {
-		ISLAND_ASK(void (*)(id, SEL, id), mutator, "setContainerViewDescriptions:")(mutator, sel_registerName("setContainerViewDescriptions:"), (id)moved);
-		if (moved_dot != NULL) {
-			ISLAND_ASK(void (*)(id, SEL, id), mutator, "setIndicatorContainerViewDescription:")(mutator,
-			    sel_registerName("setIndicatorContainerViewDescription:"), moved_dot);
-		}
-	});
+	/*
+	 * Round 180: what comes here is finished, and iOS ends the program that copies finished preferences with a change (boot 198:
+	 * "Attempting to copy/mutate finalized preferences", SpringBoard fell at its first island). A plain copy of them is not finished:
+	 * that one may be changed, and is then finished as they were, as iOS applies no others.
+	 */
+	plain = ISLAND_GET(id, preferences, "copy");
+	if (plain != NULL) {
+		made = ISLAND_ASK(id (*)(id, SEL, island_change), plain, "copyWithBlock:")(plain, sel_registerName("copyWithBlock:"), ^(id mutator) {
+			ISLAND_ASK(void (*)(id, SEL, id), mutator, "setContainerViewDescriptions:")(mutator, sel_registerName("setContainerViewDescriptions:"),
+			    (id)moved);
+			if (moved_dot != NULL) {
+				ISLAND_ASK(void (*)(id, SEL, id), mutator, "setIndicatorContainerViewDescription:")(mutator,
+				    sel_registerName("setIndicatorContainerViewDescription:"), moved_dot);
+			}
+		});
+		CFRelease((CFTypeRef)plain);
+	}
+	if (made != NULL) {
+		*((bool *)(void *)made + island_finished) = *((const bool *)(const void *)preferences + island_finished);
+	}
 	CFRelease(moved);
 	if (moved_dot != NULL) {
 		CFRelease((CFTypeRef)moved_dot);
@@ -393,6 +419,7 @@ island_install(const char *args)
 		{ "SBSAPreferences", "containerViewDescriptions", "@16@0:8" },
 		{ "SBSAPreferences", "indicatorContainerViewDescription", "@16@0:8" },
 		{ "SBSAPreferences", "copyWithBlock:", "@24@0:8@?16" },
+		{ "SBSAPreferences", "copy", "@16@0:8" },
 		{ "SBSAPreferencesMutator", "setContainerViewDescriptions:", "v24@0:8@16" },
 		{ "SBSAPreferencesMutator", "setIndicatorContainerViewDescription:", "v24@0:8@16" },
 		{ "SBSAViewDescription", "copyWithBlock:", "@24@0:8@?16" },
@@ -429,6 +456,13 @@ island_install(const char *args)
 			found[k] = m;
 		}
 	}
+	const Ivar finished = class_getInstanceVariable(objc_lookUpClass("SBSAPreferences"), "_finalizedForApplication");
+
+	if (finished == NULL || ivar_getTypeEncoding(finished) == NULL || strcmp(ivar_getTypeEncoding(finished), "B") != 0 || ivar_getOffset(finished) <= 0) {
+		console_line("B2L SB ISLAND: SBSAPreferences do not say as known that they are finished: the island stays in the middle\n");
+		return;
+	}
+	island_finished = ivar_getOffset(finished);
 	for (unsigned k = 0; k < sizeof(hooks) / sizeof(hooks[0]); k++) {
 		*(IMP *)hooks[k].original = method_getImplementation(found[k]);
 	}

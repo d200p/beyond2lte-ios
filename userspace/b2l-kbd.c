@@ -765,7 +765,9 @@ b2l_kbd_start(void)
 	size_t size = sizeof(args) - 1;
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
 #endif
-		if (safe_start(args)) {
+		const int without = safe_start(args);
+
+		if (without > 1) {
 			return;
 		}
 		if (boot_number(args, "b2l_gamut", 1) != 0) {
@@ -779,7 +781,9 @@ b2l_kbd_start(void)
 		picture_install(args);
 		camera_app_install(args);
 		taps_install(args);
-		island_install(args);
+		if (without == 0) {
+			island_install(args);
+		}
 		aon_install(args);
 		lpm_install();
 		weak_install(args);

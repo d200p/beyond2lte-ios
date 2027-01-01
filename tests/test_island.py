@@ -4,7 +4,7 @@
 runtime, SpringBoard and status bar). A small island holds the hole in its right end and grows to the left, a second one stands at
 its left, an open one lies below the hole; between small and open nothing jumps; the icons go left by as much as it takes and come
 back; what stands at the island's right end leaves the hole free; iOS's own objects are never written to and every copy is given
-back. Nothing is changed outside SpringBoard, with b2l_island=0, or where a method is not as known. Then the file broken in each way
+back. iOS's preferences come finished: copied with a change they end the program, and unfinished ones are not applied (boot 198). Nothing is changed outside SpringBoard, with b2l_island=0, or where a method is not as known. Then the file broken in each way
 that matters."""
 import pathlib, re, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -20,8 +20,10 @@ SRC = r"""
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #define NEED(x) do { if (!(x)) { printf("%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define NEAR(a, b) ((a) - (b) < 0.02 && (b) - (a) < 0.02)
+#define ABOUT(a, b) ((a) - (b) < 0.34 && (b) - (a) < 0.34)      /* places are put on the pixels, a third of a point apart */
 #ifndef __APPLE__
 void *_NSConcreteStackBlock[32]; void *_NSConcreteGlobalBlock[32];
 void _Block_object_assign(void *d, const void *s, const int f) { (void)f; *(const void **)d = s; } void _Block_object_dispose(const void *o, const int f) { (void)o; (void)f; }
@@ -30,7 +32,7 @@ typedef const char *SEL; typedef void (*IMP)(void);
 struct meth { const char *name, *types; IMP imp; }; typedef struct meth *Method;
 typedef struct cls { struct obj *isa_; const char *name; struct cls *up; struct meth m[16]; int n; } *Class;
 struct insets { double top, left, bottom, right; };
-typedef struct obj { Class isa; int kept; double v[4], c[2], alpha; struct obj *one, *two; int n, flag, laid, dirty; struct obj *item[8]; const char *text; } *id;
+typedef struct obj { Class isa; int kept; double v[4], c[2], alpha; struct obj *one, *two; int n, flag, laid, dirty; bool low, finished; struct obj *item[8]; const char *text; } *id;
 #define Nil ((Class)0)
 typedef const void *CFTypeRef; typedef const struct obj *CFArrayRef; typedef struct obj *CFMutableArrayRef; typedef long CFIndex; typedef unsigned long CFTypeID;
 static const char *prog = "SpringBoard"; static const char *test_progname(void) { return prog; }
@@ -50,6 +52,9 @@ static Method class_getInstanceMethod(Class c, SEL s) { for (; c; c = c->up) for
 static IMP class_getMethodImplementation(Class c, SEL s) { Method m = c ? class_getInstanceMethod(c, s) : 0; if (!m) printf("%s has no %s\n", c ? c->name : "?", s); NEED(m); return m->imp; }
 static const char *method_getTypeEncoding(Method m) { return m->types; } static IMP method_getImplementation(Method m) { return m->imp; }
 static void method_setImplementation(Method m, IMP i) { m->imp = i; }
+typedef const struct ivar { const char *name, *type; long at; } *Ivar; static struct ivar finished_ivar; static bool no_ivar;
+static Ivar class_getInstanceVariable(Class c, const char *n) { NEED(c && !strcmp(c->name, "SBSAPreferences") && !strcmp(n, "_finalizedForApplication")); return no_ivar ? 0 : &finished_ivar; }
+static const char *ivar_getTypeEncoding(Ivar v) { return v->type; } static long ivar_getOffset(Ivar v) { return v->at; }
 static struct obj heap[4000]; static int objects; static id thing(Class c) { NEED(objects < 4000); id o = &heap[objects++]; memset(o, 0, sizeof(*o)); o->isa = c; o->kept = 1; o->alpha = 1; return o; }
 /* CoreFoundation, as far as it is asked */
 static int kCFTypeArrayCallBacks; static Class array_class, string_class;
@@ -57,6 +62,7 @@ static CFIndex CFArrayGetCount(CFArrayRef a) { return a->n; } static const void 
 static CFMutableArrayRef CFArrayCreateMutable(void *w, CFIndex n, void *c) { NEED(!w && c == &kCFTypeArrayCallBacks && n <= 8); return thing(array_class); }
 static void CFRelease(CFTypeRef o) { id t = (id)o; NEED(t->kept > 0); if (--t->kept == 0) { for (int i = 0; i < t->n; i++) CFRelease(t->item[i]); if (t->one) CFRelease(t->one); if (t->two) CFRelease(t->two); } }
 static id retain(id o) { if (o) o->kept++; return o; }
+#define CFRetainForTest(o) ((void)retain(o))
 static void CFArrayAppendValue(CFMutableArrayRef a, const void *o) { NEED(a->n < 8); a->item[a->n++] = retain((id)o); }
 static CFTypeID CFGetTypeID(CFTypeRef o) { return ((id)o)->isa == string_class ? 7 : 1; } static CFTypeID CFStringGetTypeID(void) { return 7; }
 static bool CFEqual(CFTypeRef a, CFTypeRef b) { return !strcmp(((id)a)->text, ((id)b)->text); }
@@ -73,12 +79,13 @@ static struct island_point d_center(id s, SEL c) { (void)c; return (struct islan
 static struct island_rect d_bounds(id s, SEL c) { (void)c; return (struct island_rect){ s->v[0], s->v[1], s->v[2], s->v[3] }; }
 static id copy_of(id s, const char *mutator, island_change change) { id o = thing(s->isa); int at = o->kept; *o = *s; o->kept = at; for (int i = 0; i < o->n; i++) retain(o->item[i]); retain(o->one); retain(o->two);
 	id m = thing(objc_lookUpClass(mutator)); m->one = o; change(m); m->one = 0; m->kept = 0; return o; }
-static id d_copy(id s, SEL c, island_change b) { (void)c; return copy_of(s, "SBSAContainerViewDescriptionMutator", b); } static id p_copy(id s, SEL c, island_change b) { (void)c; return copy_of(s, "SBSAPreferencesMutator", b); }
+static id d_copy(id s, SEL c, island_change b) { (void)c; return copy_of(s, "SBSAContainerViewDescriptionMutator", b); } static id p_copy(id s, SEL c, island_change b) { (void)c; NEED(!s->finished /* "Attempting to copy/mutate finalized preferences." */); return copy_of(s, "SBSAPreferencesMutator", b); }
 static void dm_center(id s, SEL c, struct island_point p) { (void)c; s->one->c[0] = p.x; s->one->c[1] = p.y; }
+static id p_plain(id s, SEL c) { (void)c; id o = copy_of(s, "SBSAPreferencesMutator", ^(id m) { (void)m; }); o->finished = false; return o; }
 static id p_shapes(id s, SEL c) { (void)c; return s->one; } static id p_dot(id s, SEL c) { (void)c; return s->two; }
 static void pm_shapes(id s, SEL c, id a) { (void)c; retain(a); CFRelease(s->one->one); s->one->one = a; } static void pm_dot(id s, SEL c, id a) { (void)c; retain(a); if (s->one->two) CFRelease(s->one->two); s->one->two = a; }
 static struct { double x, y, w, h; } got[8]; static int got_n, updates; static double dot_x, dot_y; static id got_preferences;
-static void v_update(id s, SEL c, id p, id controllers, id context) { NEED(!strncmp(c, "_handleContainer", 16) && controllers == s && context == s); updates++; got_preferences = p; got_n = 0; if (!p) return;
+static void v_update(id s, SEL c, id p, id controllers, id context) { NEED(!strncmp(c, "_handleContainer", 16) && controllers == s && context == s); updates++; got_preferences = p; got_n = 0; if (!p) return; NEED(p->finished /* "Preferences must be finalized before being applied" */);
 	for (int i = 0; i < p->one->n; i++) { id d = p->one->item[i]; NEED(d->kept > 0); got[i].x = d->c[0]; got[i].y = d->c[1]; got[i].w = d->v[2]; got[i].h = d->v[3]; got_n++; } if (p->two) { dot_x = p->two->c[0]; dot_y = p->two->c[1]; } }
 static id e_trailing(id s, SEL c) { (void)c; return s->one; } static struct island_rect laid_at; static int laid; static void e_layout(id s, SEL c, id v, id t, struct island_rect f, bool a) { (void)s; (void)c; (void)v; (void)t; NEED(a); laid_at = f; laid++; }
 /* the status bar: one its region; the region: one its view, c its offset, flag offsetable */
@@ -98,7 +105,7 @@ static void world(void)
 	Class o = cls("NSObject", 0); array_class = cls("array", o); string_class = cls("string", o);
 	Class m = cls("SBUISystemApertureLayoutMetrics", o), mm = cls("class SBUISystemApertureLayoutMetrics", o); ADD(m, "sensorRegionSize", "{CGSize=dd}16@0:8", m_sensor); ADD(m, "minimumScreenEdgeInsets", "{NSDirectionalEdgeInsets=dddd}16@0:8", m_insets); ADD(mm, "sharedInstanceForEmbeddedDisplay", "@16@0:8", m_shared); metrics = thing(m);
 	Class v = cls("SBSystemApertureViewController", o); ADD(v, "_handleContainerAndElementUpdatesFromPreferences:orderedElementViewControllers:context:", "v40@0:8@16@24@32", v_update); controller = thing(v);
-	Class p = cls("SBSAPreferences", o); ADD(p, "containerViewDescriptions", "@16@0:8", p_shapes); ADD(p, "indicatorContainerViewDescription", "@16@0:8", p_dot); ADD(p, "copyWithBlock:", "@24@0:8@?16", p_copy);
+	Class p = cls("SBSAPreferences", o); ADD(p, "containerViewDescriptions", "@16@0:8", p_shapes); ADD(p, "indicatorContainerViewDescription", "@16@0:8", p_dot); ADD(p, "copyWithBlock:", "@24@0:8@?16", p_copy); ADD(p, "copy", "@16@0:8", p_plain); finished_ivar = (struct ivar){ "_finalizedForApplication", "B", offsetof(struct obj, finished) }; no_ivar = false;
 	Class pm = cls("SBSAPreferencesMutator", o); ADD(pm, "setContainerViewDescriptions:", "v24@0:8@16", pm_shapes); ADD(pm, "setIndicatorContainerViewDescription:", "v24@0:8@16", pm_dot);
 	Class d = cls("SBSAViewDescription", o); ADD(d, "copyWithBlock:", "@24@0:8@?16", d_copy); ADD(d, "center", "{CGPoint=dd}16@0:8", d_center); ADD(d, "bounds", PLACE "16@0:8", d_bounds); cls("SBSAContainerViewDescription", d);
 	Class dm = cls("SBSAViewDescriptionMutator", o); ADD(dm, "setCenter:", "v32@0:8{CGPoint=dd}16", dm_center); cls("SBSAContainerViewDescriptionMutator", dm);
@@ -111,7 +118,7 @@ static void world(void)
 }
 static bool untouched(void) { for (int i = 0; i < 5; i++) if (hooked[i]->imp != before[i].imp) return false; return true; }
 static id shape(double x, double y, double w, double h) { id d = thing(objc_lookUpClass("SBSAContainerViewDescription")); d->c[0] = x; d->c[1] = y; d->v[2] = w; d->v[3] = h; return d; }
-static id preferences(int n, const double (*s)[4], bool dot) { id p = thing(objc_lookUpClass("SBSAPreferences")); p->one = thing(array_class); for (int i = 0; i < n; i++) p->one->item[p->one->n++] = shape(s[i][0], s[i][1], s[i][2], s[i][3]); if (dot) p->two = shape(196.5, 32.33, 6, 6); return p; }
+static id preferences(int n, const double (*s)[4], bool dot) { id p = thing(objc_lookUpClass("SBSAPreferences")); p->finished = true; p->one = thing(array_class); for (int i = 0; i < n; i++) p->one->item[p->one->n++] = shape(s[i][0], s[i][1], s[i][2], s[i][3]); if (dot) p->two = shape(196.5, 32.33, 6, 6); return p; }
 static void update(id p) { CALL(void (*)(id, SEL, id, id, id), controller, "_handleContainerAndElementUpdatesFromPreferences:orderedElementViewControllers:context:")(controller, sel_registerName("_handleContainerAndElementUpdatesFromPreferences:orderedElementViewControllers:context:"), p, controller, controller); }
 static void avoid(double x, double y, double w, double h, id st, unsigned long o) { CALL(void (*)(id, SEL, struct island_rect, id, unsigned long), bar, "setAvoidanceFrame:animationSettings:options:")(bar, sel_registerName("setAvoidanceFrame:animationSettings:options:"), (struct island_rect){ x, y, w, h }, st, o); }
 static id new_region(const char *n) { id r = thing(objc_lookUpClass("STUIStatusBarRegion")); return CALL(id (*)(id, SEL, id), r, "initWithIdentifier:")(r, sel_registerName("initWithIdentifier:"), text(n)); }
@@ -131,21 +138,25 @@ int main(void)
 	static const char *const other[] = { "SBUISystemApertureLayoutMetrics", "SBSystemApertureViewController", "SAUIElementView", "STUIStatusBarRegion", "STUIStatusBar", "SBSAPreferences", "SBSAPreferencesMutator", "SBSAViewDescription", "SBSAViewDescriptionMutator" };
 	for (unsigned i = 0; i < 9; i++) { world(); Class c = objc_lookUpClass(other[i]); for (int j = 0; j < c->n; j++) { const char *t = c->m[j].types; c->m[j].types = "v16@0:8"; island_install(""); NEED(untouched() && lines == j + 1 && strstr(said, other[i]) && strstr(said, "not as known")); c->m[j].types = t; }
 		world(); c = objc_lookUpClass(other[i]); c->name = "gone"; island_install(""); NEED(untouched() && lines == 1); }
+	world(); no_ivar = true; island_install(""); NEED(untouched() && lines == 1 && strstr(said, "finished")); world(); finished_ivar.type = "i"; island_install(""); NEED(untouched() && lines == 1); world(); finished_ivar.at = 0; island_install(""); NEED(untouched() && lines == 1);
 	world(); island_install(""); NEED(!untouched() && lines == 1 && strstr(said, "around the camera's hole"));
+	/* on the display's pixels, both edges, wherever the hole is said to be */
+	for (double w = 40; w < 300; w += 1 / 3.) for (double m = 20; m < 360; m += 7.13) { const double a = (island_on_pixels(m, w) - w / 2) * 3, by = island_on_pixels(m, w) - m; NEED(NEAR(a, (double)(long)(a < 0 ? a - 0.5 : a + 0.5)) && by < 0.17 && by > -0.17); }
+	NEED(NEAR((island_on_pixels(-10.3, 5) - 2.5) * 3, -38));
 	/* how wide the part without glass is */
 	struct island_size z = CALL(island_size_fn, metrics, "sensorRegionSize")(metrics, "sensorRegionSize"); NEED(NEAR(z.width, usual[4] / 10.) && NEAR(z.height, SH));
 	/* one small island: the hole in its right end, whatever its width; iOS's own objects as they were */
-	for (double w = 62; w < 260; w += 7) { id p = PREFS(1, true, { 196.5, TOP + SH / 2, w, SH }); update(p); NEED(got_preferences != p && got_n == 1 && holds(got[0].x, got[0].y, w, SH) && NEAR(got[0].x + w / 2, usual[1] / 10. + SH / 2) && NEAR(got[0].y, usual[2] / 10.) && got[0].w == w && got[0].h == SH);
-		NEED(NEAR(dot_x, usual[6] / 10.) && NEAR(dot_y, usual[2] / 10.) && p->one->item[0]->c[0] == 196.5 && p->two->c[0] == 196.5 && p->kept == 1 && p->one->kept == 1 && p->one->item[0]->kept == 1 && p->two->kept == 1 && got_preferences->kept == 0 && got_preferences->one->kept == 0 && got_preferences->one->item[0]->kept == 0 && got_preferences->two->kept == 0); if (objects > 3000) { world(); island_install(""); } }
+	for (double w = 62; w < 260; w += 7) { id p = PREFS(1, true, { 196.5, TOP + SH / 2, w, SH }); update(p); NEED(got_preferences != p && got_n == 1 && holds(got[0].x, got[0].y, w, SH) && ABOUT(got[0].x + w / 2, usual[1] / 10. + SH / 2) && ABOUT(got[0].y, usual[2] / 10.) && got[0].w == w && got[0].h == SH);
+		NEED(ABOUT(dot_x, usual[6] / 10.) && ABOUT(dot_y, usual[2] / 10.) && p->one->item[0]->c[0] == 196.5 && p->two->c[0] == 196.5 && p->kept == 1 && p->one->kept == 1 && p->one->item[0]->kept == 1 && p->two->kept == 1 && got_preferences->kept == 0 && got_preferences->one->kept == 0 && got_preferences->one->item[0]->kept == 0 && got_preferences->two->kept == 0); if (objects > 3000) { world(); island_install(""); } }
 	NEED(strstr(said, "B2L SB ISLAND: ") && strstr(said, " at 196,32 -> ") && said[strlen(said) - 1] == '\n');
 	/* two: the small round one at the other side of the pill, as far from it as iOS had it, and away from the hole; in any order */
 	for (int turn = 0; turn < 2; turn++) { id p = turn ? PREFS(2, false, { 279.33, TOP + SH / 2, SH, SH }, { 178, TOP + SH / 2, 150, SH }) : PREFS(2, false, { 178, TOP + SH / 2, 150, SH }, { 279.33, TOP + SH / 2, SH, SH }); update(p); const int a = turn, b = 1 - turn;
-		NEED(got_n == 2 && holds(got[a].x, got[a].y, 150, SH) && got[b].x < got[a].x && NEAR(got[a].x - 75 - (got[b].x + SH / 2), 279.33 - SH / 2 - 253) && got[b].x + SH / 2 < usual[1] / 10. - usual[3] / 20. && NEAR(got[b].y, got[a].y)); }
+		NEED(got_n == 2 && holds(got[a].x, got[a].y, 150, SH) && got[b].x < got[a].x && ABOUT(got[a].x - 75 - (got[b].x + SH / 2), 279.33 - SH / 2 - 253) && got[b].x + SH / 2 < usual[1] / 10. - usual[3] / 20. && ABOUT(got[b].y, got[a].y)); }
 	/* open: below the hole, where iOS has it from side to side */
-	{ id p = PREFS(1, false, { 196.5, TOP + 80, 371, 160 }); update(p); NEED(NEAR(got[0].x, 196.5) && got[0].y - 80 >= usual[2] / 10. + usual[3] / 20. + 4 && got[0].y - 80 < 60); }
-	{ id p = PREFS(2, false, { 196.5, TOP + 80, 371, 160 }, { 196.5, TOP + SH / 2, 44, SH }); update(p); NEED(NEAR(got[0].x, 196.5) && holds(got[1].x, got[1].y, 44, SH)); }
+	{ id p = PREFS(1, false, { 196.5, TOP + 80, 371, 160 }); update(p); NEED(ABOUT(got[0].x, 196.5) && got[0].y - 80 >= usual[2] / 10. + usual[3] / 20. + 4 && got[0].y - 80 < 60); }
+	{ id p = PREFS(2, false, { 196.5, TOP + 80, 371, 160 }, { 196.5, TOP + SH / 2, 44, SH }); update(p); NEED(ABOUT(got[0].x, 196.5) && holds(got[1].x, got[1].y, 44, SH)); }
 	/* from one to the other nothing jumps; iOS's own swing (4 points lower) is kept */
-	{ double lx = 0, ly = 0; for (double h = 30; h <= 180; h += 0.5) { world(); island_install(""); const double w = 150 + (h > 40 ? (h - 40) * 1.6 : 0); id p = PREFS(1, false, { 196.5, TOP + h / 2, w > 371 ? 371 : w, h }), q = PREFS(1, false, { 196.5, TOP + h / 2 + 4, w > 371 ? 371 : w, h }); update(p); const double x = got[0].x, y = got[0].y; update(q); NEED(NEAR(got[0].y, y + 4) && NEAR(got[0].x, x)); if (h > 30) NEED(x - lx < 4 && lx - x < 4 && y - ly < 2 && ly - y < 2); lx = x; ly = y; } }
+	{ double lx = 0, ly = 0; for (double h = 30; h <= 180; h += 0.5) { world(); island_install(""); const double w = 150 + (h > 40 ? (h - 40) * 1.6 : 0); id p = PREFS(1, false, { 196.5, TOP + h / 2, w > 371 ? 371 : w, h }), q = PREFS(1, false, { 196.5, TOP + h / 2 + 4, w > 371 ? 371 : w, h }); update(p); const double x = got[0].x, y = got[0].y; update(q); NEED(ABOUT(got[0].y, y + 4) && ABOUT(got[0].x, x)); if (h > 30) NEED(x - lx < 4 && lx - x < 4 && y - ly < 2 && ly - y < 2); lx = x; ly = y; } }
 	world(); island_install("");
 	/* none, more than ever were, nobody: as iOS has it */
 	{ id p = PREFS(0, true, { 0, 0, 0, 0 }); update(p); NEED(got_preferences == p); update(0); NEED(got_preferences == 0 && updates == 2); }
@@ -214,6 +225,13 @@ for old, new in [
     ('&& island_set_is_well(&new_one)) {', ') {'),
     ('t - looked >= 1000000000ull', 'true'),
     ('size.width = s->sensor / 10.0;', ''),
+    ('const bool *)(const void *)preferences + island_finished);', 'const bool *)(const void *)made + island_finished);'),
+    ('plain = ISLAND_GET(id, preferences, "copy");', 'plain = preferences; CFRetainForTest(plain);'),
+    ('\t\tCFRelease((CFTypeRef)plain);\n', ''),
+    ('finished == NULL || ', ''),
+    ('strcmp(ivar_getTypeEncoding(finished), "B") != 0 || ', ''),
+    (' || ivar_getOffset(finished) <= 0', ''),
+    ('(edge < 0 ? edge - 0.5 : edge + 0.5)', '(edge)'),
 ]:
     assert HEADER.count(old) == 1, (HEADER.count(old), old)
     r = run(HEADER.replace(old, new))
