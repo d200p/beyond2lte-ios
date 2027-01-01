@@ -567,3 +567,20 @@ Read whole for this round: the sound part of the phone's stock kernel (102 files
   tables. A short is not played on, and is measured again every 5 s while iOS plays.
 
 Not done: water in the jack; the sound's domain and PLL off (stage two of the nap).
+
+## Round 179: the headphone jack had been dead since round 171
+
+At every start from boot 185 to boot 197: `B2L MIC: codec register 1846 did not take: 0f0f, ffcf wanted in ffff`, then `B2L JACK: the codec did
+not take its watch: no jack until the next boot`. Round 171 asked for the sixteen bits of that mask, and the codec has ten (it begins with
+`0f3f`, as boots 162 to 183 had read it): what was read back could never be what was asked for. All the events are shut just before, so only
+the clamp's two bits are asked for now. The phone had taken the rest of that table in boots 162 to 183. The two tables no phone has run yet (the
+headset's supply, output 2) were held against the public list of the chip's fields: they ask for no bit that is not in it (it names no fields
+of the mixers, `0690` to `0699`).
+
+The made-up codec of `tests/made_up_codec.py` took every bit, and so the test passed on the fault. It has the chip's own bits in `1840` and `1846`
+now, and `tests/test_jack.py` checks that the table of round 171 fails on it.
+
+To be seen on the phone: `B2L JACK: the codec's line, tried: 1 at rest, 0 when it speaks, 1 after (events ....): it gets here`, then `B2L JACK:
+watched, the codec's core off: nothing in it now; it says so when that changes`. If the line does not get there, the jack is asked every two seconds
+with the display on, as in boots 162 to 183. Headphones have never been plugged into this phone under iOS: ohms, level, microphone and
+buttons are tried on the made-up codec alone. `b2l_jack=0`: no jack, as it was.

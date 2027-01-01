@@ -37,6 +37,12 @@ is made again when it is needed.)
   of fifty libraries: not done.
 - Apple's own graphics driver (`setGPURole`), the filters Apple's Bluetooth chips have in their firmware.
 - Samples of the lens's place with each picture: cameracaptured, `FigMotionProcessingUtilities.c`. The list is given empty, which is the truth.
+- Round 179, sound and pictures. audiomxd, once a start: no `ApplePPM` (the budget of power between loudspeakers, motor and processor), no always-on
+  processor for "Hey Siri" (`setup AOP`), no `stereo-sound-recording` in the device tree (films ask for it through `film_sound.h` instead). videocodecd,
+  cameracaptured: no `AppleAVD`, `AppleProResHW`, `AppleAVE2Driver`, `AppleJPEGDriver`, `AppleM2ScalerCSCDriver`; iOS decodes by itself or with this port's decoder.
+- audiomxd, `HALS_IOStreamDSP ... failed to run DSP`, 47 a second while the loudspeaker plays: the iPhone's loudspeaker graph wants twelve channels that
+  its amplifiers send back, and is given two, silent. The sound goes past it. Feeding silence to a graph that guards a loudspeaker by what comes
+  back was not tried.
 
 ## Written or worked at each start, and not ours (round 177)
 
@@ -50,6 +56,8 @@ is made again when it is needed.)
   bursts for want of an activation (9), PerfPowerServices (8). Nothing was changed.
 - `com.apple.intelligenceflow.toolbox.update` starts every five or six minutes for as long as the phone is on (49 times in boot 190), says "Device ineligible" and is
   given back unfinished: about a second and a half of a processor each time. Apple Intelligence is for Apple's phones; left.
+- The voices (`SiriAUSP`, `MauiAUSP`, `KonaSynthesizer`, `MacinTalkAUSP`): some 25 ends by launchd in the first 75 s of a start (namespace 7, code 3). They have
+  a few seconds to say that they are there, and the phone is still starting. iOS asks again, and from then on they stay (26 hours in boot 197).
 
 ## Not followed to the end
 
