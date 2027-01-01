@@ -27,7 +27,13 @@ int main(void)
 	v = -5;
 	NEED(b2l_awdl_get(97, 16, &v, d, &n) == B2L_AWDL_DATA && n == 16 && !memcmp(d, "en0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) && v == -5);
 	NEED(b2l_awdl_get(97, 15, &v, d, &n) == B2L_AWDL_REFUSED && n == 0);            /* no room: nothing is written past it */
-	for (int32_t t = -3; t < 700; t++) if (t != 96 && t != 97) NEED(b2l_awdl_get(t, 4096, &v, d, &n) == B2L_AWDL_REFUSED && n == 0 && v == -5);
+	/* round 179: without an answer to this one CoreWiFi binds to nothing, and never comes as far as the two above */
+	memset(d, 0xaa, 16);
+	NEED(b2l_awdl_get(12, 23, &v, d, &n) == B2L_AWDL_DATA && n == 13 && v == -5 && d[13] == 0xaa);
+	for (unsigned i = 0; i < 13; i++) NEED(d[i] == 0);                              /* it can do nothing, and says so */
+	memset(d, 0xaa, 16);
+	NEED(b2l_awdl_get(12, 4, &v, d, &n) == B2L_AWDL_DATA && n == 4 && d[3] == 0 && d[4] == 0xaa);
+	for (int32_t t = -3; t < 700; t++) if (t != 12 && t != 96 && t != 97) NEED(b2l_awdl_get(t, 4096, &v, d, &n) == B2L_AWDL_REFUSED && n == 0 && v == -5);
 	for (unsigned i = 0; i < 256; i++) {
 		uint8_t a[6] = { (uint8_t)i, 1, 2, 3, 4, 5 };
 		b2l_awdl_address(a);
@@ -55,6 +61,8 @@ def body(text, name):
 
 assert runs(HEADER)
 for old, new in (('B2L_AWDL_ROLE           6', 'B2L_AWDL_ROLE           7'), ('room >= sizeof(parent)', 'room != 0'),
+                 ('if (type == B2L_AWDL_IOC_CAPS) {', 'if (0) {'), ('data[i] = 0;', 'data[i] = 1;'),
+                 ('room < B2L_AWDL_CAPS_SIZE ? room : B2L_AWDL_CAPS_SIZE', 'B2L_AWDL_CAPS_SIZE'),
                  ('0xfcu) | 2u', '0xfcu) | 3u'), ('B2L_AWDL_PARENT         "en0"', 'B2L_AWDL_PARENT         "en1"')):
     assert HEADER.count(old) == 1, old
     assert not runs(HEADER.replace(old, new)), old

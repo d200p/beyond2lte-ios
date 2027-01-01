@@ -8,6 +8,11 @@
  * the interface it belongs to. It says the truth about the rest: the firmware of this phone's radio does not know the protocol,
  * so the interface is down, stays down when somebody would have it up, sends nothing, and refuses every other request.
  *
+ * Round 179: it was not found. Boot 197 had the same question every two seconds again, 24,000 times in what is left of its log, and
+ * wifid first of all programs in the dark. Before CoreWiFi looks at the role and the parent it binds to the interface, and the last
+ * step of that (Apple80211BindToInterfaceWithService) is to read what the card can do, request 12: refused here, the whole interface
+ * was left out of CoreWiFi's list ("Failed to create CWFApple80211"). Now it is answered, with the truth: no bit is set.
+ *
  * b2l_awdl=0: there is none, as before. Nothing but C's own types: tests/test_awdl.py compiles this file as it is.
  */
 #ifndef B2L_AWDL_H
@@ -17,6 +22,8 @@
 #define B2L_AWDL_NAME           "awdl0"
 #define B2L_AWDL_PARENT         "en0"
 #define B2L_AWDL_MTU            1484u   /* an iPhone's own */
+#define B2L_AWDL_IOC_CAPS       12      /* APPLE80211_IOC_CARD_CAPABILITIES: bits alone, 13 bytes as en0's (the framework has room for 23) */
+#define B2L_AWDL_CAPS_SIZE      13u
 #define B2L_AWDL_IOC_ROLE       96      /* APPLE80211_IOC_VIRTUAL_IF_ROLE: in the request's value */
 #define B2L_AWDL_IOC_PARENT     97      /* APPLE80211_IOC_VIRTUAL_IF_PARENT: a name, in 16 bytes */
 #define B2L_AWDL_ROLE           6       /* CoreWiFi's table: 0 the network's own, 3 to 5 p2p, 6 awdl, 7 ap-sta, 8 to 10 nan */
@@ -33,6 +40,13 @@ b2l_awdl_get(int32_t type, uint32_t room, int32_t *value, uint8_t data[16], uint
 	if (type == B2L_AWDL_IOC_ROLE) {
 		*value = B2L_AWDL_ROLE;
 		return B2L_AWDL_VALUE;
+	}
+	if (type == B2L_AWDL_IOC_CAPS) {
+		*length = room < B2L_AWDL_CAPS_SIZE ? room : B2L_AWDL_CAPS_SIZE;
+		for (unsigned i = 0; i < *length; i++) {
+			data[i] = 0;
+		}
+		return B2L_AWDL_DATA;
 	}
 	if (type == B2L_AWDL_IOC_PARENT && room >= sizeof(parent)) {
 		for (unsigned i = 0; i < sizeof(parent); i++) {
