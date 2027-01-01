@@ -355,7 +355,8 @@ struct vnode_attr {
 	uint64_t va_data_size, va_total_size, va_total_alloc, va_data_alloc, va_fileid, va_linkid, va_parentid, va_nlink, va_filerev;
 	int va_vaflags;
 	uint32_t va_mode, va_uid, va_gid, va_flags, va_dataprotect_class, va_document_id, va_write_gencount, va_rdev, va_iosize,
-	    va_fsid, va_gen;
+	    va_fsid, va_gen, va_clone_refcnt;
+	uint64_t va_clone_id;
 	enum vtype va_type;
 	struct timespec va_create_time, va_modify_time, va_access_time, va_change_time;
 	char *va_name;
@@ -363,7 +364,7 @@ struct vnode_attr {
 enum {
 	Bva_data_size, Bva_total_size, Bva_total_alloc, Bva_data_alloc, Bva_fileid, Bva_linkid, Bva_parentid, Bva_nlink, Bva_filerev,
 	Bva_mode, Bva_uid, Bva_gid, Bva_flags, Bva_dataprotect_class, Bva_document_id, Bva_write_gencount, Bva_rdev, Bva_iosize,
-	Bva_fsid, Bva_gen, Bva_type, Bva_create_time, Bva_modify_time, Bva_access_time, Bva_change_time, Bva_name
+	Bva_fsid, Bva_gen, Bva_type, Bva_create_time, Bva_modify_time, Bva_access_time, Bva_change_time, Bva_name, Bva_clone_refcnt, Bva_clone_id
 };
 #define VATTR_INIT(v) memset((v), 0, sizeof(*(v)))
 #define VATTR_IS_ACTIVE(v, a) (((v)->active >> B##a) & 1)

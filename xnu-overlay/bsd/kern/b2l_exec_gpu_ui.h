@@ -38,7 +38,7 @@ b2l_exec_respawn(struct image_params *imgp, const char *path)
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	const uint32_t count = b2l_respawn_started(&starts, path, (uint32_t)(ns / NSEC_PER_SEC), &span);
-	const uint32_t row = strcmp(path, B2L_RESPAWN_KEPT) == 0 ? b2l_respawn_in_a_row(&starts, path) : 0;
+	const uint32_t row = b2l_respawn_job(path) != NULL ? b2l_respawn_in_a_row(&starts, path) : 0;
 	__atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 	/* xpcproxy becomes the job's program: the process that calls is the one that will end */
 	if (row != 0 && (imgp->ip_flags & IMGPF_EXEC) != 0 &&

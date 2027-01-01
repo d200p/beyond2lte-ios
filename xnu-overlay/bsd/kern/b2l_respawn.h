@@ -12,6 +12,10 @@
  * ends at once and launchd starts it again each ten seconds, 46 ms of a processor each time, all night. On an iPhone it
  * stays: so from the fifth start in a row it stays here too, asleep in its last call (patch 0098), an hour at a time.
  * Nothing is told to it, and a signal ends it as it would have ended.
+ *
+ * Round 178: spaceattributiond the same. It ends at once on a volume that cannot tell a clone, and who asked it how large the apps
+ * are asks on: 7,600 starts in the 24 hours of boot 197, each 0.3 to 0.6 s of a processor. The volume tells now (apfs_rw.c,
+ * b2l_clone_map); should it end at its start for another reason, it stays here and the battery does not pay for it.
  */
 #ifndef B2L_RESPAWN_H
 #define B2L_RESPAWN_H
@@ -23,8 +27,12 @@
 #define B2L_RESPAWN_FIRST       5u
 #define B2L_RESPAWN_EACH_S      30u
 #define B2L_RESPAWN_TOLD        24u
-#define B2L_RESPAWN_KEPT        "/usr/libexec/seputil"
-#define B2L_RESPAWN_KEPT_LABEL  "com.apple.prngseedd"
+
+/* The programs that stay, and whose job each is */
+static const char *const b2l_respawn_kept[][2] = {
+	{ "/usr/libexec/seputil", "com.apple.prngseedd" },
+	{ "/System/Library/PrivateFrameworks/SpaceAttribution.framework/spaceattributiond", "com.apple.spaceattributiond" },
+};
 
 struct b2l_respawn {
 	struct { uint32_t name, since, last, count, tell; } of[B2L_RESPAWN_PROGRAMS];
@@ -85,12 +93,25 @@ b2l_respawn_in_a_row(const struct b2l_respawn *r, const char *path)
 	return 0;
 }
 
+/* The job of the program at PATH when it is one of those that stay, or NULL. */
+static const char *
+b2l_respawn_job(const char *path)
+{
+	for (unsigned i = 0; i < sizeof(b2l_respawn_kept) / sizeof(b2l_respawn_kept[0]); i++) {
+		if (strcmp(path, b2l_respawn_kept[i][0]) == 0) {
+			return b2l_respawn_kept[i][1];
+		}
+	}
+	return NULL;
+}
+
 /* Does the program at PATH, started by the job LABEL (NULL: none) for the ROW-th time in a row, stay when it ends? */
 static bool
 b2l_respawn_stays(const char *path, const char *label, uint32_t row)
 {
-	return row >= B2L_RESPAWN_FIRST && label != NULL && strcmp(path, B2L_RESPAWN_KEPT) == 0 &&
-	       strcmp(label, B2L_RESPAWN_KEPT_LABEL) == 0;
+	const char *job = b2l_respawn_job(path);
+
+	return row >= B2L_RESPAWN_FIRST && label != NULL && job != NULL && strcmp(label, job) == 0;
 }
 
 /* The value of KEY ("NAME=") among the strings of [FROM, END), each with its 0; NULL without it. */

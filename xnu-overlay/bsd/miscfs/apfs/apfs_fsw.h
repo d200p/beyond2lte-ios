@@ -222,6 +222,12 @@ int apfs_fs_share_data(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t
 bool apfs_fs_shares(struct apfs_wvol *v);
 void apfs_fs_set_shares(struct apfs_wvol *v, bool on);
 
+/*
+ * Round 178: of which clones a file is one, by its first block: *USERS files have it, and *CLONE is a number all of them have in
+ * common and nobody else. A file that shares nothing there, or has no block: 1, and its own.
+ */
+int apfs_fs_clone(struct apfs_wvol *v, uint64_t id, uint64_t *clone, uint32_t *users);
+
 /* How many blocks have more than one user (every record of the extent-reference tree is looked at) */
 int apfs_fs_shared(struct apfs_wvol *v, uint64_t *blocks);
 

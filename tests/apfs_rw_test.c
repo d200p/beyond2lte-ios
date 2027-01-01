@@ -1566,6 +1566,67 @@ fork_is(vnode_t vp, const uint8_t *p, uint32_t n)
 	CHECK(apfs_rw_getxattr(&a) == 0 && sizeof(got) - (size_t)u.resid == n && memcmp(got, p, n) == 0);
 }
 
+/* Round 178: of which clones a file is one, and what is asked about them */
+static uint64_t
+clones_of(vnode_t vp, uint32_t *users)
+{
+	struct vnode_attr va;
+	struct vnop_getattr_args a = { .a_vp = vp, .a_vap = &va };
+
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_clone_id);
+	VATTR_WANTED(&va, va_clone_refcnt);
+	CHECK(apfs_rw_getattr(&a) == 0);
+	CHECK((((va.supported >> Bva_clone_id) & 1) != 0) == (apfs_rw_clone_map != 0) &&
+	    ((va.supported >> Bva_clone_refcnt) & 1) == ((va.supported >> Bva_clone_id) & 1));
+	*users = va.va_clone_refcnt;
+	return va.va_clone_id;
+}
+
+static void
+case_mapped(void)
+{
+	vnode_t one = opened(root, "one", VREG), other = opened(root, "other", VREG), two = NULLVP, three = NULLVP;
+	struct rw_purgeable_files files = { .filled = 120000, .buffer = 1 };
+	struct rw_purgeable_tagged tagged = { .next = 9, .filled = 9, .buffer = 1 };
+	uint8_t some[232], first[DB];
+	uint32_t users;
+	uint64_t id;
+
+	memset(some, 5, sizeof(some));
+	memset(first, 5, sizeof(first));
+	CHECK(clones_of(one, &users) == NODE(one)->n_id && users == 1);          /* (no block yet) */
+	CHECK(clones_of(root, &users) == NODE(root)->n_id && users == 1);
+	CHECK(put_bytes(one, 0, bytes, 6 * DB, 0) == 0 && put_bytes(other, 0, bytes, 6 * DB, 0) == 0);
+	CHECK(clones_of(one, &users) == NODE(one)->n_id && users == 1);
+	CHECK(clone_name(one, root, "copy", &two) == 0);                          /* a copy: each its own */
+	CHECK(clones_of(one, &users) != clones_of(two, &users) && users == 1);
+	vnode_put(two);
+	share_on();
+	CHECK(apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(clone_name(one, root, "two", &two) == 0 && clone_name(two, root, "three", &three) == 0);
+	id = clones_of(one, &users);
+	CHECK(users == 3 && id != NODE(one)->n_id && id != NODE(two)->n_id && id != NODE(three)->n_id);
+	CHECK(clones_of(two, &users) == id && users == 3 && clones_of(three, &users) == id && users == 3);
+	CHECK(clones_of(other, &users) == NODE(other)->n_id && users == 1);
+	/* one that is written to at its beginning is none any more */
+	CHECK(put_bytes(two, 0, first, DB, 0) == 0 && apfs_rw_sync(&mnt, 0, NULL) == 0);
+	CHECK(clones_of(two, &users) == NODE(two)->n_id && users == 1);
+	CHECK(clones_of(three, &users) == id && users == 2);
+	apfs_rw_clone_map = 0;
+	CHECK(clones_of(three, &users) == 0 && users == 0);
+	apfs_rw_clone_map = 1;
+	/* purgeable files: none; groups of clones and what was fetched ahead: nobody keeps a list */
+	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_FILES, &files) == 0 && files.filled == 0 && files.buffer == 1);
+	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_TAGGED, &tagged) == 0 && tagged.filled == 0 && tagged.next == 0 && tagged.buffer == 1);
+	CHECK(ioctl_it(root, RW_APFSIOC_PURGEABLE_BYTES, some) == 0 && some[0] == 0 && some[0x80] == 0 && some[231] == 0);
+	CHECK(ioctl_it(root, RW_APFSIOC_CLONE_GROUP, some) == ENOTSUP && ioctl_it(root, RW_APFSIOC_FETCHED_AHEAD, some) == ENOTSUP);
+	vnode_put(three);
+	vnode_put(two);
+	vnode_put(other);
+	vnode_put(one);
+}
+
 static void
 case_shared(void)
 {
@@ -2952,7 +3013,7 @@ main(int argc, char **argv)
 		{ "packed", case_packed }, { "unpacked", case_unpacked },
 		{ "tails", case_tails }, { "flush", case_flush },
 		{ "races", case_races }, { "appends", case_appends }, { "pieces", case_pieces }, { "orphan", case_orphan },
-		{ "clone", case_clone }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
+		{ "clone", case_clone }, { "mapped", case_mapped }, { "shared", case_shared }, { "apart", case_apart }, { "settled", case_settled }, { "refused", case_refused }, { "emptied", case_emptied },
 		{ "classes", case_classes }, { "swap", case_swap }, { "marks", case_marks },
 		{ "spared", case_spared }, { "listed", case_listed }, { "deep", case_deep }, { "sums", case_sums },
 	};

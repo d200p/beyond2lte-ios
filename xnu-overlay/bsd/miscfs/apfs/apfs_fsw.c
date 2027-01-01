@@ -1877,6 +1877,28 @@ apfs_fs_set_shares(struct apfs_wvol *v, bool on)
 	v->w->changes++;
 }
 
+/* A block's number beside those of inodes, which are given one after the other from 16 on */
+#define CLONE_BY_BLOCK  (1ull << 62)
+
+int
+apfs_fs_clone(struct apfs_wvol *v, uint64_t id, uint64_t *clone, uint32_t *users)
+{
+	struct phys r;
+	uint64_t at, run;
+	int err = apfs_fs_map(v, id, 0, 1, false, &at, &run);
+
+	*clone = id;
+	*users = 1;
+	if (err != 0 || at == 0 || apfs_w_not_lone(v->w, at, 1) == 0) {
+		return err;
+	}
+	if ((err = phys_at(v, at, &r)) == 0 && r.refs > 1) {
+		*clone = CLONE_BY_BLOCK | at;
+		*users = (uint32_t)r.refs;
+	}
+	return err;
+}
+
 /* The records of the extent-reference tree with more than one user, their blocks added up */
 static int
 shared_cb(void *ctx, const uint8_t *key, uint32_t klen, const uint8_t *val, uint32_t vlen)

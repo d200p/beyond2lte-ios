@@ -29,6 +29,10 @@ int main(void) {
 	assert(b2l_respawn_stays("/usr/libexec/seputil", "com.apple.prngseedd", 5) && !b2l_respawn_stays("/usr/libexec/seputil", "com.apple.prngseedd", 4));
 	assert(!b2l_respawn_stays("/usr/libexec/seputil", NULL, 9) && !b2l_respawn_stays("/usr/libexec/seputil", "com.apple.seputil", 9));
 	assert(!b2l_respawn_stays("/usr/sbin/bluetoothd", "com.apple.prngseedd", 9));
+	/* round 178: and the one that measures the apps, as its own job and not as the other's */
+	static const char sizes[] = "/System/Library/PrivateFrameworks/SpaceAttribution.framework/spaceattributiond";
+	assert(b2l_respawn_stays(sizes, "com.apple.spaceattributiond", 5) && !b2l_respawn_stays(sizes, "com.apple.spaceattributiond", 4));
+	assert(!b2l_respawn_stays(sizes, "com.apple.prngseedd", 9) && !b2l_respawn_job("/usr/sbin/bluetoothd"));
 	/* a pause of more than thirty seconds begins again */
 	for (unsigned i = 0; i < 9; i++) assert(!b2l_respawn_started(&r, "/bin/a", 2000 + 31 * i, &span));
 	assert(!b2l_respawn_started(&r, "/usr/libexec/seputil", 5000, &span));

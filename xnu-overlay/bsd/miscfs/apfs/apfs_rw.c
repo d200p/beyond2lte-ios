@@ -109,6 +109,7 @@ extern void thread_set_thread_name(thread_t, const char *);
 static uint32_t apfs_rw_commit_age_ms = 5000;
 static uint32_t apfs_rw_spare = 1;      /* round 157: no commit for a file that needs none (rw_commit_for) */
 static uint32_t apfs_rw_share = 1;      /* round 176: clones that share their blocks, on a volume that has them; 0: none, and those there are taken apart */
+static uint32_t apfs_rw_clone_map = 1;  /* round 178: the volume says that it can tell a clone (apfs_fs_clone); 0: it does not, and nobody measures the apps */
 static uint32_t apfs_rw_sums = 1;       /* round 177: how much is in a directory is counted when asked (rw_dir_stats); 0: zeroes */
 static uint32_t apfs_rw_marks = 1;      /* round 161: only the files that may have pages to write are asked for them (rw_push_all) */
 #define APFS_RW_WALK_SECS       300             /* ...and all of them this often, should one have been missed */
@@ -2419,6 +2420,21 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_dataprotect_class, st.pclass != 0 ? st.pclass : APFS_RW_NO_CLASS);
 	VATTR_RETURN(vap, va_document_id, st.docid);
 	VATTR_RETURN(vap, va_write_gencount, st.gencount != 0 ? st.gencount : 1);
+	if (apfs_rw_clone_map != 0 && (VATTR_IS_ACTIVE(vap, va_clone_id) || VATTR_IS_ACTIVE(vap, va_clone_refcnt))) {
+		uint64_t clone = node->n_id;
+		uint32_t users = 1;
+
+		if (node->n_type == VREG) {
+			rw_lock_shared(rm);
+			error = apfs_fs_clone(&rm->rm_v, node->n_id, &clone, &users);
+			rw_unlock_shared(rm);
+			if (error) {
+				return error;
+			}
+		}
+		VATTR_RETURN(vap, va_clone_id, clone);
+		VATTR_RETURN(vap, va_clone_refcnt, users);
+	}
 	VATTR_RETURN(vap, va_parentid, node->n_id == APFS_ROOT_DIR_INO_NUM ? APFS_ROOT_DIR_INO_NUM : st.parent);
 	if (VATTR_IS_ACTIVE(vap, va_name) && vap->va_name != NULL && node->n_id != APFS_ROOT_DIR_INO_NUM && st.name[0] != 0) {
 		/* (the primary link's: what fsgetpath() of a vnode vfs_vget made needs) */
@@ -3337,6 +3353,26 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RW_APFSIOC_COUNT_DIR            0xc1104a71u     /* count this directory, or say its count: struct rw_dir_stats */
 #define RW_APFSIOC_KEEP_DIR_STATS       0x80084a02u     /* in 8: keep count of what is in this directory */
 #define RW_APFSIOC_DIR_STATS            0xc0284a20u     /* 40: how much is in it; ENOTSUP is iOS's "nobody counts here" */
+/*
+ * Round 178, what spaceattributiond goes on to ask once the volume says that it can tell a clone (rw_answers_clones): which
+ * purgeable files there are (56 and 64 bytes; the answer is how much of the caller's buffer is filled: none of it), how much they
+ * take (232 bytes: zeroes), and the files of a group of clones. Nobody keeps a list of those groups here: ENOTSUP, which it has a
+ * branch of its own for. And what an app fetched ahead of time, which is not counted either.
+ */
+#define RW_APFSIOC_PURGEABLE_FILES      0xc0384a74u
+#define RW_APFSIOC_PURGEABLE_TAGGED     0xc0404a83u
+#define RW_APFSIOC_PURGEABLE_BYTES      0xc0e84a70u
+#define RW_APFSIOC_CLONE_GROUP          0xc0684a87u
+#define RW_APFSIOC_FETCHED_AHEAD        0xc0f84a7eu
+struct rw_purgeable_files {
+	uint64_t ours_not[5];
+	uint32_t zero, filled;          /* (in: how large the buffer is) */
+	uint64_t buffer;
+};
+struct rw_purgeable_tagged {
+	uint64_t ours_not[5], next, filled, buffer;
+};
+_Static_assert(sizeof(struct rw_purgeable_files) == 56 && sizeof(struct rw_purgeable_tagged) == 64, "the requests iOS 27 sends");
 #define RW_HFSIOC_SET_VERY_LOW_DISK     _IOW('h', 20, uint32_t)
 #define RW_HFSIOC_SET_LOW_DISK          _IOW('h', 21, uint32_t)
 #define RW_HFSIOC_SET_DESIRED_DISK      _IOW('h', 22, uint32_t)
@@ -3637,7 +3673,19 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	case RW_APFSIOC_KEEP_DIR_STATS:
 		return vnode_isdir(ap->a_vp) ? 0 : EINVAL;      /* (what iOS expects of a file; FileProvider goes on with it) */
 	case RW_APFSIOC_DIR_STATS:
+	case RW_APFSIOC_CLONE_GROUP:
+	case RW_APFSIOC_FETCHED_AHEAD:
 		return ENOTSUP;
+	case RW_APFSIOC_PURGEABLE_FILES:
+		((struct rw_purgeable_files *)(void *)ap->a_data)->filled = 0;
+		return 0;
+	case RW_APFSIOC_PURGEABLE_TAGGED:
+		((struct rw_purgeable_tagged *)(void *)ap->a_data)->next = 0;
+		((struct rw_purgeable_tagged *)(void *)ap->a_data)->filled = 0;
+		return 0;
+	case RW_APFSIOC_PURGEABLE_BYTES:
+		bzero(ap->a_data, 232);
+		return 0;
 	case FSIOC_CAS_BSDFLAGS:
 		return rw_cas_flags(ap->a_vp, (struct fsioc_cas_bsdflags *)(void *)ap->a_data);
 	case RW_HFSIOC_GET_VERY_LOW_DISK:
@@ -4318,6 +4366,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	(void)PE_parse_boot_argn("b2l_apfs_marks", &apfs_rw_marks, sizeof(apfs_rw_marks));
 	(void)PE_parse_boot_argn("b2l_apfs_share", &apfs_rw_share, sizeof(apfs_rw_share));
 	(void)PE_parse_boot_argn("b2l_dir_sums", &apfs_rw_sums, sizeof(apfs_rw_sums));
+	(void)PE_parse_boot_argn("b2l_clone_map", &apfs_rw_clone_map, sizeof(apfs_rw_clone_map));
 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
 		vnode_put(devvp);
 		return error;
@@ -4566,7 +4615,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_ZERO_RUNS |
 		    (rm->rm_v.case_fold ? 0 : VOL_CAP_FMT_CASE_SENSITIVE) | VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS |
 		    VOL_CAP_FMT_2TB_FILESIZE | VOL_CAP_FMT_HIDDEN_FILES | VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+		    VOL_CAP_FMT_WRITE_GENERATION_COUNT | (apfs_rw_clone_map != 0 ? VOL_CAP_FMT_CLONE_MAPPING : 0);
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK | VOL_CAP_INT_EXTENDED_SECURITY |
 		    VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL | VOL_CAP_INT_CLONE;
@@ -4575,7 +4624,7 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 		    VOL_CAP_FMT_JOURNAL_ACTIVE | VOL_CAP_FMT_NO_ROOT_TIMES | VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_ZERO_RUNS |
 		    VOL_CAP_FMT_CASE_SENSITIVE | VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_2TB_FILESIZE |
 		    VOL_CAP_FMT_OPENDENYMODES | VOL_CAP_FMT_HIDDEN_FILES | VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_DOCUMENT_ID |
-		    VOL_CAP_FMT_WRITE_GENERATION_COUNT;
+		    VOL_CAP_FMT_WRITE_GENERATION_COUNT | VOL_CAP_FMT_CLONE_MAPPING;
 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_NFSEXPORT | VOL_CAP_INT_READDIRATTR |
 		    VOL_CAP_INT_EXCHANGEDATA | VOL_CAP_INT_COPYFILE | VOL_CAP_INT_ALLOCATE | VOL_CAP_INT_VOL_RENAME |
