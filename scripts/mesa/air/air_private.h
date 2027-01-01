@@ -63,6 +63,10 @@ enum air_ptr_class {
     * function it is stays known where it is called.
     */
    AIR_PTR_FUNCTION,
+
+   /* S10 port, round 180: a pointer in a struct that a function returned, which points into no one place (air_ret_place). Whatever
+    * uses it is refused; AIR_PTR_NONE would read as undefined. */
+   AIR_PTR_LOST,
 };
 
 struct air_ptr {
@@ -222,9 +226,15 @@ struct air_ctx {
    struct hash_table *fns;
    nir_deref_instr *ret_deref;
 
-   /* S10 port, round 179: a callee that returns a POINTER returns its offset, a number; into what it points is this, one place whatever
-    * the way through the function (fn_returns: of each such nir_function, for the calls of it). NULL: no such callee. */
-   struct air_val *ret_ptr;
+   /* S10 port, round 179: a callee that returns a POINTER returns its offset, a number; into what it points is one of these, one place
+    * whatever the way through the function (fn_returns: of each such nir_function, for the calls of it). Round 180: and the pointers
+    * inside a struct it returns, one for each number of ret_fields, which a member that is a number leaves alone. */
+   struct air_ret_place {
+      bool set, two;          /* some way returned one; two ways do not agree, or one could not be kept */
+      bool moved, moves;      /* it has an offset, `at`; not the same known one by every way */
+      uint32_t at;
+      struct air_ptr ptr;     /* without its offset */
+   } *ret_places;
    struct hash_table *fn_returns;
 
    /* ... and, for a callee whose return type is a STRUCT or an array, that type

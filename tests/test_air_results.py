@@ -58,7 +58,7 @@ for f in sorted((ROOT / 'tests/air').glob('*.ll')):
     if r:
         want[f.stem] = r.group(1)
         (textures if re.search(r'"air.texture"|addrspace\(3\)|@air\.', text) else shaders)[f.stem] = text
-assert len(shaders) >= 10 and list(textures) == ['bindless', 'chosen_texture', 'image_level', 'program_scope', 'small_floats', 'two_threadgroups']
+assert len(shaders) >= 10 and list(textures) == ['bindless', 'chosen_texture', 'image_level', 'program_scope', 'sampler_struct', 'small_floats', 'two_threadgroups']
 with tempfile.TemporaryDirectory() as folder:
     for n, name in enumerate(shaders):
         got = run('%s/%d' % (folder, n), name, shaders[name])
@@ -69,6 +69,7 @@ with tempfile.TemporaryDirectory() as folder:
               'local_written': ('store i32 %2, ptr %5', 'store i32 1, ptr %5'),
               'returned_nested': ('extractvalue %outer %4, 1, 0, 1', 'extractvalue %outer %4, 1, 0, 0'),
               'returned_pointer': ('ret ptr addrspace(1) %b', 'ret ptr addrspace(1) %0'),
+              'returned_places': ('%places %6, ptr addrspace(1) %12, 0, 0', '%places %6, ptr addrspace(1) %0, 0, 0'),
               'word_bits': ('i32 %w, i32 %v, i32 0)', 'i32 %w, i32 %v, i32 1)'),
               'two_tables': ('i32 1009', 'i32 1008'),
               'local_crossed': ('store ptr addrspace(1) %1, ptr %5', 'store ptr addrspace(1) %2, ptr %5')}
@@ -93,8 +94,15 @@ word = int.from_bytes(bytes((7 * (4 + j) + 13 + 31) & 255 for j in range(4)), 'l
 small = [struct.unpack('<f', struct.pack('<f', (word >> 9 * i & 511) * 2.0 ** ((word >> 27) - 24)))[0] for i in range(3)]
 small += [struct.unpack('<e', struct.pack('<H', b))[0] for b in ((word & 0x7ff) << 4, (word >> 11 & 0x7ff) << 4, word >> 22 << 5)]
 rule('small_floats', [struct.unpack('<I', struct.pack('<f', v))[0] for v in small] + [8 * 8 + 0 + 8, 0xa5 | 3 << 8 | 1 << 16], '<I')
+# round 180: texture 1 at n + the last bits of word 4n of b1, and 16 times texture 0 at n + those of word 8 or 9 of b2, both in row 3
+bits = lambda b, k: 7 * 4 * k + 13 + 31 * b & 15
+rule('sampler_struct', [101 + 1000 * (n + bits(1, 4 * n)) + 300000 + 16 * (100 + 1000 * (n + bits(2, 8 + n % 2)) + 300000) for n in range(WORDS)])
 held = [[int.from_bytes(bytes((7 * (4 * i + j) + 13 + 31 * b) & 255 for j in range(4)), 'little') for i in range(WORDS)] for b in range(4)]
 one, second, same = (struct.unpack('<I', struct.pack('<f', v))[0] for v in (100, 101, 1))
 held[0][:3], held[0][5] = [held[3][2], one, second], same          # word 2 (the instance) of the buffer that got number 3
 assert want['bindless'] == 'RESULT' + ''.join(' |' + ''.join(' %08x' % v for v in b) for b in held)
+# ... and one that by two ways lies in two places is refused where it is used: no pointer at all would read as undefined
+air = (ROOT / 'scripts/mesa/air/air_to_nir.c').read_text(encoding='utf-8')
+assert 'if (r->two)\n      return air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_LOST });' in air
+assert len(re.findall(r'switch \(ptr\.class\) \{\n   case AIR_PTR_LOST:\n      return air_error\(', air)) == 2
 print('PASS: %d shaders of tests/air give on this processor the words written in them; %d broken ones do not' % (len(shaders), len(broken)))
