@@ -4221,7 +4221,7 @@ function_keep(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsi
  * cache's own name for the driver covers only what compiles, round 144).
  */
 #define AIR_DISK_MAGIC 0x42324c41u              /* "B2LA" */
-#define AIR_DISK_VERSION 2u                      /* round 179: 2, with air_argbuf_pick */
+#define AIR_DISK_VERSION 3u                      /* round 179: 2, with air_argbuf_pick; 3, with a varying's component and an image's levels */
 #define ARGBUF_STEPS 0x80000000u                /* in front of the number of an argument buffer's addresses */
 
 static struct disk_cache *
@@ -4276,6 +4276,8 @@ air_info_write(struct blob *b, const struct air_shader_info *info)
 		blob_write_uint8(b, r->write);
 		blob_write_uint8(b, r->ir_write);
 		blob_write_uint8(b, r->null_texture);
+		blob_write_uint32(b, r->level_of);
+		blob_write_uint32(b, r->level);
 		blob_write_uint32(b, r->param);
 		blob_write_str(b, r->name);
 		blob_write_str(b, r->type_name);
@@ -4363,6 +4365,8 @@ air_info_read(struct blob_reader *r, void *mem, struct air_shader_info *info)
 		x->write = blob_read_uint8(r);
 		x->ir_write = blob_read_uint8(r);
 		x->null_texture = blob_read_uint8(r);
+		x->level_of = blob_read_uint32(r);
+		x->level = blob_read_uint32(r);
 		x->param = blob_read_uint32(r);
 		x->name = blob_read_str(r, mem);
 		x->type_name = blob_read_str(r, mem);
@@ -4599,6 +4603,7 @@ struct stage_bindings {
 	uint32_t texture_mask, null_texture_mask;
 	uint32_t sampler_mask;
 	uint32_t image_mask, image_written;     /* textures written (storage images) */
+	uint8_t level_of[B2L_MTL_MAX_TEXTURES], level[B2L_MTL_MAX_TEXTURES];    /* round 179: a unit that is one level of image level_of - 1 */
 	void *inline_samplers[B2L_MTL_MAX_SAMPLERS];    /* constexpr samplers, made here */
 	/* round 143: the resources that are members of argument buffers (b2l_argbuf.h) */
 	unsigned nargs, args_left_out;
@@ -5148,21 +5153,24 @@ widen_image_store(nir_builder *b, nir_intrinsic_instr *in, void *count)
 /*
  * Round 177: a texture or a sampler chosen while the shader runs (air_choice.c). Mali looks one up for all the threads that go
  * together, by the number the first of them has; where they may have chosen different ones each number gets its own turn. A number
- * that is the same for all (out of a constant buffer) stays one lookup. Images are Panfrost's own to split
- * (bi_lower_divergent_indirects).
+ * that is the same for all (out of a constant buffer) stays one lookup. Round 179: and an image, or a level of one
+ * (air_level_units). Panfrost has turns of its own for those (bi_lower_divergent_indirects), but asks for them with a comparison of
+ * one bit when such are already lowered, and the compiler knows none: the process fell (CoreRE's generateLatLongMap).
  */
 static void
 chosen_textures(nir_shader *nir)
 {
-	if (!nir_has_non_uniform_access(nir, nir_lower_non_uniform_texture_access)) {
+	const nir_lower_non_uniform_access_options turns = {
+		.types = nir_lower_non_uniform_texture_access | nir_lower_non_uniform_image_access,
+	};
+	if (!nir_has_non_uniform_access(nir, turns.types)) {
 		return;
 	}
 	nir_opt_non_uniform_access(nir);
-	const nir_lower_non_uniform_access_options turns = { .types = nir_lower_non_uniform_texture_access };
 	const bool any = nir_lower_non_uniform_access(nir, &turns);
 	static unsigned noted;
 	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
-		b2l_drm_detail("mtl M2: a %s function chooses its texture while it runs: %s",
+		b2l_drm_detail("mtl M2: a %s function chooses its texture or image while it runs: %s",
 		    nir->info.stage == MESA_SHADER_COMPUTE ? "compute" : nir->info.stage == MESA_SHADER_FRAGMENT ? "fragment" :
 		    "vertex", any ? "each number in a turn of its own" : "the same one for all");
 	}
@@ -5551,6 +5559,8 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 				if (r->write || r->ir_write) {
 					b->image_written |= 1u << r->index;
 				}
+				b->level_of[r->index] = r->level_of <= B2L_MTL_MAX_TEXTURES ? (uint8_t)r->level_of : 0;
+				b->level[r->index] = (uint8_t)r->level;
 			}
 			break;
 		default:
@@ -8118,21 +8128,23 @@ bind_stage_as_is(struct b2l_mtl_device *dev, const struct encoder_state *st, enu
 		struct pipe_image_view images[B2L_MTL_MAX_TEXTURES];
 		memset(images, 0, sizeof(images));
 		for (unsigned i = 0; i < n; i++) {
-			struct b2l_mtl_texture *t = st->textures[s][i];
-			if ((b->image_mask & (1u << i)) == 0 || t == NULL) {
-				continue;                       /* unbound: Panfrost writes nowhere */
+			const unsigned level = b->level_of[i] != 0 ? b->level[i] : 0;
+			struct b2l_mtl_texture *t = st->textures[s][b->level_of[i] != 0 ? b->level_of[i] - 1u : i];
+			if ((b->image_mask & (1u << i)) == 0 || t == NULL || level >= MAX2(t->levels, 1) ||
+			    t->first_level + level > t->res->last_level) {
+				continue;                       /* unbound, or no such level: Panfrost writes nowhere */
 			}
 			struct pipe_image_view *v = &images[i];
 			v->resource = t->res;
 			v->format = t->format;
 			v->access = v->shader_access = (b->image_written & (1u << i)) != 0 ?
 			    PIPE_IMAGE_ACCESS_READ_WRITE : PIPE_IMAGE_ACCESS_READ;
-			v->u.tex.level = t->first_level;
+			v->u.tex.level = t->first_level + level;
 			if (t->res->target != PIPE_TEXTURE_3D) {
 				v->u.tex.first_layer = t->first_layer;
 				v->u.tex.last_layer = t->first_layer + t->layers - 1;
 			} else {
-				v->u.tex.last_layer = u_minify(t->res->depth0, t->first_level) - 1;
+				v->u.tex.last_layer = u_minify(t->res->depth0, t->first_level + level) - 1;
 			}
 		}
 		pipe->set_shader_images(pipe, shader, 0, n > had ? n : had, 0, images);
@@ -8762,7 +8774,8 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
 	pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
 	/* round 149: a texture that a kernel writes was drawn into, as much as a pass's */
 	u_foreach_bit(i, p->bind.image_written) {
-		if (st->textures[B2L_MTL_COMPUTE][i] != NULL) {
+		/* (not a level's unit: the image it is of is among them) */
+		if (st->textures[B2L_MTL_COMPUTE][i] != NULL && p->bind.level_of[i] == 0) {
 			shadow_drawn(dev, st->textures[B2L_MTL_COMPUTE][i]->res);
 			plane_drawn(dev, st->textures[B2L_MTL_COMPUTE][i]);
 		}

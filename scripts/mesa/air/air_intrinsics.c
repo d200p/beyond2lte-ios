@@ -2243,6 +2243,39 @@ image_index(struct air_ctx *c, const struct air_ptr *tex)
    return tex->offset ? air_table_index(c, tex) : nir_imm_int(&c->b, tex->binding);
 }
 
+/* S10 port, round 179: threads that go together may have chosen different ones (chosen_textures in b2l_mtl.c has the turns) */
+static enum gl_access_qualifier
+image_access(nir_def *index)
+{
+   return nir_src_is_const(nir_src_for_ssa(index)) ? 0 : ACCESS_NON_UNIFORM;
+}
+
+static bool all_zero(nir_def *def);
+
+/* S10 port, round 179: the unit of the level argument OPERAND asks for: the image's own, or one of its levels' (air_level_units),
+ * where which one is often known only to the shader. NULL: said why not. */
+static nir_def *
+image_at_level(struct air_ctx *c, const struct air_inst *in, const struct air_ptr *tex, unsigned operand)
+{
+   if (operand >= in->num_operands) {
+      air_error(c, "intrinsic: argument %u is not there", operand - 1);
+      return NULL;
+   }
+   nir_def *lod = air_get_ssa(c, in->operands[operand]);
+   if (!lod)
+      return NULL;
+   if (all_zero(lod))
+      return image_index(c, tex);
+   if (tex->offset) {
+      air_error(c, "intrinsic: a level of an image that is itself chosen at run time");
+      return NULL;
+   }
+   const int first = air_level_units(c, tex->binding);
+   if (first < 0)
+      return NULL;
+   return nir_iadd_imm(&c->b, nir_umin(&c->b, nir_u2u32(&c->b, lod), nir_imm_int(&c->b, AIR_LEVEL_UNITS - 1)), first);
+}
+
 /* a constant i1/i32 argument, which these intrinsics use as flags */
 static bool
 tex_flag(struct air_ctx *c, const struct air_inst *in, unsigned operand, uint64_t *out)
@@ -2292,8 +2325,18 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
          unsigned n = comps ? comps :
             (t->dim == GLSL_SAMPLER_DIM_1D || t->dim == GLSL_SAMPLER_DIM_BUF ? 1 :
              t->dim == GLSL_SAMPLER_DIM_3D ? 3 : 2) + (t->is_array ? 1 : 0);
-         return nir_image_size(&c->b, n, 32, index, lod ? lod : nir_imm_int(&c->b, 0),
-                               .image_dim = t->dim, .image_array = t->is_array);
+         nir_def *size = nir_image_size(&c->b, n, 32, index, nir_imm_int(&c->b, 0),
+                                        .image_dim = t->dim, .image_array = t->is_array);
+         if (!lod || all_zero(lod))
+            return size;
+         /* S10 port, round 179: an image is bound at one level and answers for that; another's is half as large, and half again */
+         nir_def *less[4];
+         for (unsigned i = 0; i < n; i++) {
+            less[i] = nir_channel(&c->b, size, i);
+            if (!t->is_array || i + 1 < n)
+               less[i] = nir_umax(&c->b, nir_ushr(&c->b, less[i], lod), nir_imm_int(&c->b, 1));
+         }
+         return nir_vec(&c->b, less, n);
       }
       case nir_texop_query_levels:
          return nir_image_levels(&c->b, 32, index, .image_dim = t->dim,
@@ -2652,21 +2695,18 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!value)
          return false;
       nir_alu_type src_type = tex_dest_type(c, in->operands[value_arg]->type, n);
-      uint64_t lod;
-      if (!tex_flag(c, in, arg, &lod))
-         return false;
-      if (lod != 0)
-         return air_error(c, "intrinsic: air.%s to mip level %u (only 0 is handled)",
-                          n->part[0], (unsigned)lod);
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
-      nir_image_store(&c->b, image_index(c, &tex),
+      nir_def *index = image_at_level(c, in, &tex, arg);
+      if (!index)
+         return false;
+      nir_image_store(&c->b, index,
                       nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
                       nir_imm_int(&c->b, 0),
                       .image_dim = t.dim, .image_array = t.is_array,
-                      .src_type = src_type);
+                      .access = image_access(index), .src_type = src_type);
       return true;
    }
 
@@ -2678,8 +2718,11 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    /* S10 port (iOS 26.6 AIR): in the form with a read handle an integer offset
     * follows the coordinate, and the level (or sample) comes after it, which is
     * where the branches below read it. Every call in QuartzCore passes
-    * zeroinitializer; a non-zero one is added to the texel coordinate. */
-   if (read_handle && !side) {
+    * zeroinitializer; a non-zero one is added to the texel coordinate.
+    * Round 179: a line of texels and a picture of several samples have none, as MSL gives their read() no such argument: there the
+    * level, or the sample, is next. It was taken for the offset and the word after it for the level (1, or 3 where the texture is
+    * written too), so those reads were of a texel that is not there, or of the wrong sample. */
+   if (read_handle && !side && !t.is_ms && t.dim != GLSL_SAMPLER_DIM_1D) {
       if (in->num_operands <= arg)
          return air_error(c, "intrinsic: air.%s without the offset its iOS 26 form has",
                           n->part[0]);
@@ -2694,15 +2737,18 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    }
 
    if (!strcmp(t.op, "read") && tex.is_image) {
-      uint64_t extra;
-      if (!tex_flag(c, in, arg, &extra))
+      uint64_t extra = 0;
+      if (t.is_ms && !tex_flag(c, in, arg, &extra))
          return false;
-      nir_def *res = nir_image_load(&c->b, 4, dest_bits, image_index(c, &tex),
+      nir_def *index = t.is_ms ? image_index(c, &tex) : image_at_level(c, in, &tex, arg);
+      if (!index)
+         return false;
+      nir_def *res = nir_image_load(&c->b, 4, dest_bits, index,
                                     nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                                     nir_imm_int(&c->b, t.is_ms ? extra : 0),
-                                    nir_imm_int(&c->b, t.is_ms ? 0 : extra),
+                                    nir_imm_int(&c->b, 0),
                                     .image_dim = t.dim, .image_array = t.is_array,
-                                    .dest_type = dest_type);
+                                    .access = image_access(index), .dest_type = dest_type);
       set_tex_result(c, in, res);
       return true;
    }

@@ -6,7 +6,7 @@ Each has a line "; RESULT": the first words of its buffers after one thread ran,
 byte k. The Mesa workflow runs our translation of them (air2nir --run, scripts/mesa/air/nir_run.h) and compares it with that line:
 pointers in locals written by a function that was handed them, chosen between two branches, carried round a loop, read by number;
 functions chosen at run time; structs in structs returned by a function. Here the same modules are compiled for this processor, which
-knows nothing of our translator, and must give the same words. The two with textures are computed by the rule written in them."""
+knows nothing of our translator, and must give the same words. The ones with textures are computed by the rule written in them."""
 import os, pathlib, re, struct, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORDS = 8
@@ -58,7 +58,7 @@ for f in sorted((ROOT / 'tests/air').glob('*.ll')):
     if r:
         want[f.stem] = r.group(1)
         (textures if '"air.texture"' in text else shaders)[f.stem] = text
-assert len(shaders) >= 10 and list(textures) == ['bindless', 'chosen_texture']
+assert len(shaders) >= 10 and list(textures) == ['bindless', 'chosen_texture', 'image_level', 'program_scope']
 with tempfile.TemporaryDirectory() as folder:
     for n, name in enumerate(shaders):
         got = run('%s/%d' % (folder, n), name, shaders[name])
@@ -68,12 +68,23 @@ with tempfile.TemporaryDirectory() as folder:
     broken = {'pointer_phi': ('[ %next, %join ]', '[ %1, %join ]'),
               'local_written': ('store i32 %2, ptr %5', 'store i32 1, ptr %5'),
               'returned_nested': ('extractvalue %outer %4, 1, 0, 1', 'extractvalue %outer %4, 1, 0, 0'),
+              'two_tables': ('i32 1009', 'i32 1008'),
               'local_crossed': ('store ptr addrspace(1) %1, ptr %5', 'store ptr addrspace(1) %2, ptr %5')}
     for n, (name, (right, wrong)) in enumerate(broken.items()):
         assert shaders[name].count(right) == 1, name
         assert run('%s/broken%d' % (folder, n), name, shaders[name].replace(right, wrong)) != want[name], name + ': the broken variant is not told from the good one'
 first = [100 + 1 + x % 2 + x / 2 + 100 + (0 if x < 6 else 1 + x % 2) for x in range(WORDS)]
 assert want['chosen_texture'].split(' | ')[1] == ' '.join('%08x' % struct.unpack('<I', struct.pack('<f', v)) for v in first)
+def rule(name, values):
+    got = want[name].split(' | ')
+    assert got[1] == ' '.join('%08x' % struct.unpack('<I', struct.pack('<f', v)) for v in values), name
+    assert got[2:] == want['chosen_texture'].split(' | ')[2:], name
+
+
+# round 179: what was written to a level, the next level's unit (they begin after unit 2), how wide the level is, the line's texel
+# and its level, which is 0; and two textures and a buffer that are variables of the program
+rule('image_level', [3 * x + 200 + 3 + x % 4 + 1 + 1000 * (16 >> x % 4) + 100000 * x + 1 for x in range(WORDS)])
+rule('program_scope', [(105 + x + 109) * (7 * 4 * x + 13 + 31 * 2 & 255) for x in range(WORDS)])
 held = [[int.from_bytes(bytes((7 * (4 * i + j) + 13 + 31 * b) & 255 for j in range(4)), 'little') for i in range(WORDS)] for b in range(4)]
 one, second, same = (struct.unpack('<I', struct.pack('<f', v))[0] for v in (100, 101, 1))
 held[0][:3], held[0][5] = [held[3][2], one, second], same          # word 2 (the instance) of the buffer that got number 3

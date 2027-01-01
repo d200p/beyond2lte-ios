@@ -149,6 +149,7 @@ struct air_argbuf_pick {
    unsigned first, end;       /* ... which is a descriptor of the array's only from `first` to before `end` */
 };
 
+#define AIR_LEVEL_UNITS 13      /* 4096 down to 1, the largest texture there is here */
 struct air_resource {
    enum air_resource_kind kind;
    unsigned index;   /* Metal's [[buffer(n)]], [[texture(n)]], [[sampler(n)]] --
@@ -217,6 +218,12 @@ struct air_resource {
     * without it.
     */
    bool null_texture;
+
+   /* S10 port, round 179: ONE LEVEL OF AN IMAGE THAT THE SHADER WRITES OR READS AT A LEVEL OF ITS CHOICE (`t.write(c, at, lod)'): a blur's or a
+    * bloom's chain of smaller pictures. An image unit is one level, so such an image has AIR_LEVEL_UNITS units more, one after the
+    * other, for the runtime to bind its levels at: this is level `level' of the image whose .index is `level_of' - 1; 0: no such unit.
+    * Nothing where the texture bound there has no such level. */
+   unsigned level_of, level;
 
    unsigned param;   /* the entry point's parameter; ~0u for an inline sampler */
    const char *name; /* air.arg_name */

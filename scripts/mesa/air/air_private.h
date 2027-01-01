@@ -443,6 +443,8 @@ void air_note(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
  * (air_intrinsics.c).
  */
 int air_null_texture_slot(struct air_ctx *c);
+/* round 179: the unit of level 0 of the image BINDING, whose other levels are the units after it; negative: no room, said */
+int air_level_units(struct air_ctx *c, unsigned binding);
 
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);

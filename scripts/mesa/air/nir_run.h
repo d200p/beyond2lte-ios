@@ -4,7 +4,8 @@
  * number through a buffer, a local kept in scratch or a loop of unknown length, which is where the translation of pointers shows.
  * Every operation is NIR's own (nir_eval_const_opcode); this only walks the blocks. A buffer has NIR_RUN_BYTES bytes, byte k of
  * buffer b being (7k + 13 + 31b) mod 256 before; a texture that is read or sampled gives (100 + its index, the first two numbers of
- * the place asked for, 1).
+ * the place asked for, 1 + the level or sample of a read by texel), an image the texel the shader wrote or (200 + its unit, ..., 1).
+ * The thread is the first of everything; a texture is 16 in every direction, of 4 levels (round 179).
  */
 #pragma once
 #include "nir.h"
@@ -14,7 +15,15 @@
 #define NIR_RUN_BYTES 4096
 #define NIR_RUN_BUFFERS 32
 
+struct run_texel {
+   uint64_t unit, x, y;             /* the unit's number + 1 */
+   unsigned bits;
+   nir_const_value value[4];
+};
+
 struct nir_run {
+   struct run_texel texels[256];    /* the last ones written */
+   unsigned num_texels;
    uint8_t buffer[NIR_RUN_BUFFERS][NIR_RUN_BYTES], scratch[65536], shared[65536];
    uint32_t size[NIR_RUN_BUFFERS];
    uint32_t workgroup[3];           /* of the one thread */
@@ -109,6 +118,20 @@ run_intrinsic(struct nir_run *r, nir_intrinsic_instr *in, nir_const_value (*v)[N
       for (unsigned i = 0; i < n; i++)
          d[i].u64 = r->workgroup[i];
       return true;
+   case nir_intrinsic_load_local_invocation_id:
+   case nir_intrinsic_load_local_invocation_index:
+   case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_load_subgroup_id:
+      memset(d, 0, sizeof(v[0]));
+      return true;
+   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_workgroup_size:
+   case nir_intrinsic_load_subgroup_size:
+   case nir_intrinsic_image_size:
+      for (unsigned i = 0; i < n; i++)
+         d[i].u64 = in->intrinsic == nir_intrinsic_image_size ? 16 : in->intrinsic == nir_intrinsic_load_num_workgroups ? 1 : 8;
+      return true;
+   case nir_intrinsic_load_vertex_id:
    case nir_intrinsic_load_instance_id:         /* a vertex function that writes buffers: the second of a draw from 1 */
    case nir_intrinsic_load_base_instance:
       d[0].u64 = 1;
@@ -116,10 +139,26 @@ run_intrinsic(struct nir_run *r, nir_intrinsic_instr *in, nir_const_value (*v)[N
    case nir_intrinsic_read_first_invocation:
       memcpy(d, SRC(0), sizeof(v[0]));
       return true;
-   case nir_intrinsic_image_store:
+   case nir_intrinsic_barrier:
       return true;
+   case nir_intrinsic_image_store: {            /* kept, for a load of the same unit and texel */
+      struct run_texel *at = &r->texels[r->num_texels++ % ARRAY_SIZE(r->texels)];
+      at->unit = 1 + NUM(0, 0);
+      at->x = NUM(1, 0);
+      at->y = NUM(1, 1);
+      at->bits = in->src[3].ssa->bit_size;
+      memcpy(at->value, SRC(3), sizeof(at->value));
+      return true;
+   }
    case nir_intrinsic_image_load:
       memset(d, 0, sizeof(v[0]));
+      for (unsigned k = 0; k < ARRAY_SIZE(r->texels); k++) {
+         const struct run_texel *at = &r->texels[(r->num_texels + ARRAY_SIZE(r->texels) - 1 - k) % ARRAY_SIZE(r->texels)];
+         if (at->unit != 1 + NUM(0, 0) || at->x != NUM(1, 0) || at->y != NUM(1, 1) || at->bits != bits)
+            continue;
+         memcpy(d, at->value, sizeof(at->value));
+         return true;
+      }
       for (unsigned i = 0; i < n; i++)
          d[i] = nir_const_value_for_float(i == 0 ? 200.0 + NUM(0, 0) : i < 3 ? (double)(int32_t)NUM(1, i - 1) : 1.0, bits);
       return true;
@@ -132,21 +171,28 @@ static bool
 run_tex(struct nir_run *r, nir_tex_instr *t, nir_const_value (*v)[NIR_MAX_VEC_COMPONENTS])
 {
    unsigned index = t->texture_index;
-   double at[2] = { 0, 0 };
+   double at[2] = { 0, 0 }, level = 0;
    for (unsigned i = 0; i < t->num_srcs; i++) {
       nir_def *s = t->src[i].src.ssa;
       if (t->src[i].src_type == nir_tex_src_texture_offset)
          index += nir_const_value_as_uint(v[s->index][0], s->bit_size);
       if (t->src[i].src_type == nir_tex_src_coord)
          for (unsigned k = 0; k < MIN2(s->num_components, 2); k++)
-            at[k] = t->op == nir_texop_txf ? (double)nir_const_value_as_int(v[s->index][k], s->bit_size)
+            at[k] = t->op == nir_texop_txf || t->op == nir_texop_txf_ms ? (double)nir_const_value_as_int(v[s->index][k], s->bit_size)
                                            : nir_const_value_as_float(v[s->index][k], s->bit_size);
+      if ((t->op == nir_texop_txf && t->src[i].src_type == nir_tex_src_lod) || t->src[i].src_type == nir_tex_src_ms_index)
+         level = nir_const_value_as_int(v[s->index][0], s->bit_size);
+   }
+   memset(v[t->def.index], 0, sizeof(v[0]));
+   if (t->op == nir_texop_txs || t->op == nir_texop_query_levels) {
+      for (unsigned i = 0; i < t->def.num_components; i++)
+         v[t->def.index][i].u64 = t->op == nir_texop_txs ? 16 : 4;
+      return true;
    }
    if (nir_tex_instr_is_query(t))
-      return run_stop(r, "no answer for", "a texture's size");
-   memset(v[t->def.index], 0, sizeof(v[0]));
+      return run_stop(r, "no answer for", "a question about a texture");
    for (unsigned i = 0; i < t->def.num_components; i++)
-      v[t->def.index][i] = nir_const_value_for_float(i == 0 ? 100.0 + index : i < 3 ? at[i - 1] : 1.0, t->def.bit_size);
+      v[t->def.index][i] = nir_const_value_for_float(i == 0 ? 100.0 + index : i < 3 ? at[i - 1] : 1.0 + level, t->def.bit_size);
    return true;
 }
 

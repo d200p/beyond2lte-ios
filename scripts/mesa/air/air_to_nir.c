@@ -7907,6 +7907,35 @@ uses_of_module(void *mem_ctx, const struct air_module *m)
    return u;
 }
 
+int
+air_level_units(struct air_ctx *c, unsigned binding)
+{
+   struct air_shader_info *info = c->info;
+   unsigned next = 0;
+   bool image = false;
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if (r->kind != AIR_RESOURCE_IMAGE)
+         continue;
+      if (r->level_of == binding + 1 && r->level == 0)
+         return (int)r->index;
+      image |= !r->level_of && r->index == binding;
+      next = MAX2(next, r->index + 1);
+   }
+   if (!image || next + AIR_LEVEL_UNITS > 32) {
+      air_error(c, "intrinsic: a write of a level chosen at run time, with %u images before its %u units", next, AIR_LEVEL_UNITS);
+      return -1;
+   }
+   info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource, info->num_resources + AIR_LEVEL_UNITS);
+   for (unsigned k = 0; k < AIR_LEVEL_UNITS; k++) {
+      info->resources[info->num_resources++] = (struct air_resource) {
+         .kind = AIR_RESOURCE_IMAGE, .index = next + k, .read = true, .write = true, .level_of = binding + 1, .level = k,
+         .param = ~0u, .name = "(a level)", .raster_order_group = -1, .argbuf_set = ~0u, .argbuf_id = ~0u,
+      };
+   }
+   return (int)next;
+}
+
 /* THE RESERVED SLOT A NULL TEXTURE LIVES IN -- road B of docs/air.md section 3,
  * the frontend's half of it.
  *
@@ -7949,7 +7978,7 @@ air_null_texture_slot(struct air_ctx *c)
    int highest = -1;
    for (unsigned i = 0; i < info->num_resources; i++) {
       const struct air_resource *r = &info->resources[i];
-      if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE)
+      if (r->kind == AIR_RESOURCE_TEXTURE || (r->kind == AIR_RESOURCE_IMAGE && !r->level_of))
          highest = MAX2(highest, (int)r->index);
    }
    unsigned slot = (unsigned)(highest + 1);
