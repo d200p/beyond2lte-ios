@@ -26,6 +26,11 @@ struct b2l_mfc_load {
 	uint32_t frame_bytes;           /* one frame's memory */
 	uint64_t bits;                  /* of the stream, a second; 0: not known yet */
 	bool wide;                      /* ten bits a sample */
+	/*
+	 * round 179: pictures are encoded, not decoded. The one thing measured of that is a car's 1920 x 640 in 6.45 ms at 267 MHz
+	 * (boots 187 to 191), 744 blocks a millisecond where the table below has 1100; reckoned twice, so that 4K at 30 has time left.
+	 */
+	bool encode;
 };
 
 static inline uint32_t
@@ -46,6 +51,9 @@ b2l_mfc_khz_for(const struct b2l_mfc_load *l)
 	blocks = picture * fps * 1000000 / (1000000 - own);
 	if (l->wide) {
 		blocks = blocks * 4 / 3;
+	}
+	if (l->encode) {
+		blocks *= 2;
 	}
 	for (uint32_t i = 0; i < sizeof(most) / sizeof(most[0]); i++) {
 		if (blocks < most[i].blocks) {

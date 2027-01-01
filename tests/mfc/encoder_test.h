@@ -7,26 +7,27 @@
  */
 #define ENC(i) (&enc_inst[i])
 static struct enc_inst {
-	bool live, header, buffers, hevc;
+	bool live, header, buffers, hevc, ten;
 	uint32_t w, h, stride, context, stream, room, pictures, rate, luma, chroma, me, at[2][3], scratch, level, profile;
 } enc_inst[2];
-static struct { bool live, buffers, hevc; uint32_t stride, w, h; } echo;
+static struct { bool live, buffers, hevc, ten; uint32_t stride, w, h; } echo;
 static struct {
 	bool refuse, no_header, no_key, blurred, full, hang, others, nothing;   /* what goes wrong */
-	uint32_t keys, pictures, ms, rate_changes, last_sum, tries, tries_done, hevc_tries, hevc_done;
-	bool never_ended, hevc_never, hevc_wrong;
+	uint32_t keys, pictures, ms, rate_changes, last_sum, tries, tries_done, hevc_tries, hevc_done, ten_tries, ten_done;
+	bool never_ended, hevc_never, hevc_wrong, ten_never, ten_wrong, ten_eight;
 } Q;
 static void
 encoder_fresh(void)
 {
-	const bool never = Q.never_ended, hevc = Q.hevc_never;
+	const bool never = Q.never_ended, hevc = Q.hevc_never, ten = Q.ten_never;
 	memset(enc_inst, 0, sizeof(enc_inst)); memset(&echo, 0, sizeof(echo)); memset(&Q, 0, sizeof(Q));
-	Q.never_ended = never; Q.hevc_never = hevc;
+	Q.never_ended = never; Q.hevc_never = hevc; Q.ten_never = ten;
 }
 bool b2l_try_begin(const char *path); void b2l_try_end(const char *path);
 static bool of_hevc(const char *path) { const bool hevc = !strcmp(path, "/usr/local/lib/.b2l-mfc-enc-hevc"); CHECK(!locked && (hevc || !strcmp(path, "/usr/local/lib/.b2l-mfc-enc"))); return hevc; }
-bool b2l_try_begin(const char *path) { if (of_hevc(path)) { did('h'); Q.hevc_tries++; return !Q.hevc_never; } did('b'); Q.tries++; return !Q.never_ended; }
-void b2l_try_end(const char *path) { if (of_hevc(path)) { did('H'); Q.hevc_done++; } else { did('e'); Q.tries_done++; } }
+static bool of_ten(const char *path) { return !locked && !strcmp(path, "/usr/local/lib/.b2l-mfc-enc-ten"); }
+bool b2l_try_begin(const char *path) { if (of_ten(path)) { did('x'); Q.ten_tries++; return !Q.ten_never; } if (of_hevc(path)) { did('h'); Q.hevc_tries++; return !Q.hevc_never; } did('b'); Q.tries++; return !Q.never_ended; }
+void b2l_try_end(const char *path) { if (of_ten(path)) { did('X'); Q.ten_done++; return; } if (of_hevc(path)) { did('H'); Q.hevc_done++; } else { did('e'); Q.tries_done++; } }
 
 static void
 block_writes(uint32_t at, const uint8_t *from, uint32_t n)
@@ -78,7 +79,8 @@ unit_out(uint8_t *out, const char *head, uint32_t heads, const struct bits *b)
 static void
 tier_level(struct bits *b, uint32_t p)
 {
-	put(b, 0, 2); put(b, p >> 16 & 1, 1); put(b, 1, 5); put(b, 0x60000000, 32); put(b, 0x9, 4); put(b, 0, 32); put(b, 0, 12); put(b, (p >> 8 & 255) * 3, 8);
+	const bool ten = (p & 15) == 3;
+	put(b, 0, 2); put(b, p >> 16 & 1, 1); put(b, ten ? 2 : 1, 5); put(b, ten ? 0x20000000 : 0x60000000, 32); put(b, 0x9, 4); put(b, 0, 32); put(b, 0, 12); put(b, (p >> 8 & 255) * 3, 8);
 }
 static uint32_t
 hevc_header_of(const struct enc_inst *e, uint8_t *out)
@@ -86,14 +88,14 @@ hevc_header_of(const struct enc_inst *e, uint8_t *out)
 	const uint32_t p = R(MFC, MFC_R_E_PROFILE), v = R(MFC, MFC_R_E_SIGNAL_TYPE), w = (e->w + 7) & ~7u, h = (e->h + 7) & ~7u;
 	struct bits b = { { 0 }, 0 };
 	uint32_t n;
-	CHECK((p & 15) == 0 && p >> 17 == 0);           /* Main, eight bits */
+	CHECK(e->ten ? (p & 15) == 3 && p >> 17 == (2 | 2 << 3) : (p & 15) == 0 && p >> 17 == 0);      /* Main, eight bits; Main 10 */
 	put(&b, 0, 4); put(&b, 3, 2); put(&b, 0, 6); put(&b, 0, 3); put(&b, 1, 1); put(&b, 0xffff, 16); tier_level(&b, p); put(&b, 1, 1); ue(&b, 1); ue(&b, 0); ue(&b, 0);
 	put(&b, 0, 6); ue(&b, 0); put(&b, 0, 1); put(&b, 0, 1); put(&b, 1, 1);
 	n = unit_out(out, "\x40\1", 2, &b);
 	b = (struct bits){ { 0 }, 0 };
 	put(&b, 0, 4); put(&b, 0, 3); put(&b, 1, 1); tier_level(&b, p); ue(&b, 0); ue(&b, 1); ue(&b, w); ue(&b, h);
 	put(&b, w != e->w || h != e->h, 1); if (w != e->w || h != e->h) { ue(&b, 0); ue(&b, (w - e->w) / 2); ue(&b, 0); ue(&b, (h - e->h) / 2); }
-	ue(&b, 0); ue(&b, 0); ue(&b, 4); put(&b, 1, 1); ue(&b, 1); ue(&b, 0); ue(&b, 0); ue(&b, 0); ue(&b, 2); ue(&b, 0); ue(&b, 2); ue(&b, 1); ue(&b, 1);
+	ue(&b, e->ten && !Q.ten_eight ? 2 : 0); ue(&b, e->ten && !Q.ten_eight ? 2 : 0); ue(&b, 4); put(&b, 1, 1); ue(&b, 1); ue(&b, 0); ue(&b, 0); ue(&b, 0); ue(&b, 2); ue(&b, 0); ue(&b, 2); ue(&b, 1); ue(&b, 1);
 	put(&b, 0, 1); put(&b, 0, 1); put(&b, 1, 1); put(&b, 0, 1); ue(&b, 0); put(&b, 0, 1); put(&b, 1, 1); put(&b, 1, 1);
 	put(&b, 1, 1); put(&b, 0, 2); put(&b, v >> 31, 1);
 	if (v >> 31) { put(&b, 5, 3); put(&b, v >> 25 & 1, 1); put(&b, v >> 24 & 1, 1); if (v >> 24 & 1) put(&b, v & 0xffffff, 24); }
@@ -113,17 +115,18 @@ encoders_own(uint32_t c)
 static void
 echo_command(uint32_t c)
 {
-	static uint8_t bytes[320 * 192 * 3 / 2 + 16];
-	const uint32_t at = R(MFC, MFC_R_D_CPB_ADDR), n = R(MFC, MFC_R_D_STREAM_SIZE), head = echo.hevc ? 6 : 5;
+	static uint8_t bytes[320 * 192 * 3 + 16];
+	const uint32_t at = R(MFC, MFC_R_D_CPB_ADDR), n = R(MFC, MFC_R_D_STREAM_SIZE), head = echo.hevc ? 6 : 5, row = echo.ten ? 640 : 320;
 	CHECK(echo.live);
 	switch (c) {
 	case MFC_H2R_SEQ_HEADER:
 		block_reads(at, bytes, n + 1);
 		CHECK(!memcmp(bytes, echo.hevc ? "\0\0\0\1\x40" : "\0\0\0\1\x67", 5) && bytes[n] == 0);
-		echo.w = 320; echo.h = 192;
+		echo.w = 320; echo.h = 192; CHECK(R(MFC, MFC_R_PIXEL_FORMAT) == (echo.ten ? 16 : 0));
+		if (echo.ten) R(MFC, MFC_R_D_DECODED_PROFILE) = 2u << 16 | 2u << 19;
 		R(MFC, MFC_R_D_DISPLAY_WIDTH) = 320; R(MFC, MFC_R_D_DISPLAY_HEIGHT) = 192; R(MFC, MFC_R_D_DISPLAY_CROP1) = R(MFC, MFC_R_D_DISPLAY_CROP2) = 0;
 		R(MFC, MFC_R_D_MIN_NUM_DPB) = 2; R(MFC, MFC_R_D_MIN_NUM_MV) = 3; R(MFC, MFC_R_D_MIN_SCRATCH) = 100000;
-		R(MFC, MFC_R_D_MIN_FIRST_PLANE) = 320 * 192; R(MFC, MFC_R_D_MIN_SECOND_PLANE) = 320 * 96;
+		R(MFC, MFC_R_D_MIN_FIRST_PLANE) = row * 192; R(MFC, MFC_R_D_MIN_SECOND_PLANE) = row * 96;
 		CHECK(R(MFC, MFC_R_D_DEC_OPTIONS) & (1u << 3));
 		answer(MFC_R2H_SEQ_DONE, 0);
 		return;
@@ -134,13 +137,13 @@ echo_command(uint32_t c)
 	case MFC_H2R_NAL_START: {
 		const uint32_t dyn = R(MFC, MFC_R_D_DYNAMIC_LOWER);
 		uint32_t s = 0;
-		CHECK(echo.buffers && dyn != 0 && n == head + 320 * 192 * 3 / 2);
+		CHECK(echo.buffers && dyn != 0 && n == head + row * 192 * 3 / 2);
 		while (!(dyn & (1u << s))) s++;
 		block_reads(at, bytes, n);
 		CHECK(!memcmp(bytes, "\0\0\0\1", 4) && (echo.hevc ? bytes[4] == 0x26 || bytes[4] == 0x02 : bytes[4] == 0x65 || bytes[4] == 0x41));
 		const uint32_t y = R(MFC, MFC_R_D_FIRST_DPB0 + 4 * s), uv = R(MFC, MFC_R_D_SECOND_DPB0 + 4 * s);
-		for (uint32_t i = 0; i < 192; i++) block_writes(y + i * echo.stride, bytes + head + i * 320, 320);
-		for (uint32_t i = 0; i < 96; i++) block_writes(uv + i * echo.stride, bytes + head + (192 + i) * 320, 320);
+		for (uint32_t i = 0; i < 192; i++) block_writes(y + i * echo.stride, bytes + head + i * row, row);
+		for (uint32_t i = 0; i < 96; i++) block_writes(uv + i * echo.stride, bytes + head + (192 + i) * row, row);
 		R(MFC, MFC_R_D_DECODED_FIRST) = y; R(MFC, MFC_R_D_DECODED_STATUS) = 1; R(MFC, MFC_R_D_DISPLAY_STATUS) = 1;
 		R(MFC, MFC_R_D_DISPLAY_FIRST) = y; R(MFC, MFC_R_D_DISPLAY_SECOND) = uv; R(MFC, MFC_R_D_RET_TAG_TOP) = R(MFC, MFC_R_D_PICTURE_TAG);
 		R(MFC, MFC_R_D_USED_LOWER) = 1u << s;
@@ -154,7 +157,8 @@ echo_command(uint32_t c)
 	}
 	CHECK(!"the echo's command");
 }
-static uint8_t last_blocks[3];                  /* the first row's last sample of the last block, and the colour's two */
+static bool echo_of_ten(void) { for (int i = 0; i < 2; i++) if (ENC(i)->live && ENC(i)->ten && ENC(i)->w == 320) return true; return false; }
+static uint8_t last_blocks[4];                  /* the first row's last sample of the last block, and the colour's two */
 static uint32_t enc_sum(uint32_t sum, const uint8_t *p, uint32_t n) { for (uint32_t i = 0; i < n; i++) sum = (sum ^ p[i]) * 16777619u; return sum; }
 static void
 encoder_command(uint32_t c)
@@ -166,7 +170,7 @@ encoder_command(uint32_t c)
 		for (int i = 0; i < 1024; i++) CHECK(zero[i] == 0);
 		if (R(MFC, MFC_R_CODEC_TYPE) == 0 || R(MFC, MFC_R_CODEC_TYPE) == 17) {          /* the self-test's decoder */
 			CHECK(!echo.live && size == MFC_SESSION_CONTEXT);
-			memset(&echo, 0, sizeof(echo)); echo.live = true; echo.hevc = R(MFC, MFC_R_CODEC_TYPE) == 17;
+			memset(&echo, 0, sizeof(echo)); echo.live = true; echo.hevc = R(MFC, MFC_R_CODEC_TYPE) == 17; echo.ten = echo_of_ten();
 			R(MFC, MFC_R_RET_INSTANCE_ID) = 5;
 		} else {
 			const bool hevc = R(MFC, MFC_R_CODEC_TYPE) == (26 | 1 << 16);
@@ -189,7 +193,8 @@ encoder_command(uint32_t c)
 		uint8_t header[200];
 		CHECK(!e->header);
 		e->w = R(MFC, MFC_R_E_WIDTH); e->h = R(MFC, MFC_R_E_HEIGHT); e->stride = R(MFC, MFC_R_E_STRIDE_FIRST);
-		CHECK(e->w >= 128 && e->h >= 128 && e->stride >= e->w && e->stride == R(MFC, MFC_R_E_STRIDE_SECOND) && R(MFC, MFC_R_PIXEL_FORMAT) == 0);
+		e->ten = R(MFC, MFC_R_PIXEL_FORMAT) == 16; CHECK(e->ten ? e->hevc : R(MFC, MFC_R_PIXEL_FORMAT) == 0);
+		CHECK(e->w >= 128 && e->h >= 128 && e->stride >= e->w * (e->ten ? 2 : 1) && e->stride == R(MFC, MFC_R_E_STRIDE_SECOND));
 		e->stream = R(MFC, MFC_R_E_STREAM_ADDR); e->room = R(MFC, MFC_R_E_STREAM_SIZE_OF); e->rate = R(MFC, MFC_R_E_RC_BIT_RATE);
 		CHECK((e->stream & 15) == 0 && (e->room & 511) == 0 && e->room >= 512 << 10 && R(MFC, MFC_R_E_STREAM_OFFSET) == 0);
 		CHECK(e->stream >= e->context + 0x19000 || e->context >= e->stream + e->room);
@@ -214,6 +219,7 @@ encoder_command(uint32_t c)
 	case MFC_H2R_INIT_BUFFERS: {
 		CHECK(e->header && !e->buffers);
 		e->luma = ((e->w + 63) & ~63u) * ((e->h + 31) & ~31u) + 64; e->chroma = (e->luma - 64) / 2 + 64; e->me = e->hevc ? hevc_me(e->w, e->h) : enc_me(e->w, e->h);
+		if (e->ten) e->luma = e->chroma = ((e->w + 63) & ~63u) * ((e->h + 31) & ~31u) + ((e->w + 31) / 32 * 8 + 15 & ~15u) * ((e->h + 31) & ~31u) + 64;
 		e->scratch = R(MFC, MFC_R_E_SCRATCH_ADDR);
 		CHECK(R(MFC, MFC_R_E_SCRATCH_SIZE) >= 300001);
 		block_fills(e->scratch, 0x5c, 300001);
@@ -230,10 +236,10 @@ encoder_command(uint32_t c)
 		return;
 	}
 	case MFC_H2R_NAL_START: {
-		static uint8_t row[8192], raw[6 + 320 * 192 * 3 / 2];
+		static uint8_t row[8192], raw[6 + 320 * 192 * 3];
 		const uint32_t y = R(MFC, MFC_R_E_SOURCE_FIRST), uv = R(MFC, MFC_R_E_SOURCE_SECOND), rows = (e->h + 15) & ~15u, small = e->w == 320 && e->h == 192;
 		const bool key = R(MFC, MFC_R_E_FRAME_INSERTION) == 1 && !(Q.no_key && e->pictures != 0);
-		const uint32_t head = e->hevc ? 6 : 5;
+		const uint32_t head = e->hevc ? 6 : 5, own = e->w * (e->ten ? 2 : 1), across = ((e->w + 15) & ~15u) * (e->ten ? 2 : 1);
 		uint32_t n = head, sum = 2166136261u;
 		CHECK(e->buffers && y != 0 && uv != 0 && ((y | uv) & 255) == 0 && R(MFC, MFC_R_E_STREAM_ADDR) == e->stream && R(MFC, MFC_R_E_STREAM_SIZE_OF) == e->room);
 		CHECK((e->pictures != 0 || key) && R(MFC, MFC_R_E_TIME_DELTA) >= 1 && R(MFC, MFC_R_E_TIME_DELTA) <= 1000 && R(MFC, MFC_R_E_SLICE_MODE) == 0);
@@ -248,13 +254,14 @@ encoder_command(uint32_t c)
 		if (Q.refuse) { answer(MFC_R2H_ERR, 78); return; }
 		if (Q.full) { answer(16, 0); return; }
 		for (uint32_t i = 0; i < rows * 3 / 2; i++) {   /* whole blocks: the rows below the picture too */
-			block_reads(i < rows ? y + i * e->stride : uv + (i - rows) * e->stride, row, (e->w + 15) & ~15u);
-			if (small) { memcpy(raw + n, row, e->w); n += e->w; }
-			sum = enc_sum(sum, row, e->w);
-			if (i == 0) last_blocks[0] = row[((e->w + 15) & ~15u) - 1];
-			if (i == rows) { last_blocks[1] = row[((e->w + 15) & ~15u) - 2]; last_blocks[2] = row[((e->w + 15) & ~15u) - 1]; }
+			block_reads(i < rows ? y + i * e->stride : uv + (i - rows) * e->stride, row, across);
+			if (small) { memcpy(raw + n, row, own); n += own; }
+			sum = enc_sum(sum, row, own);
+			if (i == 0) { last_blocks[0] = row[across - 1]; last_blocks[3] = row[across - 2]; }
+			if (i == rows) { last_blocks[1] = row[across - 2]; last_blocks[2] = row[across - 1]; }
 		}
 		block_reads(uv + rows / 2 * e->stride, row, 64);        /* and a little ahead */
+		if (Q.ten_wrong && e->ten && e->pictures == 4) for (uint32_t i = head + 1; i < n; i += 2) raw[i] = (uint8_t)(raw[i] + 12);
 		if ((Q.blurred || (Q.hevc_wrong && e->hevc)) && e->pictures == 2) for (uint32_t i = head; i < n; i++) raw[i] = (uint8_t)(raw[i] + 12);
 		if (!small) { memcpy(raw + n, &sum, 4); n += 4; }
 		memcpy(raw, "\0\0\0\1", 4); raw[4] = e->hevc ? (key ? 0x26 : 0x02) : key ? 0x65 : 0x41; if (e->hevc) raw[5] = 1;

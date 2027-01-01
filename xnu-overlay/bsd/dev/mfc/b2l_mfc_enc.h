@@ -20,6 +20,9 @@
  * Its choices are those Samsung's own library for Android makes for a phone's camera (LineageOS, hardware/samsung_slsi openmax,
  * Apache-2.0: facts). For H.264 not one register is written otherwise than before, nor in another order.
  *
+ * Round 179: HEVC of ten bits a sample (Main 10) for films in HDR: pictures of two bytes a sample with the ten bits on top (P010), the
+ * depths beside the profile, and larger copies of the pictures for the firmware, which keeps eight bits and two apart. Nothing else.
+ *
  * tests/test_mfc_enc.py runs it against a made-up firmware that checks every rule here.
  */
 #ifndef B2L_MFC_ENC_H
@@ -100,6 +103,7 @@
 #define MFC_ENC_BASELINE        3u              /* the firmware's numbers: constrained baseline, main, high */
 #define MFC_ENC_MAIN            1u
 #define MFC_ENC_HIGH            2u
+#define MFC_ENC_MAIN10          (3u | 2u << 17 | 2u << 20)      /* HEVC: the profile, and luma's and chroma's bits over eight */
 #define MFC_ENC_CONTEXT         0x19000u        /* the firmware's notes for an H.264 encoder: 100 KB */
 #define MFC_ENC_CONTEXT_HEVC    0xC800u         /* for an HEVC one, at the same place */
 #define MFC_ENC_DPB_MAX         16u
@@ -122,6 +126,7 @@ struct mfc_enc_settings {
 	uint32_t full_range;            /* the samples go from 0 to 255 */
 	uint32_t primaries, transfer, matrix;   /* the standard's numbers; 0: not said */
 	bool hevc;                      /* HEVC, Main: `profile` is not looked at */
+	bool ten;                       /* and Main 10 of it: samples of two bytes, the ten bits on top; y_stride is in bytes still */
 	uint32_t tier;                  /* HEVC: 1: the level's high tier, for its larger rates (mfc_enc_settle) */
 };
 
@@ -209,6 +214,9 @@ mfc_enc_settle(struct mfc_enc_settings *s)
 {
 	uint32_t least;
 
+	if (s->ten && (!s->hevc || s->y_stride < 2 * MFC_ROUND_UP(s->width, 16) || (uint64_t)s->width * s->height > 2048ull * 1152)) {
+		return false;                   /* (4K of ten bits is 25 MB a picture: the block has 16 for each, b2l_sysmmu.h) */
+	}
 	if (s->width < MFC_ENC_SIDE_MIN || s->height < MFC_ENC_SIDE_MIN || s->width > MFC_STREAM_MAX_SIDE || s->height > MFC_STREAM_MAX_SIDE ||
 	    ((s->width | s->height) & 1) != 0 || (uint64_t)s->width * s->height > 4096ull * 2304 || s->y_stride != s->uv_stride ||
 	    s->y_stride < MFC_ROUND_UP(s->width, 16) || (s->y_stride & 15) != 0 || s->y_stride > 8192 ||
@@ -278,7 +286,7 @@ mfc_enc_stream_buffer(const struct mfc_enc *e, const struct mfc_io *io)
 static inline void
 mfc_enc_write_hevc(const struct mfc_enc_settings *s, const struct mfc_io *io)
 {
-	io->wr(io->ctx, MFC_R_E_PROFILE, s->tier << 16 | s->level << 8);        /* Main is 0; eight bits */
+	io->wr(io->ctx, MFC_R_E_PROFILE, s->tier << 16 | s->level << 8 | (s->ten ? MFC_ENC_MAIN10 : 0));        /* Main is 0; eight bits */
 	/*
 	 * The device tree's first value, less a second reference (2: half as fast) and P pictures written as B ones (13): blocks
 	 * down to 8 x 8 (0), a key picture is an IDR one (3, 4: 2), the loop filter on, also across slices (9), layers' numbers
@@ -288,7 +296,7 @@ mfc_enc_write_hevc(const struct mfc_enc_settings *s, const struct mfc_io *io)
 	io->wr(io->ctx, MFC_R_E_HEVC_REFRESH, 0);
 	io->wr(io->ctx, MFC_R_E_HEVC_LF_BETA, 0);
 	io->wr(io->ctx, MFC_R_E_HEVC_LF_TC, 0);
-	io->wr(io->ctx, MFC_R_E_HEVC_OPTIONS_2, 0);             /* nothing said of the light: these are pictures of eight bits */
+	io->wr(io->ctx, MFC_R_E_HEVC_OPTIONS_2, 0);             /* nothing said of the light: of eight bits it is not, HLG needs no word */
 }
 
 static inline void
@@ -313,7 +321,7 @@ mfc_enc_write_settings(const struct mfc_enc_settings *s, const struct mfc_io *io
 	io->wr(io->ctx, MFC_R_E_SLICE_SIZE_BITS, 0);
 	io->wr(io->ctx, MFC_R_E_IR_SIZE, 0);
 	io->wr(io->ctx, MFC_R_E_ENC_OPTIONS, 0);                /* no picture is left out; the header by itself, not before the first one */
-	io->wr(io->ctx, MFC_R_PIXEL_FORMAT, 0);                 /* NV12, 8 bits */
+	io->wr(io->ctx, MFC_R_PIXEL_FORMAT, s->ten ? MFC_PIXELS_P010 : 0);      /* NV12, 8 bits */
 	io->wr(io->ctx, MFC_R_E_PADDING, 0);
 	/* the rate: kept picture by picture (bit 9) and inside one (bit 8), by the time that really passes (bit 20) */
 	io->wr(io->ctx, MFC_R_E_RC_CONFIG, 0x4000 | 1u << 20 | 1u << 9 | 1u << 8 | 29);
@@ -416,6 +424,10 @@ mfc_enc_open(struct mfc_enc *e, const struct mfc_io *io, const struct mfc_enc_se
 		const uint32_t wide = (set->width + 31) / 32, high = (set->height + 31) / 32;
 
 		e->me = (uint32_t)MFC_ROUND_UP((wide + 3) * (high + 3) * 32 + (high * 128 + 2304) * (wide + 3) / 4, 256);
+		if (set->ten) {         /* the two bits beside the eight, a quarter of a byte each; and as much for the chroma as for the luma */
+			plane += (uint32_t)MFC_ROUND_UP(wide * 8, 16) * high * 32;
+			e->luma = e->chroma = plane + 64;
+		}
 	}
 	e->scratch = (uint32_t)MFC_ROUND_UP(e->scratch, 256);
 	e->codec_bytes = e->scratch + e->dpb * (e->luma + e->chroma + e->me);

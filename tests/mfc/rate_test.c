@@ -101,6 +101,13 @@ main(void)
 	l.bits = 120000000; CHECK(b2l_mfc_khz_for(&l) == 400000);
 	l.bits = 180000000; CHECK(b2l_mfc_khz_for(&l) == 534000);
 	l.bits = 400000000; CHECK(b2l_mfc_khz_for(&l) == 666000);
+	/* encoding (round 179): twice the work of decoding. 1080p stays at the rate a car's picture has, 4K at 30 does not. */
+	l = (struct b2l_mfc_load){ .width = 1920, .height = 1080, .fps = 30, .frame_bytes = 3133440, .encode = true };
+	CHECK(b2l_mfc_khz_for(&l) == 267000);
+	l.wide = true; l.frame_bytes *= 2; CHECK(b2l_mfc_khz_for(&l) == 267000);
+	l.wide = false; l.frame_bytes /= 2; l.fps = 60; CHECK(b2l_mfc_khz_for(&l) == 267000);
+	l = (struct b2l_mfc_load){ .width = 3840, .height = 2160, .fps = 30, .frame_bytes = 12600000, .encode = true };
+	CHECK(b2l_mfc_khz_for(&l) == 534000);
 	/* more of anything is never slower */
 	for (uint32_t w = 64; w <= 4096; w += 224) for (uint32_t fps = 1; fps < 250; fps += 7) {
 		struct b2l_mfc_load a = { .width = w, .height = w * 9 / 16, .fps = fps, .frame_bytes = w * w }, b = a;

@@ -4,7 +4,7 @@
  * (EBUSY: taken; ENXIO: the block could not be started, or what it encodes is not right; ENOENT: no such block here), and
  * without either its pictures are the software encoder's. The pictures are IOSurfaces of two planes, 8-bit 4:2:0, read where
  * they are (one whose rows do not suit the block is copied first); the bytes are copied out as the firmware writes them
- * (Annex B).
+ * (Annex B). Since round 179 HEVC of ten bits too: its pictures are 'x420' or 'xf20'.
  */
 #ifndef B2L_MFC_ENC_DEV_H
 #define B2L_MFC_ENC_DEV_H
@@ -29,6 +29,7 @@ struct b2l_mfc_enc_open {
 	uint8_t header[B2L_MFC_ENC_HEADER_MAX]; /* out: (HEVC: VPS,) SPS and PPS, Annex B */
 };
 #define B2L_MFC_ENC_HEVC        0x100u          /* a profile: HEVC's Main (a kernel from before it answers EINVAL) */
+#define B2L_MFC_ENC_HEVC10      0x101u          /* Main 10 (the same) */
 
 struct b2l_mfc_enc_frame {
 	uint64_t stream;                /* in: where the bytes go: stream_room of them */

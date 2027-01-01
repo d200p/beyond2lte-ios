@@ -61,7 +61,7 @@ void test_reset_decoder(void)
 """
 encoder = (DEV / "b2l_mfc_enc.c").read_text(encoding="utf-8") + """
 void test_reset_encoder(void);
-void test_reset_encoder(void) { memset(places, 0, sizeof(places)); tested = UNTESTED; testing = false; sessions_said = 0; memset(&beside, 0, sizeof(beside)); hevc_tested = UNTESTED; hevc_testing = false; }
+void test_reset_encoder(void) { memset(places, 0, sizeof(places)); tested = UNTESTED; testing = false; sessions_said = 0; memset(&beside, 0, sizeof(beside)); memset(hevc_tested, 0, sizeof(hevc_tested)); hevc_testing = false; }
 """
 BLOCK, DECODER, ENCODER = "block", "decoder", "encoder"
 MUTANTS = [
@@ -105,12 +105,19 @@ MUTANTS = [
     ("frames of a dead block given back", DECODER, "if ((slot_has & (1u << i)) && !dead) {", "if (slot_has & (1u << i)) {"),
     ("the clocks stopped under the other client", DECODER, "if (--users == 0 && !dead) {", "if (--users >= 0 && !dead) {".replace(">= 0", "+ 1 != 0")),
     ("the page after a picture left there", BLOCK, "\tif (!there) {\n\t\ttake(at, B2L_SYSMMU_PAGE);\n", "\tif (!there) {\n"),
-    ("HEVC without its test", ENCODER, "test = hevc_testing = true;", "hevc_tested = RIGHT;"),
+    ("HEVC without its test", ENCODER, "test = hevc_testing = true;", "hevc_tested[which] = RIGHT;"),
     ("HEVC tried while a car's picture is encoded", ENCODER, "if (places[i].open && for_a_car(&places[i])) {", "if (0) {"),
-    ("HEVC tried over the other client's place", ENCODER, "e = self_test(true, p, &beside);", "e = self_test(true, &places[0], &places[1]);"),
+    ("HEVC tried over the other client's place", ENCODER, "e = self_test(true, ten, p, &beside);", "e = self_test(true, ten, &places[0], &places[1]);"),
     ("a car's picture asks for a clock", ENCODER, "\tif (!for_a_car(p)) {\n\t\tb2l_mfc_worked();", "\tif (1) {\n\t\tb2l_mfc_wants(1 + place_no(p), 400000);\n\t\tb2l_mfc_worked();"),
     ("a large film's clock never given back", ENCODER, "\t\tb2l_mfc_wants(1 + place_no(p), 0);\n", ""),
-    ("HEVC that is wrong let through", ENCODER, "hevc_tested = e == 0 ? RIGHT : WRONG;", "hevc_tested = RIGHT;"),
+    ("HEVC that is wrong let through", ENCODER, "hevc_tested[which] = e == 0 ? RIGHT : WRONG;", "hevc_tested[which] = RIGHT;"),
+    ("ten bits known by eight's test", ENCODER, "return o->profile == B2L_MFC_ENC_HEVC ? MAIN : o->profile == B2L_MFC_ENC_HEVC10 ? MAIN10 : HEVCS;", "return o->profile == B2L_MFC_ENC_HEVC || o->profile == B2L_MFC_ENC_HEVC10 ? MAIN : HEVCS;"),
+    ("ten bits tested as eight", ENCODER, "e = self_test(true, ten, p, &beside);", "e = self_test(true, false, p, &beside);"),
+    ("a header of eight bits let through as ten", ENCODER, "|| mfc_stream_wide(&probe) != ten) {", ") {"),
+    ("ten bits looked at as eight", ENCODER, "(ten ? wrong_by_ten : wrong_by)", "(ten && n > 9 ? wrong_by_ten : wrong_by)"),
+    ("a picture of eight bits read as ten", ENCODER, "ten ? f->format != FORMAT_X420 && f->format != FORMAT_XF20 : ", ""),
+    ("half of a sample after the last one", ENCODER, "s->height, rows, bytes);", "s->height, rows, 1);"),
+    ("ten bits though they are switched off", ENCODER, "hevc == 0 || ten == 0 ? WRONG : UNTESTED;", "hevc == 0 ? WRONG : UNTESTED;"),
     ("no page after a picture", ENCODER, "\t(void)b2l_mfc_tail((uint32_t)region, f.bytes, true);\n", ""),
     ("a picture left in the CPU's cache", ENCODER, "\tb2l_mfc_out(f.memory, f.bytes);", "\t//"),
     ("the stream read from the CPU's cache", ENCODER, "\tb2l_mfc_out(stream, r.bytes);           /* the block", "\t/* the block"),
@@ -122,9 +129,9 @@ MUTANTS = [
     ("a surface kept after its picture", ENCODER, "\tb2l_mfc_frame_done(f.hold);\n\tif (e != 0) {", "\tif (e != 0) {"),
     ("a surface left where the block reads", ENCODER, "\t\tb2l_mfc_region_take((uint32_t)region, f.bytes);\n", ""),
     ("a dead block's memory given back", ENCODER, "\tif (!b2l_mfc_is_dead()) {\n\t\tif (p->codec != NULL) {", "\tif (1) {\n\t\tif (p->codec != NULL) {"),
-    ("planes a row short", ENCODER, "f->y_room < (uint64_t)f->y_stride * (height - 1) + width ||", ""),
+    ("planes a row short", ENCODER, "f->y_room < (uint64_t)f->y_stride * (height - 1) + row ||", ""),
     ("rows of the other plane read as luma", ENCODER, "f->y_room >= (uint64_t)f->y_stride * rows && ", ""),
-    ("no last row under a copy", ENCODER, "memcpy(to, to - to_stride, MFC_ROUND_UP(width, 16));", ";"),
+    ("no last row under a copy", ENCODER, "memcpy(to, to - to_stride, across);", ";"),
     ("a copy left in the CPU's cache", ENCODER, "\tb2l_mfc_out(p->copy_at, ", "\t(void)("),
     ("a copy never given back", ENCODER, "\t\tif (p->copy != NULL) {\n\t\t\tb2l_mfc_region_take", "\t\tif (0) {\n\t\t\tb2l_mfc_region_take"),
 ]

@@ -74,6 +74,7 @@ void b2l_mfc_dead(const char *when);
 const struct mfc_io *b2l_mfc_io(void);
 int b2l_mfc_region_give(void *descriptor, uint32_t bytes);
 void b2l_mfc_region_take(uint32_t region, uint32_t bytes);
+#define B2L_MFC_HEVC10          2u      /* a codec for the next two: HEVC of ten bits (MFC_SELFTEST_HEVC10) */
 uint32_t b2l_mfc_rows(uint32_t codec);  /* the decoder's rows are a multiple of this */
 int b2l_mfc_codec_known(uint32_t codec);        /* its decoder tested, now if not before: 0 right, EBUSY and ENOMEM ask again, else wrong */
 

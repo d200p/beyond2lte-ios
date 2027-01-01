@@ -228,13 +228,13 @@ test_encoder_hevc(void)
 	CHECK(enc_session(0, film, 1920, 1080, &o) == 0 && !enc_inst[0].hevc && ectl(0, B2L_MFC_ENC_CLOSE, NULL) == 0);
 	/* 4K asks for a quicker clock and gives it back; and the memory is not to rest while it goes on */
 	const uint32_t large = surface_make(3840, 3840, 2160, 2160, 0x34323076);
-	CHECK(hevc_session(0, large, 3840, 2160, 24000000, 30, &o) == 0 && enc_inst[0].level == 50 && rate_khz == 400000);
+	CHECK(hevc_session(0, large, 3840, 2160, 24000000, 30, &o) == 0 && enc_inst[0].level == 50 && rate_khz == 534000);
 	drawn_on(large, 3); sum = cpu_sum(large, 3840, 2160);
 	CHECK(enc_picture(0, large, 0, 0, &f) == 0 && !memcmp(enc_out + 6, &sum, 4) && b2l_mfc_heavy() && F.faults == 0);
 	/* beside a car's picture, which asks for nothing and is as it was */
 	snprintf(caller, sizeof(caller), "airplayd"); CHECK(eopen(1) == 0 && Q.tries == 1);
 	const uint32_t car = surface_make(1920, 1920, 640, 640, 0x34323066);
-	CHECK(enc_session(1, car, 1920, 640, &o) == 0 && enc_inst[1].live && !enc_inst[1].hevc && rate_khz == 400000);
+	CHECK(enc_session(1, car, 1920, 640, &o) == 0 && enc_inst[1].live && !enc_inst[1].hevc && rate_khz == 534000);
 	drawn_on(car, 9); sum = cpu_sum(car, 1920, 640);
 	CHECK(enc_picture(1, car, 0, 0, &f) == 0 && !memcmp(enc_out + 5, &sum, 4));
 	const uint32_t asked = rates_asked;
@@ -282,4 +282,74 @@ test_encoder_hevc(void)
 	const uint32_t film6 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
 	CHECK(hevc_session(0, film6, 1920, 1080, 8000000, 30, &o) == ENXIO && Q.hevc_tries == 0 && enc_session(0, film6, 1920, 1080, &o) == 0);
 	eclose(0);
+}
+
+/* round 179: ten bits a sample, for films in HDR: a test and a mark of its own; whatever becomes of it, HEVC of eight bits is as it was */
+static int
+ten_session(uint32_t n, uint32_t surface, uint32_t w, uint32_t h, struct b2l_mfc_enc_open *o)
+{
+	*o = (struct b2l_mfc_enc_open){ .abi = B2L_MFC_ENC_ABI, .surface = surface, .width = w, .height = h, .bitrate = 12000000, .fps = 30, .profile = B2L_MFC_ENC_HEVC10,
+		.primaries = 9, .transfer = 18, .matrix = 9 };
+	return ectl(n, B2L_MFC_ENC_OPEN, o);
+}
+
+static void
+test_encoder_ten(void)
+{
+	struct b2l_mfc_enc_open o;
+	struct b2l_mfc_enc_frame f;
+	uint32_t sum;
+
+	phone("a film in HDR"); snprintf(caller, sizeof(caller), "cameracaptured"); b2l_mfc_init(); CHECK(eopen(0) == 0);
+	const uint32_t film = surface_make(3840, 1920, 1080, 1088, 0x78343230), full = surface_make(3840, 1920, 1080, 1088, 0x78663230),
+	    eight = surface_make(3840, 1920, 1080, 1088, 0x34323076), thin = surface_make(1920, 1920, 1080, 1088, 0x78343230);
+	CHECK(ten_session(0, eight, 1920, 1080, &o) == ENXIO && Q.ten_tries == 1 && Q.ten_done == 1 && SAID("encoder: HEVC of ten bits: RIGHT") && Q.hevc_tries == 0);
+	CHECK(SAID("encoder: self-test: 8 of 8 pictures right, the worst by 0") && !SAID("encoder: HEVC: "));
+	CHECK(hevc_session(0, film, 1920, 1080, 8000000, 30, &o) == ENXIO && Q.hevc_tries == 1 && enc_session(0, film, 1920, 1080, &o) == ENXIO);
+	CHECK(ten_session(0, thin, 1920, 1080, &o) == ENXIO);           /* rows of half the bytes */
+	CHECK(ten_session(0, film, 1920, 1080, &o) == 0 && Q.ten_tries == 1 && enc_inst[0].ten && enc_inst[0].stride == 3840 && enc_inst[0].level == 40 && reachable() == 0 && F.faults == 0);
+	CHECK((R(MFC, MFC_R_E_PROFILE) & 0xff00ff) == 0x240003 && (R(MFC, MFC_R_E_SIGNAL_TYPE) & 0x03ffffff) == 0x01091209 && rate_khz == 267000);
+	CHECK(SAID("cameracaptured: HEVC of ten bits, 1920x1080 in rows of 3840") && SAID("levels 64 to 940, colours 9 18 9"));
+	for (uint32_t i = 0; i < 4; i++) {
+		drawn_on(film, i + 1); sum = cpu_sum(film, 3840, 1088);
+		CHECK(enc_picture(0, film, i == 2, 0, &f) == 0 && f.is_key == (i == 0 || i == 2) && !memcmp(enc_out + 6, &sum, 4) && F.faults == 0 && surfaces[film].holds == 0);
+	}
+	CHECK(enc_picture(0, eight, 0, 0, &f) == ENXIO && enc_picture(0, full, 0, 0, &f) == 0 && ectl(0, B2L_MFC_ENC_CLOSE, NULL) == 0);
+	CHECK(ten_session(0, full, 1920, 1080, &o) == 0 && (R(MFC, MFC_R_E_SIGNAL_TYPE) & 0x03ffffff) == 0x03091209 && ectl(0, B2L_MFC_ENC_CLOSE, NULL) == 0);
+	/* rows the block cannot read where they are: the copy goes on with whole samples of two bytes */
+	const uint32_t tight = surface_make(3820, 1910, 1080, 1080, 0x78343230);
+	CHECK(ten_session(0, tight, 1910, 1080, &o) == 0 && enc_inst[0].stride == 3840);
+	drawn_on(tight, 5);
+	const uint8_t *y = surfaces[tight].cpu + surfaces[tight].yo, *uv = surfaces[tight].cpu + surfaces[tight].uvo;
+	sum = 2166136261u;
+	for (uint32_t r = 0; r < 1088; r++) sum = enc_sum(sum, y + (r < 1080 ? r : 1079) * 3820, 3820);
+	for (uint32_t r = 0; r < 544; r++) sum = enc_sum(sum, uv + (r < 540 ? r : 539) * 3820, 3820);
+	CHECK(enc_picture(0, tight, 0, 0, &f) == 0 && !memcmp(enc_out + 6, &sum, 4) && surfaces[tight].holds == 0 && F.faults == 0);
+	CHECK(last_blocks[0] == y[3819] && last_blocks[3] == y[3818] && y[3818] != y[3819] && last_blocks[1] == uv[3818] && last_blocks[2] == uv[3819]);
+	CHECK(ectl(0, B2L_MFC_ENC_CLOSE, NULL) == 0);
+	/* 4K of ten bits is not taken */
+	const uint32_t large = surface_make(7680, 3840, 2160, 2160, 0x78343230);
+	CHECK(ten_session(0, large, 3840, 2160, &o) == EINVAL);
+	eclose(0); CHECK(enc_reachable() == 0 && reachable() == 0 && live() == 2 + 6 && allocations == 0);
+
+	/* wrong by what eight bits would not be (the lowest byte alone), or a header that says eight: not used, and eight bits are */
+	for (int how = 0; how < 2; how++) {
+		phone("ten bits that come out wrong"); snprintf(caller, sizeof(caller), "cameracaptured"); *(how ? &Q.ten_eight : &Q.ten_wrong) = true; b2l_mfc_init(); CHECK(eopen(0) == 0);
+		const uint32_t film2 = surface_make(3840, 1920, 1080, 1088, 0x78343230), film3 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+		CHECK(ten_session(0, film2, 1920, 1080, &o) == ENXIO && SAID("HEVC of ten bits: NOT RIGHT") && enc_reachable() == 0 && live() == 2 + 2 && allocations == 0);
+		CHECK(ten_session(0, film2, 1920, 1080, &o) == ENXIO && Q.ten_tries == 1 && hevc_session(0, film3, 1920, 1080, 8000000, 30, &o) == 0 && enc_picture(0, film3, 0, 0, &f) == 0);
+		eclose(0);
+	}
+	phone("a decoder that does not read ten bits"); snprintf(caller, sizeof(caller), "cameracaptured"); F.wrong10 = true; b2l_mfc_init(); CHECK(eopen(0) == 0);
+	const uint32_t film4 = surface_make(3840, 1920, 1080, 1088, 0x78343230);
+	CHECK(ten_session(0, film4, 1920, 1080, &o) == ENXIO && Q.ten_done == 1); eclose(0);
+	for (int which = 0; which < 3; which++) {
+		phone("ten bits switched off"); snprintf(caller, sizeof(caller), "cameracaptured"); *(which == 0 ? &arg_enc_ten : which == 1 ? &arg_ten : &arg_hevc) = 0; b2l_mfc_init();
+		const uint32_t film5 = surface_make(3840, 1920, 1080, 1088, 0x78343230), film6 = surface_make(1920, 1920, 1080, 1088, 0x34323066);
+		CHECK(eopen(0) == 0 && ten_session(0, film5, 1920, 1080, &o) == ENXIO && Q.ten_tries == (which == 1));
+		CHECK(hevc_session(0, film6, 1920, 1080, 8000000, 30, &o) == (which == 2 ? ENXIO : 0)); eclose(0);
+	}
+	phone("ten bits' last tries never ended"); snprintf(caller, sizeof(caller), "cameracaptured"); Q.ten_never = true; b2l_mfc_init(); CHECK(eopen(0) == 0);
+	const uint32_t film7 = surface_make(3840, 1920, 1080, 1088, 0x78343230);
+	CHECK(ten_session(0, film7, 1920, 1080, &o) == ENXIO && SAID("TRIES OF HEVC of ten bits NEVER ENDED") && Q.ten_done == 0); eclose(0); Q.ten_never = false;
 }

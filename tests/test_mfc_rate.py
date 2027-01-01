@@ -16,6 +16,7 @@ MUTANTS = [
     ("frames kept for the player beyond the memory", "hakios.mfc_stream.h", "if (frames_ram < least || many > few + (frames_ram - least) / each) {", "if (0) {"),
     ("twenty 4K frames kept", "hakios.mfc_stream.h", "uint64_t many = MFC_CLIENT_RECENT_BYTES / each;", "uint64_t many = 20;"),
     ("ten bits as quick as eight", "b2l_mfc_rate.h", "blocks = blocks * 4 / 3;", ";"),
+    ("encoding as quick as decoding", "b2l_mfc_rate.h", "blocks *= 2;", ";"),
     ("a film of unknown speed taken for a slow one", "b2l_mfc_rate.h", "picture > 16384 ? 60 : 30", "30"),
     ("the bits not looked at", "b2l_mfc_rate.h", "l->bits > B2L_MFC_BITS_MOST * khz / B2L_MFC_KHZ_MOST", "0"),
     ("the driver's own time forgotten", "b2l_mfc_rate.h", "picture * fps * 1000000 / (1000000 - own)", "picture * fps + 0 * own"),

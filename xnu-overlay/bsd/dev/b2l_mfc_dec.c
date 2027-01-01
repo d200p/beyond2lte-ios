@@ -568,6 +568,7 @@ void b2l_mfc_dead(const char *when) { block_dead(when); }
 const struct mfc_io *b2l_mfc_io(void) { return &io; }
 int b2l_mfc_region_give(void *descriptor, uint32_t bytes) { return region_give(descriptor, bytes); }
 void b2l_mfc_region_take(uint32_t region, uint32_t bytes) { region_take(region, bytes); }
+_Static_assert(B2L_MFC_HEVC10 == MFC_SELFTEST_HEVC10, "one number for HEVC of ten bits");
 uint32_t b2l_mfc_rows(uint32_t codec) { return codec_rows[codec]; }
 
 int
@@ -646,7 +647,7 @@ b2l_mfc_codec_known(uint32_t codec)
 	if (S.state != MFC_S_CLOSED) {
 		return EBUSY;                   /* the test takes the client's session */
 	}
-	if (codec == MFC_STREAM_HEVC && hevc_off) {
+	if ((codec != MFC_STREAM_H264 && hevc_off) || (codec == MFC_SELFTEST_HEVC10 && !most.wide)) {
 		return EBADMSG;
 	}
 	if (mark_write(B2L_MFC_MARK_TRYING) != 0) {
