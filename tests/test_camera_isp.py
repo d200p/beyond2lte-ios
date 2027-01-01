@@ -40,6 +40,7 @@ static inline double t_exp(double x) {
 #define log2f(a) ((float)(t_log(a) / 0.69314718055994531))
 #define powf(a, b) ((float)t_exp((b) * t_log(a)))
 #define cbrtf(a) ((float)t_exp(t_log(a) / 3))
+#define sqrtf(a) __builtin_sqrtf(a)
 #define fabsf(a) __builtin_fabsf(a)
 #define INFINITY __builtin_inff()
 """,
@@ -294,6 +295,7 @@ static inline int16_t t_s16(int64_t a) { return (int16_t)(a > 32767 ? 32767 : a 
 static inline uint16_t t_u16(int64_t a) { return (uint16_t)(a > 65535 ? 65535 : a < 0 ? 0 : a); }
 static inline int16x8_t vld1q_s16(const int16_t *p) { int16x8_t r; EACH(8) r.v[i] = p[i]; return r; }
 static inline void vst1q_u16(uint16_t *p, uint16x8_t a) { EACH(8) p[i] = a.v[i]; }
+static inline uint16x8_t vshlq_n_u16(uint16x8_t a, int n) { EACH(8) a.v[i] = (uint16_t)(a.v[i] << n); return a; }
 static inline int16x8_t vdupq_n_s16(int16_t a) { int16x8_t r; EACH(8) r.v[i] = a; return r; }
 static inline int16x8_t vaddq_s16(int16x8_t a, int16x8_t b) { EACH(8) a.v[i] = (int16_t)(a.v[i] + b.v[i]); return a; }
 static inline int16x8_t vqaddq_s16(int16x8_t a, int16x8_t b) { EACH(8) a.v[i] = t_s16(a.v[i] + b.v[i]); return a; }

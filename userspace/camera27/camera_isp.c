@@ -1630,6 +1630,77 @@ fine_blend(const int16_t *restrict one, const int16_t *restrict two, uint32_t we
 	}
 }
 
+/*
+ * Round 179: the same two of ten bits, for films in HDR. A sensor's row is in 1/16ths of a step of ten bits (16368 at the most) and a
+ * detail, which is counted in quarters of a step of eight, goes in sixteen times; the two rows together are in 1/64ths.
+ */
+static void
+fine_row_ten(const uint16_t *restrict own, const uint16_t *restrict next, const int16_t *restrict detail, const uint16_t *restrict steep, uint32_t n,
+    int16_t low, int16_t high, int16_t *restrict line, int16_t *restrict out)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		line[i + 1] = (int16_t)(3 * own[i] + next[i]);
+	}
+	line[0] = line[1];
+	line[n + 1] = line[n];
+	for (uint32_t i = 0; i < n; i++) {
+		const int16_t base = (int16_t)(3 * line[i + 1]);
+
+		for (int k = 0; k < 2; k++) {
+			int16_t d = (int16_t)(((int32_t)(int16_t)(detail[2 * i + (uint32_t)k] * 32) * (int16_t)(steep[i] * 32)) >> 16);
+
+			d = d < -1023 ? -1023 : d > 1023 ? 1023 : d;
+			d = (int16_t)(base + line[i + (k ? 2 : 0)] + 16 * d);
+			out[2 * i + (uint32_t)k] = d < low ? low : d > high ? high : d;
+		}
+	}
+}
+
+static void
+fine_blend_ten(const int16_t *restrict one, const int16_t *restrict two, uint32_t weight, uint32_t n, uint16_t *restrict out)
+{
+	const uint16_t b = (uint16_t)weight, a = (uint16_t)(256 - weight);
+
+	for (uint32_t i = 0; i < n; i++) {
+		out[i] = (uint16_t)(((uint32_t)(uint16_t)one[i] * a + (uint32_t)(uint16_t)two[i] * b + 32) >> 6);
+	}
+}
+
+/* gather_row() of a row in 1/64ths of a step of ten bits: each sample two bytes, the ten bits on top (P010) */
+static void
+gather_row_ten(const uint16_t *from, const struct gather *g, const uint32_t *col, const uint16_t *weight, uint32_t width, uint16_t *restrict out)
+{
+	uint32_t x = 0;
+
+#if defined(__ARM_NEON)
+	for (; x + 8 <= width; x += 8, g++) {
+		if (g->first == ~0u) {
+			for (uint32_t i = x; i < x + 8; i++) {
+				const uint16_t *m = from + col[i];
+
+				out[i] = (uint16_t)((m[0] * (256u - weight[i]) + m[1] * (uint32_t)weight[i] + 8192) >> 14 << 6);
+			}
+			continue;
+		}
+		const uint8x16x2_t all = { { vld1q_u8((const uint8_t *)(from + g->first)), vld1q_u8((const uint8_t *)(from + g->first + 8)) } };
+		const uint16x8_t one = vreinterpretq_u16_u8(vqtbl2q_u8(all, vld1q_u8(g->place[0])));
+		const uint16x8_t two = vreinterpretq_u16_u8(vqtbl2q_u8(all, vld1q_u8(g->place[1])));
+		const uint16x8_t b = vld1q_u16(g->weight), a = vsubq_u16(vdupq_n_u16(256), b);
+		const uint32x4_t low = vmlal_u16(vmull_u16(vget_low_u16(one), vget_low_u16(a)), vget_low_u16(two), vget_low_u16(b));
+		const uint32x4_t high = vmlal_u16(vmull_u16(vget_high_u16(one), vget_high_u16(a)), vget_high_u16(two), vget_high_u16(b));
+
+		vst1q_u16(out + x, vshlq_n_u16(vcombine_u16(vrshrn_n_u32(low, 14), vrshrn_n_u32(high, 14)), 6));
+	}
+#else
+	(void)g;
+#endif
+	for (; x < width; x++) {
+		const uint16_t *m = from + col[x];
+
+		out[x] = (uint16_t)((m[0] * (256u - weight[x]) + m[1] * (uint32_t)weight[x] + 8192) >> 14 << 6);
+	}
+}
+
 /* the colours' row: Cb and Cr out of theirs, each from three cells by weights in 1/512ths that are the same for both */
 struct gather_three {
 	uint32_t first;                 /* as above */
@@ -1698,6 +1769,18 @@ gather_colours(const uint16_t *cb, const uint16_t *cr, const struct gather_three
 
 		out[2 * x] = (uint8_t)(((uint32_t)m[0] * w[0] + (uint32_t)m[1] * w[1] + (uint32_t)m[2] * w[2] + 65536) >> 17);
 		out[2 * x + 1] = (uint8_t)(((uint32_t)n[0] * w[0] + (uint32_t)n[1] * w[1] + (uint32_t)n[2] * w[2] + 65536) >> 17);
+	}
+}
+
+/* the same of ten bits, out of 1/64ths of a step */
+static void
+gather_colours_ten(const uint16_t *cb, const uint16_t *cr, const uint32_t *col, const uint16_t *weight, uint32_t half, uint16_t *restrict out)
+{
+	for (uint32_t x = 0; x < half; x++) {
+		const uint16_t *m = cb + col[x], *n = cr + col[x], *w = weight + 3 * (size_t)x;
+
+		out[2 * x] = (uint16_t)(((uint32_t)m[0] * w[0] + (uint32_t)m[1] * w[1] + (uint32_t)m[2] * w[2] + 16384) >> 15 << 6);
+		out[2 * x + 1] = (uint16_t)(((uint32_t)n[0] * w[0] + (uint32_t)n[1] * w[1] + (uint32_t)n[2] * w[2] + 16384) >> 15 << 6);
 	}
 }
 
@@ -1865,6 +1948,24 @@ colour_bytes(const uint16_t *restrict r, const uint16_t *restrict g, const uint1
 	}
 }
 
+/* colour_bytes() of ten bits: HLG's codes of twelve bits into brightness and colours, by h's weights in 1/65536ths */
+static void
+colour_tens(const struct isp_hlg *h, const uint16_t *restrict r, const uint16_t *restrict g, const uint16_t *restrict b, uint32_t n, uint16_t *restrict y,
+    uint16_t *restrict cb, uint16_t *restrict cr)
+{
+	const int32_t *k = h->y, *u = h->cb, *v = h->cr, oy = h->zero * 65536 + 32768, oc = 512 * 65536 + 32768;
+
+	for (uint32_t i = 0; i < n; i++) {
+		y[i] = (uint16_t)((oy + k[0] * r[i] + k[1] * g[i] + k[2] * b[i]) >> 16);
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		const int32_t c = (oc + u[0] * r[i] + u[1] * g[i] + u[2] * b[i]) >> 16, d = (oc + v[0] * r[i] + v[1] * g[i] + v[2] * b[i]) >> 16;
+
+		cb[i] = (uint16_t)(c > 1023 ? 1023 : c);
+		cr[i] = (uint16_t)(d > 1023 ? 1023 : d);
+	}
+}
+
 /*
  * How many steps of the brightness, in 1/256ths, one of the sensor's makes: the curve's slope where the brighter of red and green is
  * (towards white in any colour it is flat), and the green's gain; `per' in 1/4096ths.
@@ -1893,11 +1994,13 @@ colour_steep(const uint16_t *restrict r, const uint16_t *restrict g, const int16
 	}
 }
 
-static bool
-render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
+/* hlg: NULL, a picture of eight bits; else one of ten (round 179): the text is one, each made of it has the other's branches left out */
+static inline __attribute__((always_inline)) bool
+render_magnified(const struct isp *isp, const struct isp_hlg *const hlg, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range)
 {
+	const bool ten = hlg != NULL;
 	uint32_t cw, ch, weight;
 	float x0, y0;
 	const uint32_t cells_w = f->width / 2, cells_h = f->height / 2, half = (width + 1) / 2;
@@ -1906,7 +2009,10 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	struct colouring colours;
 
 	crop_aside(isp, f, width, height, &x0, &y0, &cw, &ch);
-	if (!(cw < width && ch < height) || cells_w < 2 || cells_h < 2) {
+	/* (one of ten bits may be smaller than its cells too: between two of them then, and a pair's colour where its middle is) */
+	const bool small = !(cw < width && ch < height);
+
+	if ((!ten && small) || cells_w < 2 || cells_h < 2) {
 		return false;
 	}
 	first_row &= ~1u;
@@ -1921,7 +2027,7 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	const uint32_t lo = between(x0 + 0.5f * sx - 0.5f, cells_w, &weight), hi = between(x0 + (width - 0.5f) * sx - 0.5f, cells_w, &weight) + 1;
 	const float gain = f->gain_unity ? (float)f->gain / f->gain_unity : 1;
 	const float smooth = gain <= 2 ? 0 : gain >= 16 ? 0.5f : 0.5f * (gain - 2) / 14;
-	const float detail = isp->detail * (gain <= 4 ? 1 : gain >= 12 ? 0 : (12 - gain) / 8);
+	const float detail = !small ? isp->detail * (gain <= 4 ? 1 : gain >= 12 ? 0 : (12 - gain) / 8) : 0;
 	uint32_t ylo = between(y0 + (top + 0.5f) * sy - 0.5f, cells_h, &weight);
 	uint32_t yhi = between(y0 + (bottom + 0.5f) * sy - 0.5f, cells_h, &weight) + 1;
 
@@ -1939,7 +2045,7 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	struct scratch *const own = scratch_take(((size_t)ncols) * sizeof(float) + gathers * (2 * sizeof(struct gather) + sizeof(struct gather_three)) + (2 * (size_t)width + half) *
 	    sizeof(uint32_t) + (3 * plane + 3 * wide + 2 * line + 2 * gh * wide + 2 * nrows * fine + 2 * fine + gh * wide + 2 * ((size_t)ncols + 2) + 3 * (size_t)ncols) * sizeof(int16_t) +
 	    (6 * (size_t)ncols + GATHER_ROOM + fine + GATHER_ROOM + 2 * (size_t)width + 3 * (size_t)half + (size_t)ncols * nrows) * sizeof(uint16_t) +
-	    3 * (size_t)ncols * nrows + sizeof(isp->gamma) * sizeof(uint16_t));
+	    3 * (size_t)ncols * nrows * (ten ? 2 : 1) + (ten ? 2 * (size_t)ncols : sizeof(isp->gamma)) * sizeof(uint16_t));
 
 	if (own == NULL) {
 		return false;
@@ -1958,8 +2064,9 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	uint16_t *restrict mixed = TAKE(uint16_t, 3 * (size_t)ncols + GATHER_ROOM), *col_w = TAKE(uint16_t, width), *col_cw = TAKE(uint16_t, 3 * (size_t)half);
 	uint16_t *col_fw = TAKE(uint16_t, width), *steep = TAKE(uint16_t, (size_t)ncols * nrows), *restrict fine_mixed = TAKE(uint16_t, fine + GATHER_ROOM);
 	uint16_t *restrict steps = TAKE(uint16_t, 3 * (size_t)ncols);
-	uint16_t *restrict tone = TAKE(uint16_t, sizeof(isp->gamma));
-	uint8_t *cells = TAKE(uint8_t, 3 * (size_t)ncols * nrows);
+	uint16_t *restrict tone = TAKE(uint16_t, ten ? 2 * (size_t)ncols : sizeof(isp->gamma));
+	uint8_t *cells = ten ? NULL : TAKE(uint8_t, 3 * (size_t)ncols * nrows);
+	uint16_t *tens = ten ? TAKE(uint16_t, 3 * (size_t)ncols * nrows) : NULL;
 
 	int16_t *const fine_made[2] = { fine_room, fine_room + fine };  /* the last two rows of the sensor made ready, which they are */
 	uint32_t fine_of[2] = { ~0u, ~0u };
@@ -1967,6 +2074,9 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 
 	cell_places(f->bayer, &r, &b);
 	pipe_init(isp, &p);
+	if (ten) {
+		memcpy(p.m, hlg->m, sizeof(p.m));
+	}
 	/* the columns: each one's two cells and the weight between them; the colours' three, for each pair */
 	for (uint32_t x = 0; x < width; x++) {
 		const uint32_t src = isp->turned ? width - 1 - x : x;
@@ -1984,8 +2094,9 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	for (uint32_t i = 0; i < half; i++) {
 		const uint32_t x1 = 2 * i + 1 < width ? 2 * i + 1 : 2 * i, src0 = isp->turned ? width - 1 - 2 * i : 2 * i;
 		const uint32_t src1 = isp->turned ? width - 1 - x1 : x1;
+		const float middle = x0 + ((src0 + src1) * 0.5f + 0.5f) * sx - 0.5f;
 
-		col_c[i] = between_two(x0 + (src0 + 0.5f) * sx - 0.5f, x0 + (src1 + 0.5f) * sx - 0.5f, cells_w, col_cw + 3 * i) - lo;
+		col_c[i] = between_two(small ? middle : x0 + (src0 + 0.5f) * sx - 0.5f, small ? middle : x0 + (src1 + 0.5f) * sx - 0.5f, cells_w, col_cw + 3 * i) - lo;
 	}
 	/* across a row: where the lens shading's grid is, and which cells begin at each of its nodes */
 	for (uint32_t i = 0, x = 0; x < LSC_W; x++) {
@@ -2004,7 +2115,7 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	if (detail > 0) {
 		gather_make(col_f, col_fw, width, by_pixel);
 	}
-	for (int v = 0; v < 4096; v++) {        /* the tone curve, and over it how much it rises over 128 of its steps around each */
+	for (int v = 0; v < 4096 && !ten; v++) {        /* the tone curve, and over it how much it rises over 128 of its steps around each */
 		const int rise = isp->gamma[v > 4095 - 64 ? 4095 : v + 64] - isp->gamma[v < 64 ? 0 : v - 64];
 
 		tone[v] = (uint16_t)(isp->gamma[v] | rise << 8);
@@ -2097,6 +2208,21 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		}
 		colour_row(&colours, sums + edge, sums + wide + edge, sums + 2 * wide + edge, lin + plane + (cy - gy0) * wide + edge, gains,
 		    ncols, yb - ya + 1, (lo == 0 ? 1 : 0) | (hi == cells_w - 1 ? 2 : 0), steps);
+		if (ten) {
+			uint16_t *restrict o = tens + (size_t)(cy - ylo) * 3 * ncols;
+
+			for (uint32_t i = 0; i < 2 * ncols && detail > 0; i++) {
+				tone[i] = hlg->steep[steps[i]];
+			}
+			for (uint32_t i = 0; i < 3 * ncols; i++) {
+				steps[i] = hlg->code[steps[i]];
+			}
+			colour_tens(hlg, steps, steps + ncols, steps + 2 * (size_t)ncols, ncols, o, o + ncols, o + 2 * (size_t)ncols);
+			if (detail > 0) {
+				colour_steep(tone, tone + ncols, gains + ncols, ncols, steepness, steep + (size_t)(cy - ylo) * ncols);
+			}
+			continue;
+		}
 		/* (the table by itself: a processor looks up one number at a time, and does the sums after it eight at a time) */
 		for (uint32_t i = 0; i < 3 * ncols; i++) {
 			steps[i] = tone[steps[i]];
@@ -2109,7 +2235,7 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 			colour_steep(steps, steps + ncols, gains + ncols, ncols, steepness, steep + (size_t)(cy - ylo) * ncols);
 		}
 	}
-	const int16_t low = video_range ? 16 * 16 : 0, high = video_range ? 235 * 16 : 255 * 16;
+	const int16_t low = video_range ? 16 * 16 * (ten ? 4 : 1) : 0, high = ten ? video_range ? 940 * 16 : 1023 * 16 : video_range ? 235 * 16 : 255 * 16;
 
 	/* the picture's rows, two at a time: the brightness of each, then the colours of both */
 	for (uint32_t row = first_row; row < end_row; row += 2) {
@@ -2119,7 +2245,9 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		for (uint32_t l = 0; l < 1 + second; l++) {
 			const uint32_t c0 = between(y0 + ((l ? src1 : src0) + 0.5f) * sy - 0.5f, cells_h, &weight), other = 256 - weight;
 			const uint8_t *restrict a = cells + (size_t)(c0 - ylo) * 3 * ncols, *restrict z = a + 3 * (size_t)ncols;
+			const uint16_t *restrict at = tens + (ten ? (size_t)(c0 - ylo) * 3 * ncols : 0), *restrict zt = at + (ten ? 3 * (size_t)ncols : 0);
 			uint8_t *restrict o = y + (size_t)(row + l) * y_stride;
+			uint16_t *const ot = (uint16_t *)(void *)o;
 
 			if (detail > 0) {
 				/* the same row among the sensor's: the two it lies between, each made once */
@@ -2129,14 +2257,30 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 				for (uint32_t k = f0; k < f0 + 2; k++) {
 					const uint32_t c = k / 2, last = nrows - 1, next = k & 1 ? (c < last ? c + 1 : c) : c > 0 ? c - 1 : c;
 
-					if (fine_of[k & 1] != k) {
+					if (ten && fine_of[k & 1] != k) {
+						fine_of[k & 1] = k;
+						fine_row_ten(tens + (size_t)c * 3 * ncols, tens + (size_t)next * 3 * ncols, fines + (size_t)k * fine,
+						    steep + (size_t)c * ncols, ncols, low, high, fine_line, fine_made[k & 1]);
+					} else if (fine_of[k & 1] != k) {
 						fine_of[k & 1] = k;
 						fine_row(cells + (size_t)c * 3 * ncols, cells + (size_t)next * 3 * ncols, fines + (size_t)k * fine,
 						    steep + (size_t)c * ncols, ncols, low, high, fine_line, fine_made[k & 1]);
 					}
 				}
+				if (ten) {
+					fine_blend_ten(fine_made[f0 & 1], fine_made[~f0 & 1], fw, (uint32_t)fine, fine_mixed);
+					gather_row_ten(fine_mixed, by_pixel, col_f, col_fw, width, ot);
+					continue;
+				}
 				fine_blend(fine_made[f0 & 1], fine_made[~f0 & 1], fw, (uint32_t)fine, fine_mixed);
 				gather_row(fine_mixed, by_pixel, col_f, col_fw, width, o);
+				continue;
+			}
+			if (ten) {
+				for (uint32_t i = 0; i < ncols; i++) {
+					mixed[i] = (uint16_t)((at[i] * other + zt[i] * weight + 2) >> 2);
+				}
+				gather_row_ten(mixed, by_cell, col, col_w, width, ot);
 				continue;
 			}
 			for (uint32_t i = 0; i < ncols; i++) {
@@ -2146,10 +2290,23 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 		}
 
 		uint16_t rows[3];
-		const uint32_t c0 = between_two(y0 + (src0 + 0.5f) * sy - 0.5f, y0 + (src1 + 0.5f) * sy - 0.5f, cells_h, rows);
+		const float middle = y0 + ((src0 + src1) * 0.5f + 0.5f) * sy - 0.5f;
+		const uint32_t c0 = between_two(small ? middle : y0 + (src0 + 0.5f) * sy - 0.5f, small ? middle : y0 + (src1 + 0.5f) * sy - 0.5f, cells_h, rows);
+		const uint32_t ra = rows[0], rz = rows[1], rt = rows[2];
+
+		if (ten) {
+			const uint16_t *restrict at = tens + (size_t)(c0 - ylo) * 3 * ncols + ncols, *restrict zt = at + 3 * (size_t)ncols;
+			const uint16_t *restrict last = rt != 0 ? zt + 3 * (size_t)ncols : zt;
+
+			for (uint32_t i = 0; i < 2 * ncols; i++) {
+				mixed[i] = (uint16_t)((at[i] * ra + zt[i] * rz + last[i] * rt + 4) >> 3);
+			}
+			mixed[2 * (size_t)ncols] = 0;
+			gather_colours_ten(mixed, mixed + ncols, col_c, col_cw, half, (uint16_t *)(void *)(uv + (size_t)(row / 2) * uv_stride));
+			continue;
+		}
 		const uint8_t *restrict a = cells + (size_t)(c0 - ylo) * 3 * ncols + ncols, *restrict z = a + 3 * (size_t)ncols;
 		const uint8_t *restrict third = rows[2] != 0 ? z + 3 * (size_t)ncols : z;
-		const uint32_t ra = rows[0], rz = rows[1], rt = rows[2];
 		uint8_t *restrict o = uv + (size_t)(row / 2) * uv_stride;
 
 		for (uint32_t i = 0; i < 2 * ncols; i++) {
@@ -2160,6 +2317,133 @@ render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f
 	}
 	scratch_give(own);
 	return true;
+}
+
+static bool
+render_nv12_magnified(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range)
+{
+	return render_magnified(isp, NULL, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range);
+}
+
+/* ---- films in HDR (round 179) ---- */
+
+/*
+ * The tone for HLG (BT.2100), out of the one the picture of eight bits has (isp_tone()), so that a film in HDR looks like one that is
+ * not, up to the lights: what the eight bits draw together towards white goes on here. White as the eight bits have it is where HLG has
+ * it, three quarters of its scale: 203 of a screen's 1000 nits (BT.2408).
+ *
+ * As light on the screen, 1 being that white: up to HLG_KNEE the curve of the eight bits itself; from there on, in logarithms, as steep as
+ * it is there and steeper by and by, to what the sensor's white is at the knee's own brightness (the levels never drawn together), or to
+ * HLG_LEAST where that is less: the sensor's white is at least a light. HLG's own screen makes the light of this a power of 1.2 of the
+ * scene, by the brightness of a place; taken off each colour here instead, and made up for in the colours (HLG_COLOURS).
+ */
+#define HLG_WHITE       0.203f
+#define HLG_KNEE        0.5f
+#define HLG_LEAST       2.0f
+#define HLG_COLOURS     1.2f
+static float
+hlg_of(float light)
+{
+	if (light <= 0) {
+		return 0;
+	}
+	const float e = powf(light * HLG_WHITE, 1 / 1.2f);
+
+	return e <= 1 / 12.0f ? sqrtf(3 * e) : 0.17883277f * logf(12 * e - 0.28466892f) + 0.55991073f;
+}
+
+static inline int32_t
+nearest(float v)
+{
+	return (int32_t)(v < 0 ? v - 0.5f : v + 0.5f);
+}
+
+static float
+light_of(float srgb)            /* 0 to 255 */
+{
+	const float v = srgb / 255;
+
+	return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+bool
+isp_hlg_make(const struct isp *isp, bool p3, bool video_range, struct isp_hlg *h)
+{
+	/* linear sRGB into the film's primaries, and a colour's share of the brightness there (BT.2020's own matrix, or BT.709's for P3) */
+	static const float into[2][3][3] = { { { 0.6274f, 0.3293f, 0.0433f }, { 0.0691f, 0.9195f, 0.0114f }, { 0.0164f, 0.0880f, 0.8956f } },
+		{ { 0.8225f, 0.1775f, 0 }, { 0.0332f, 0.9668f, 0 }, { 0.0171f, 0.0724f, 0.9105f } } };
+	static const float share[2][3] = { { 0.2627f, 0.6780f, 0.0593f }, { 0.2126f, 0.7152f, 0.0722f } };
+	const bool same = h->made && h->p3 == p3 && h->video_range == video_range && h->toned.power == isp->toned.power &&
+	    h->toned.most == isp->toned.most && h->toned.black == isp->toned.black;
+	const float *by = share[p3];
+	float wide[3][3];
+
+	for (int c = 0; c < 3; c++) {           /* the camera's colours there, and each as far from grey as HLG_COLOURS says */
+		for (int j = 0; j < 3; j++) {
+			wide[c][j] = into[p3][c][0] * isp->ccm[0][j] + into[p3][c][1] * isp->ccm[1][j] + into[p3][c][2] * isp->ccm[2][j];
+		}
+	}
+	for (int j = 0; j < 3; j++) {
+		const float grey = by[0] * wide[0][j] + by[1] * wide[1][j] + by[2] * wide[2][j];
+
+		for (int c = 0; c < 3; c++) {
+			h->m[c][j] = grey + HLG_COLOURS * (wide[c][j] - grey);
+		}
+	}
+	if (same) {
+		return false;
+	}
+	h->made = true;
+	h->p3 = p3;
+	h->video_range = video_range;
+	h->toned = isp->toned;
+
+	const float y = (video_range ? 876 : 1023) * 65536.0f / 4095, c = (video_range ? 896 : 1023) * 65536.0f / 4095;
+
+	h->zero = video_range ? 64 : 0;
+	for (int j = 0; j < 3; j++) {
+		h->y[j] = (int32_t)(by[j] * y + 0.5f);
+		h->cb[j] = nearest(((j == 2) - by[j]) / (2 * (1 - by[2])) * c);
+		h->cr[j] = nearest(((j == 0) - by[j]) / (2 * (1 - by[0])) * c);
+	}
+
+	int knee = 1;
+
+	while (knee < LUT_WHITE - 1 && light_of(isp->curve[knee]) < HLG_KNEE) {
+		knee++;
+	}
+	const int under = knee - knee / 8 - 1;
+	const float at = light_of(isp->curve[knee]), before = light_of(isp->curve[under > 0 ? under : 0]), all = logf((float)LUT_WHITE / knee);
+	const float chord = at * LUT_WHITE / knee, most = chord < HLG_LEAST ? HLG_LEAST : chord > 1 / HLG_WHITE ? 1 / HLG_WHITE : chord;
+	float steep = under > 0 && before > 0 ? logf(at / before) / logf((float)knee / under) : 1, last = 0;
+	const float end = all > 0 ? logf(most / at) / all : 1;
+
+	steep = steep < 0 ? 0 : steep > 2 * end ? 2 * end : steep;
+	for (int v = 0; v < 4096; v++) {
+		const int i = v < LUT_WHITE ? v : LUT_WHITE;
+		const float u = i > knee ? logf((float)i / knee) : 0;
+		const float light = i <= knee ? light_of(isp->curve[i]) : at * expf(u * (steep + (end - steep) * u / all));
+
+		last = light > last ? light : last;
+		h->code[v] = (uint16_t)(hlg_of(last) * 4095 + 0.5f);
+		h->code[v] = h->code[v] > 4095 ? 4095 : h->code[v];
+	}
+	for (int v = 0; v < 4096; v++) {        /* as the eight bits' table has it: a byte of the brightness, and over it its rise over 128 steps */
+		const int rise = (h->code[v > 4095 - 64 ? 4095 : v + 64] - h->code[v < 64 ? 0 : v - 64]) / 16;
+
+		h->steep[v] = (uint16_t)(h->code[v] >> 4 | (rise > 255 ? 255 : rise) << 8);
+	}
+	return true;
+}
+
+bool
+isp_render_hlg(const struct isp *isp, const struct isp_hlg *hlg, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row)
+{
+	return width <= 8192 && hlg != NULL &&
+	    render_magnified(isp, hlg, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, hlg->video_range);
 }
 
 void

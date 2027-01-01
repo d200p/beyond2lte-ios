@@ -231,6 +231,22 @@ void isp_light(struct isp *isp, float cct, float room);
  */
 void isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range);
+/*
+ * Round 179: a moving picture for a film in HDR, of ten bits a sample (P010: 'x420', or 'xf20' without `video_range'), HLG, in BT.2020's
+ * primaries and matrix, or in P3's primaries and BT.709's matrix. isp_hlg_make(), before each picture: the matrix, and the curve when the
+ * tone has changed (true). isp_render_hlg(): strides in bytes; false when there was no memory for it.
+ */
+struct isp_hlg {
+	bool            made, p3, video_range;
+	struct isp_toned toned;         /* the tone it is made of */
+	float           m[3][3];        /* the colour matrix, camera RGB to the film's, linear */
+	int32_t         y[3], cb[3], cr[3], zero;
+	uint16_t        code[4096];     /* a level of isp->gamma's scale as HLG, 0 to 4095 */
+	uint16_t        steep[4096];
+};
+bool isp_hlg_make(const struct isp *isp, bool p3, bool video_range, struct isp_hlg *h);
+bool isp_render_hlg(const struct isp *isp, const struct isp_hlg *hlg, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row);
 /* a camera closes: the memory isp_render_nv12() keeps from one picture to the next, given back; the next picture makes it again */
 void isp_rest(void);
 void isp_render_bgra(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *out, size_t stride,
