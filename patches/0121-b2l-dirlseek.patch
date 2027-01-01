@@ -1,0 +1,27 @@
+S10 port, round 180: after F_DIRLSEEK a folder is read from there, by getattrlistbulk() too.
+
+Asked to go on after the entry of a name, the kernel moved only the place of filesystems with a getattrlistbulk() of their own. This port's
+APFS has none: the kernel lists for it, out of a buffer with a place of its own, and that began at the first entry again. Since round 179
+answered F_DIRLSEEK, Spotlight's fileindexerd got the first page of "On My iPhone" for ever: two names, 15,362 times in the first 25 minutes of boot
+198, with four processors at work, 2.3 GB written and every token of the sandbox taken.
+
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -5543,6 +5543,17 @@
+ 			fp->fp_glob->fg_offset = fsioc_args.offset;
+ 			fvdata->fv_offset = fsioc_args.offset;
+ 			fvdata->fv_eofflag = 0;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			/*
++			 * That is where a filesystem that lists for getattrlistbulk() itself goes on. For the others the kernel does,
++			 * with entries of its own kept here: it goes on there.
++			 */
++			kfree_data(fvdata->fv_buf, fvdata->fv_bufallocsiz);
++			fvdata->fv_bufsiz = 0;
++			fvdata->fv_bufdone = 0;
++			fvdata->fv_soff = fsioc_args.offset;
++			fvdata->fv_eoff = fsioc_args.offset;
++#endif
+ 			error = copyout((caddr_t)&args, argp, sizeof(args));
+ 		}
+ 

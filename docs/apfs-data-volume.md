@@ -199,7 +199,7 @@ read beside that count. Answered now:
 | deleted, routined | when was the volume made? (`0x40086804`, and `f_create_time`) | the birth of its root folder; it was the time of the mount |
 | Journal, routined, Health, Mail, Spotlight | `F_ASSERT_BG_ACCESS`, `F_RELEASE_BG_ACCESS`: I shall read a closed file in the background | yes: no class of files is closed here |
 | LaunchServices | is this folder a graft? | no |
-| Files' providers | `F_DIRLSEEK`: go on in the folder after the entry of this name | the place after it: a page of a long folder no longer begins again |
+| Files' providers | `F_DIRLSEEK`: go on in the folder after the entry of this name | the place after it: a page of a long folder no longer begins again. (Until round 180 it did, for `getattrlistbulk`, which the kernel does for this volume out of a buffer of its own: `patches/0121`. `fileindexerd` read the same two names for ever in boots 198 and 199) |
 | runningboardd | several pieces to be read ahead in one call (`fcntl` 116, `patches/0119`) | each goes the way `F_SPECULATIVE_READ` goes |
 
 `case_twins` of `tests/apfs_rw_test.c` holds the first and the last but one. Left without an answer, each followed to who asks: the preboot and xART volumes
