@@ -88,7 +88,8 @@ static uint64_t now_us = 1000000; static uint64_t test_clock(int c) { (void)c; r
 #define clock_gettime_nsec_np test_clock      /* a Mac has it already */
 #undef CLOCK_UPTIME_RAW
 #define CLOCK_UPTIME_RAW 8
-enum { NOTIFY_STATUS_OK = 0, DISPATCH_TIME_NOW = 0, QOS_CLASS_UTILITY = 0x11 }; static uint64_t notice = 9;
+#define QOS_CLASS_UTILITY 0x11  /* (on a Mac there is one already, of an enum) */
+enum { NOTIFY_STATUS_OK = 0, DISPATCH_TIME_NOW = 0 }; static uint64_t notice = 9;
 #define NSEC_PER_SEC 1000000000ull
 static uint32_t notify_register_check(const char *n, int *t) { assert(!strcmp(n, "org.hakios.camera.live")); *t = 7; return 0; } static uint32_t notify_set_state(int t, uint64_t s) { assert(t == 7); notice = s; return 0; }
 static void (*later)(void *); static uint64_t dispatch_time(uint64_t w, int64_t d) { return w + (uint64_t)d; } static int dispatch_get_global_queue(long q, unsigned long f) { (void)q; return (int)f; } static void dispatch_after_f(uint64_t w, int q, void *c, void (*f)(void *)) { (void)w, (void)q, (void)c; later = f; }
