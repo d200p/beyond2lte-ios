@@ -21,14 +21,14 @@ is shared; firmware and the BOOT image are built per board
 history the fork started from: where the two differ, this section is the
 current one.
 
-**State on 2027-01-01**, kernel build 167 on the phone.
+**State on 2027-01-02**, kernel build 167 on the phone. It has faults that build 166 did not: see below.
 What is said to work was seen on this S10; what was only written and tested on a PC is said to be so.
 
 | | State | Limits |
 | --- | --- | --- |
 | iOS | iOS 27.2.1 (24B156) runs. The phone presents itself as an iPhone17,2. System and data are in APFS, which this kernel reads and writes with a driver of its own ([how](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/apfs-data-volume.md)). See [iOS 27](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ios27-port.md). | Not activated, no secure element: nothing that needs Apple's identity of the device. A passcode can be asked for in Settings ([how](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/passcode.md)); it was not set yet. Files can then be sealed under it ([the vault](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/vault.md)): written, off until the owner asks for it. |
 | Graphics | iOS draws with Metal on the Mali-G76: this project's Metal layer over Mesa's Panfrost, with Apple's AIR shaders translated to NIR. Home, apps, widgets, wallpapers and Maps are drawn. See [Metal on Panfrost](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/metal-on-panfrost.md) and [Mesa](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/mesa-panfrost.md). | Apps that draw with Metal by themselves may show nothing yet. |
-| Smoothness | Pictures a second on the 60 Hz panel, build 166: 59 from page to page of the Home Screen, 53 to 54 as apps open and close. See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). | About 43 in the Control Center. Steady 60 is the goal. |
+| Smoothness | Pictures a second on the 60 Hz panel: 59 from page to page of the Home Screen (build 166), 58 as apps open and close (build 167). See [frame time](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/frame-time.md). | 54 in the Control Center (43 with 166). These leave out the pictures begun late, which 167 had many of. Steady 60 is the goal. |
 | Display | Automatic brightness, the time on a display that is off ([always on](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/always-on.md)), [two taps](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/two-taps.md) to turn it on and off. Night Shift and True Tone are done by the display controller. | The Dynamic Island around the real hole of the camera, and raise to wake, are written and not seen yet. |
 | Wi-Fi | BCM4375 over PCIe with the vendor's firmware: iOS scans, joins and has Internet; the chip and its link sleep when nothing is asked of them. See [Wi-Fi](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/wifi-bringup.md). | One network at a time; no AirDrop. |
 | Bluetooth | BCM4375 over the UART with the vendor's firmware: other devices pair, and CarPlay starts over it. See [Bluetooth](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/bluetooth-bringup.md). | Headphones not tried. |
@@ -43,10 +43,17 @@ What is said to work was seen on this S10; what was only written and tested on a
 | USB | A serial console gives the kernel's log while iOS runs, and with the owner's key shows and touches the screen for tests. See [USB](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/usb-bringup.md). | None of iOS's own USB functions (no Finder, no Xcode, no wired CarPlay). |
 | Not there | Cellular, fingerprint, Face ID; the App Store and whatever needs FairPlay or activation; what iOS computes on Apple's neural engine. | [What remains, and why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/what-remains.md) |
 
+**Build 168** repairs what 167 broke, found over the cable on its first evening; checked on a PC, not seen on the phone yet. Two questions of
+iOS's had been answered without following what the asker does next. A folder read on from a name began again for `getattrlistbulk`, so Spotlight's indexer never
+ended, kept four processors busy and used up the kernel's table of sandbox tokens: contacts, photographs and the middle of a large city in Maps were
+refused from then on. A second colour space offered for HDR films put every picture of the camera in P3, and the camera did not open. The Dynamic Island
+ended SpringBoard at its first start. Also: iOS counted three times over in iPhone Storage, and a jump to zero in `objc_msgSend`, which counts on
+16 bytes being written at once ([why](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/arm64e-runtime.md)).
+
 **Build 167** comes from reading what iOS 27 asks of the kernel and is refused, in its libraries, in 593 of its programs and in the logs
-of 26 hours ([the list](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ios-log-errors.md)). Corrected, checked on a PC, not seen on the phone yet: the list of the apps in
-iPhone Storage, which never came, and what measures them, which started again every ten seconds; a passcode could not be set after some
-hours; the NFC reader and the headphone jack; Reduce White Point; shaking to undo; Internet over another phone's Bluetooth; AirPlay
+of 26 hours ([the list](https://github.com/d200p/beyond2lte-ios/blob/s10-gpu/docs/ios-log-errors.md)). Corrected and seen on the phone: the list of the apps in iPhone Storage, which never came, and what measures
+them, which started again every ten seconds; Reduce White Point; the NFC reader, which iOS now has. Corrected and not seen yet: a passcode
+could not be set after some hours; the headphone jack; shaking to undo; Internet over another phone's Bluetooth; AirPlay
 asking the same question every two seconds all night. New: the shaders Maps and the wallpapers were refused, HDR films, the vault, and the
 sleep of the whole system, the last two off.
 
