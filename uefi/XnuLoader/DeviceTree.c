@@ -242,6 +242,11 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * DeviceSupports80ChargeLimit). The kernel has who takes it from powerd and
      * a charger that keeps to it (iokit/Kernel/arm/b2l_smc.h, b2l_charge.h). */
     prop(&w, &product, "supports-lotx", &one, sizeof(one));
+    /* Round 179: MobileGestalt's "gps" is whether this is there (22 questions in
+     * vain in the logs). The phone has had a satellite receiver that iOS reads
+     * since round 175 (docs/location.md), and installd refuses an app that
+     * requires one. Nobody in locationd asks for it. */
+    prop(&w, &product, "gps-capable", &one, sizeof(one));
     /* Round 177: MobileGestalt's DeviceSupportsDynamicIsland is whether this is
      * there; 144 is the iPhone17,2's own. Here the island stands around the
      * hole at the right (userspace/b2l-island.h), and iOS draws nothing of it

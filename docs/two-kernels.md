@@ -92,7 +92,8 @@ chip answers for the phone's address; both radios raise a line when they have so
 again is set up again, the hub hears its board's numbers.
 
 **Apps** that require an accelerometer, a gyroscope or an autofocus camera were refused at installation, though all three are here and
-work: MobileGestalt looks for a node or a property of that name in the device tree (`uefi/XnuLoader/DeviceTree.c`).
+work: MobileGestalt looks for a node or a property of that name in the device tree (`uefi/XnuLoader/DeviceTree.c`). Since round 179 the
+same for those that require a satellite receiver (`gps`), which is here since round 175.
 
 ## What was looked at and left
 

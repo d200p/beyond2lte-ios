@@ -89,7 +89,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
             assert(depth==2 && node_name && !strcmp(node_name,"maps") && !strcmp(parent_path,"/product"));
             assert(len==4 && read32(buf+off)==1);
         }
-        if (!strcmp(name,"oled-display") || !strcmp(name,"supports-burnin-mitigation") || !strcmp(name,"supports-lotx")) {     /* round 148: what the panel is; round 171: the charge limit */
+        if (!strcmp(name,"oled-display") || !strcmp(name,"supports-burnin-mitigation") || !strcmp(name,"supports-lotx") || !strcmp(name,"gps-capable")) {     /* round 148: what the panel is; round 171: the charge limit; 179: a satellite receiver */
             ++software_properties;
             assert(depth==1 && node_name && !strcmp(node_name,"product") && len==4 && read32(buf+off)==1);
         }
@@ -206,7 +206,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
         ++memory_map_nodes; assert(nprops==1 && children==0);
     }
     if(!strcmp(path,"/product")) {
-        ++product_nodes; assert(nprops==31 && children==3);
+        ++product_nodes; assert(nprops==32 && children==3);
     }
     if(!strcmp(path,"/arm-io/accel") || !strcmp(path,"/arm-io/gyro")) {      /* round 171: what MobileGestalt looks for by name */
         ++sensor_nodes; assert(nprops==1 && children==0);
@@ -253,7 +253,7 @@ int main(void)
     assert(development_security_properties==4);
     assert(cpu_nodes==8 && cpu_ids==0xff);
     assert(product_nodes==1 && manifest_nodes==1);
-    assert(maps_nodes==1 && software_properties==19 && sensor_nodes==2);
+    assert(maps_nodes==1 && software_properties==20 && sensor_nodes==2);
     /* Firmware staging must remain inside the owned kernel arena. */
     c.wifi_firmware_base=c.memory_base+256*1024*1024;c.wifi_firmware_size=B2L_WIFI_FIRMWARE_BYTES;
     assert(b2l_build_device_tree(small,sizeof(small),&c,&used)==0);
