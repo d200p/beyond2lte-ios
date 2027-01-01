@@ -110,6 +110,9 @@ python3 "$repo/scripts/mesa/b2l-drm/patch_pan_bo_import.py" "$src/src/gallium/dr
 # A refused staging texture fails the map instead of crashing (boot 91): see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_resource_staging.py" \
   "$src/src/gallium/drivers/panfrost/pan_resource.c"
+# A texture drawn anew while the panel's open pass still reads it gets memory of its own again (round 179): see the script.
+python3 "$repo/scripts/mesa/b2l-drm/patch_pan_fresh.py" \
+  "$src/src/gallium/drivers/panfrost/pan_resource.c"
 # The number of mip levels, which iOS 27's variable blur asks for: see the script.
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_query_levels.py" \
   "$src/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c" "$src/src/gallium/drivers/panfrost/pan_cmdstream.c"
@@ -148,9 +151,10 @@ layer_id=$(python3 "$repo/scripts/mesa/layer_id.py" "$repo")
 # patch_bi_unhandled.py is left out: it changes nothing for a NIR the compiler has all the code for, and the others
 # (a load_constant) no longer reach it, so what the phone has compiled stays good. So are patch_bi_ra.py and
 # patch_bi_order.py, whose code is Mesa's to the bit (b2l-pass-check registers, below, stops the build if it is not),
-# patch_bi_steps.py, a clock, and patch_pan_beside.py, which is about how chains are handed over.
+# patch_bi_steps.py, a clock, and patch_pan_beside.py and patch_pan_fresh.py, which are about how chains are handed over.
 patches_id=$(cd "$repo" && find scripts/mesa/b2l-drm -type f -name 'patch_*.py' ! -name patch_bi_unhandled.py \
-  ! -name patch_bi_ra.py ! -name patch_bi_order.py ! -name patch_bi_steps.py ! -name patch_pan_beside.py | LC_ALL=C sort | sum_of)
+  ! -name patch_bi_ra.py ! -name patch_bi_order.py ! -name patch_bi_steps.py ! -name patch_pan_fresh.py \
+  ! -name patch_pan_beside.py | LC_ALL=C sort | sum_of)
 cache_id=$(printf '%s\n' "$(basename "$src")" "${args[@]}" "$patches_id" | shasum -a 1 | cut -c1-40)
 echo "disk shader cache id: $cache_id, layer $layer_id" | tee "$build/cache-id.txt"
 python3 "$repo/scripts/mesa/b2l-drm/patch_pan_disk_cache.py" "$src/src/gallium/drivers/panfrost/pan_disk_cache.c" \

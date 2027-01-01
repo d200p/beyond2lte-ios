@@ -579,6 +579,8 @@ device_open(char *why, size_t why_size)
  * went into that cache after the last look at it, and stayed.
  */
 size_t b2l_panfrost_trim(struct pipe_screen *screen);   /* patch_pan_trim.py */
+size_t b2l_panfrost_fresh(struct pipe_context *pipe, struct pipe_resource *res, size_t most);   /* patch_pan_fresh.py */
+bool b2l_panfrost_goes_on(struct pipe_context *pipe);
 
 #define TRIM_IDLE_NS 3000000000ll
 
@@ -6929,6 +6931,7 @@ struct b2l_mtl_cmdbuf {
 	struct util_dynarray ops;
 	struct util_dynarray surfaces;  /* pipe_surface *, while executing */
 	int once;                       /* round 144, surfaces_once: 0 not asked yet, 1 yes, -1 no */
+	size_t fresh;                   /* round 179, pass_fresh: bytes of new memory its textures were given */
 	bool executed;
 };
 
@@ -8579,19 +8582,35 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
  *
  * Whether the batch is still open is Panfrost's to say: whoever reads what it
  * draws, or writes what it reads, submits it first, and the pass is a new one
- * as before. It knows textures by their resources, so a surface that is in
- * this command buffer as two of them is left alone. So is a command buffer in
- * which a pass reads the texture it draws into: a pass of its own finds there
- * what the passes before it left, one that goes on with their batch would find
- * what was there before them. Not for the first command buffers of a process:
+ * as before. It knows textures by their resources, so a command buffer that draws
+ * into a surface it has as two of them is left alone. So is a pass that reads
+ * the texture it draws into: by itself it finds there what the passes before it
+ * left, going on with their batch it would find what was there before them.
+ * Not for the first command buffers of a process:
  * iOS starts as it did, and the first two summaries have the figures without
  * this. (Round 151: unless the kernel lets this process go on while the GPU
  * draws. It says so from the first pictures on when this very build has got
  * through all its trials before, b2l_early.h.)
  * b2l_gpu_again=0 turns it off.
+ *
+ * Round 179. It hardly ever happened where it was for: with the Control Center
+ * moving, 319 of 23 276 passes, of which about a quarter load the panel (boot
+ * 178). Two causes, read from the code here and in QuartzCore, both gone:
+ * - a command buffer was left as it was when it had more than 48 surfaces (each
+ *   icon and each label is one), a surface as two textures that it only reads
+ *   (the two planes of a widget's picture), or one pass that reads its target.
+ *   Now there is no such number, a surface counts when it is drawn into, and a
+ *   pass that reads its target is apart by itself (b2l_gpu_again=1: as before);
+ * - Core Animation gives the next layer of its own the texture of the last one,
+ *   which the panel's pass has read and not drawn yet: pass_fresh.
  */
 #define PASS_AGAIN_AFTER        1200u   /* command buffers: two of execute_summary's periods */
 static unsigned passes_run, passes_again;       /* since the last summary; under dev->lock */
+/* (and round 179: those that load, those of them that went on in the open batch; why the others are apart; pass_fresh's) */
+static struct {
+	unsigned load, on, twice, itself, arguments, fresh;
+	uint64_t fresh_bytes;
+} passes_kept;
 
 extern int sysctlbyname(const char *name, void *old, size_t *old_size, void *new_value, size_t new_size);
 
@@ -8630,25 +8649,81 @@ pass_draws_into(const struct b2l_mtl_pass_desc *pass, const struct b2l_mtl_textu
 	    (pass->stencil.texture != NULL && pass->stencil.texture->res == t->res);
 }
 
-/* No IOSurface of the command buffer is in it as two resources (nor are there more of them than are looked at), and no
- * pass reads what it draws into. */
+/* A word of the boot arguments, asked for once: 0 as it was before round 144, 1 as in round 144, 2 as it is now. */
+static int
+passes_how(void)
+{
+	static int how = -1;
+	if (how < 0) {
+		how = switched_off("b2l_gpu_again=0") ? 0 : switched_off("b2l_gpu_again=1") ? 1 : 2;
+	}
+	return how;
+}
+
+/* The IOSurfaces of a command buffer: a table by their numbers, half empty at least. */
+struct surface_use {
+	const struct pipe_resource *res;        /* NULL: free */
+	uint32_t id;
+	bool twice, written;
+};
+
+/* false: no memory for the table */
+static bool
+surface_used(struct surface_use **table, unsigned *room, unsigned *count, const struct b2l_mtl_texture *t, bool written)
+{
+	if (2 * *count >= *room) {
+		const unsigned more = *room != 0 ? 2 * *room : 256;
+		struct surface_use *larger = calloc(more, sizeof(*larger));
+		if (larger == NULL) {
+			return false;
+		}
+		for (unsigned i = 0; i < *room; i++) {
+			if ((*table)[i].res != NULL) {
+				unsigned at = (*table)[i].id * 2654435761u & (more - 1);
+				while (larger[at].res != NULL) {
+					at = (at + 1) & (more - 1);
+				}
+				larger[at] = (*table)[i];
+			}
+		}
+		free(*table);
+		*table = larger;
+		*room = more;
+	}
+	const uint32_t id = IOSurfaceGetID(t->surface);
+	unsigned at = id * 2654435761u & (*room - 1);
+	while ((*table)[at].res != NULL && (*table)[at].id != id) {
+		at = (at + 1) & (*room - 1);
+	}
+	struct surface_use *u = &(*table)[at];
+	if (u->res == NULL) {
+		u->res = t->res;
+		u->id = id;
+		(*count)++;
+	}
+	u->twice |= u->res != t->res;
+	u->written |= written;
+	return true;
+}
+
+/* No IOSurface that the command buffer draws into is in it as two resources, and no pipeline of it finds textures where they
+ * are not seen here. (Round 144's rule, passes_how() 1: no surface at all, 48 of them at most, no pass that reads its target.) */
 static bool
 surfaces_once(const struct b2l_mtl_cmdbuf *cb)
 {
 	const struct b2l_mtl_pass_desc *pass = NULL;    /* the one that is open */
-	struct {
-		const struct pipe_resource *res;
-		uint32_t id;
-	} seen[48];
-	unsigned count = 0;
+	const bool narrow = passes_how() == 1;
+	struct surface_use *table = NULL;
+	unsigned room = 0, count = 0;
+	bool once = true;
 	util_dynarray_foreach(&cb->ops, struct op, op) {
 		const struct b2l_mtl_texture *t[2 * B2L_MTL_MAX_COLORS] = { NULL };
+		bool written = true;
 		switch (op->kind) {
 		case OP_SET_TEXTURE:
-			if (pass_draws_into(pass, op->u.resource.texture)) {
-				return false;
-			}
 			t[0] = op->u.resource.texture;
+			written = pass == NULL;         /* a compute kernel may write it */
+			once = once && !(narrow && pass_draws_into(pass, t[0]));
 			break;
 		case OP_GENERATE_MIPMAPS: t[0] = op->u.resource.texture; break;
 		case OP_COPY_TEXTURE: t[0] = op->u.copy_texture.from; t[1] = op->u.copy_texture.to; break;
@@ -8664,47 +8739,46 @@ surfaces_once(const struct b2l_mtl_cmdbuf *cb)
 		case OP_SET_PIPELINE:                   /* textures it finds in argument buffers are not commands */
 			if (op->u.pipeline != NULL && (op->u.pipeline->bind[B2L_MTL_VERTEX].nargs != 0 ||
 			    op->u.pipeline->bind[B2L_MTL_FRAGMENT].nargs != 0)) {
+				passes_kept.arguments++;
+				free(table);
 				return false;
 			}
 			break;
 		default: continue;
 		}
-		for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
-			if (t[i] == NULL || t[i]->surface == NULL) {
-				continue;
-			}
-			unsigned k = 0;
-			while (k < count && seen[k].res != t[i]->res) {
-				k++;
-			}
-			if (k < count) {
-				continue;
-			}
-			const uint32_t id = IOSurfaceGetID(t[i]->surface);
-			for (k = 0; k < count; k++) {
-				if (seen[k].id == id) {
-					return false;
-				}
-			}
-			if (count == ARRAY_SIZE(seen)) {
-				return false;
-			}
-			seen[count].res = t[i]->res;
-			seen[count++].id = id;
+		for (unsigned i = 0; i < ARRAY_SIZE(t) && once; i++) {
+			once = t[i] == NULL || t[i]->surface == NULL || surface_used(&table, &room, &count, t[i], written);
 		}
 	}
-	return true;
+	for (unsigned i = 0; i < room && once; i++) {
+		once = !(table[i].twice && (table[i].written || narrow));
+	}
+	free(table);
+	once = once && !(narrow && count > 48);
+	passes_kept.twice += !once;
+	return once;
 }
 
-/* Does the pass load all that it draws on? (MTLLoadActionLoad is 1; a clear after draws would be one more draw.) */
+/* Does the pass that `begin` begins sample a texture it draws into? (By a command: surfaces_once sees to the others.) */
 static bool
-pass_keeps(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass)
+pass_reads_itself(const struct b2l_mtl_cmdbuf *cb, const struct op *begin)
 {
-	static int off = -1;
-	if (off < 0) {
-		off = switched_off("b2l_gpu_again=0");
+	const struct op *end = util_dynarray_element(&cb->ops, struct op, 0);
+	end += util_dynarray_num_elements(&cb->ops, struct op);
+	for (const struct op *op = begin + 1; op < end && op->kind != OP_PASS_END; op++) {
+		if (op->kind == OP_SET_TEXTURE && pass_draws_into(begin->u.pass, op->u.resource.texture)) {
+			return true;
+		}
 	}
-	if (off || (cb->dev->serial <= PASS_AGAIN_AFTER && !b2l_drm_ahead()) || util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == 0) {
+	return false;
+}
+
+/* Does the pass load all that it draws on, and may it go on with the last on the same targets? (MTLLoadActionLoad is 1; a clear
+ * after draws would be one more draw.) begin: the pass's command, NULL for one of this layer's own. */
+static bool
+pass_keeps(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass, const struct op *begin)
+{
+	if (begin == NULL || passes_how() == 0 || (cb->dev->serial <= PASS_AGAIN_AFTER && !b2l_drm_ahead())) {
 		return false;
 	}
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
@@ -8715,10 +8789,60 @@ pass_keeps(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass)
 	if ((pass->depth.texture != NULL && pass->depth.load != 1) || (pass->stencil.texture != NULL && pass->stencil.load != 1)) {
 		return false;
 	}
+	passes_kept.load++;
+	if (util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == 0) {
+		return false;
+	}
 	if (cb->once == 0) {
 		cb->once = surfaces_once(cb) ? 1 : -1;  /* the commands do not change any more */
 	}
+	if (cb->once > 0 && pass_reads_itself(cb, begin)) {
+		passes_kept.itself++;
+		return false;
+	}
 	return cb->once > 0;
+}
+
+/*
+ * Round 179: a texture that the pass clears all of (or whose contents it does not care for) is given new memory when an
+ * unfinished pass still reads the old (patch_pan_fresh.py). Without it that one is drawn first: the panel's tiles out to memory
+ * and back for every layer that has the texture of the one before. Not for what somebody else reads by its memory: a surface,
+ * a buffer. The old memory is given back once the passes that read it are done, so there is an end to it: 4 MB a texture, 24 a
+ * command buffer, and then Panfrost's order as before. b2l_gpu_fresh=0 turns it off.
+ */
+#define PASS_FRESH_MOST         ((size_t)4 << 20)
+#define PASS_FRESH_ALL          ((size_t)24 << 20)
+static void
+pass_fresh(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_pass_desc *pass, const struct op *begin)
+{
+	static int off = -1;
+	if (off < 0) {
+		off = switched_off("b2l_gpu_fresh=0");
+	}
+	if (off || begin == NULL || passes_how() != 2 || (cb->dev->serial <= PASS_AGAIN_AFTER && !b2l_drm_ahead())) {
+		return;
+	}
+	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
+		const struct b2l_mtl_attachment *a = &pass->color[i];
+		const struct b2l_mtl_texture *t = a->texture;
+		if (t == NULL || a->load == 1 || t->surface != NULL || t->linear_buffer != NULL || t->turn_into != NULL ||
+		    t->turn_root != NULL || cb->fresh >= PASS_FRESH_ALL || (pass->width != 0 && pass->width < t->res->width0) ||
+		    (pass->height != 0 && pass->height < t->res->height0)) {
+			continue;
+		}
+		unsigned times = 0;                     /* two attachments of one pass: one may keep what the other clears */
+		for (unsigned k = 0; k < B2L_MTL_MAX_COLORS; k++) {
+			times += (pass->color[k].texture != NULL && pass->color[k].texture->res == t->res) +
+			    (pass->color[k].resolve != NULL && pass->color[k].resolve->res == t->res);
+		}
+		if (times != 1 || pass_reads_itself(cb, begin)) {
+			continue;
+		}
+		const size_t bytes = b2l_panfrost_fresh(cb->dev->pipe, t->res, PASS_FRESH_MOST);
+		cb->fresh += bytes;
+		passes_kept.fresh += bytes != 0;
+		passes_kept.fresh_bytes += bytes;
+	}
 }
 
 static struct pipe_surface *
@@ -8749,13 +8873,14 @@ pass_surface(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_attachment *a, bool
 
 static void
 exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struct b2l_mtl_pass_desc *pass,
-    char *why, size_t why_size)
+    const struct op *begin, char *why, size_t why_size)
 {
 	struct pipe_context *pipe = cb->dev->pipe;
 	struct pipe_framebuffer_state fb;
 	memset(&fb, 0, sizeof(fb));
 	unsigned width = pass->width, height = pass->height, samples = 0;
-	const bool keeps = pass_keeps(cb, pass);
+	const bool keeps = pass_keeps(cb, pass, begin);
+	pass_fresh(cb, pass, begin);
 	const unsigned made = util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *);
 	for (unsigned i = 0; i < B2L_MTL_MAX_COLORS; i++) {
 		const struct b2l_mtl_attachment *a = &pass->color[i];
@@ -8792,6 +8917,7 @@ exec_pass_begin(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, const struc
 	passes_run++;
 	passes_again += keeps && util_dynarray_num_elements(&cb->surfaces, struct pipe_surface *) == made;
 	pipe->set_framebuffer_state(pipe, &fb);
+	passes_kept.on += keeps && b2l_panfrost_goes_on(pipe);
 	for (unsigned i = 0; i < fb.nr_cbufs; i++) {
 		const struct b2l_mtl_attachment *a = &pass->color[i];
 		/* M4 (boots 87-88): backboardd died twice in Panfrost's preload of a
@@ -9127,6 +9253,13 @@ execute_summary(struct b2l_mtl_device *dev, uint64_t encode_us, uint64_t wait_us
 		memset(dev->kept, 0, sizeof(dev->kept));
 	}
 	chains_said = chains;
+	if (passes_kept.load != 0) {
+		b2l_drm_note("mtl M4: ... %u passes load what they draw on, %u of them went on in the open batch; apart: %u that read it, "
+		    "%u command buffers with a surface as two, %u with argument buffers; %u textures in new memory (%llu MB)",
+		    passes_kept.load, passes_kept.on, passes_kept.itself, passes_kept.twice, passes_kept.arguments, passes_kept.fresh,
+		    (unsigned long long)(passes_kept.fresh_bytes >> 20));
+	}
+	memset(&passes_kept, 0, sizeof(passes_kept));
 	passes_run = passes_again = 0;
 	if (targets_dropped != 0) {
 		b2l_drm_note("mtl M4: ... %u targets not kept", targets_dropped);
@@ -9432,7 +9565,7 @@ turned_write(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, char *why, siz
 		memset(&pass, 0, sizeof(pass));
 		pass.color[0].texture = into;           /* load 0: every pixel is written */
 		pass.color[0].store = 1;
-		exec_pass_begin(cb, st, &pass, why, why_size);
+		exec_pass_begin(cb, st, &pass, NULL, why, why_size);
 		st->pipeline = p;
 		st->textures[B2L_MTL_FRAGMENT][0] = picture;
 		const struct b2l_mtl_draw draw = { .primitive = 3, .count = 3, .instances = 1 };
@@ -9560,7 +9693,7 @@ ycc_by_gpu(struct b2l_mtl_cmdbuf *cb, struct encoder_state *st, struct surface_s
 	pass.color[0].store = 1;
 	char why[96] = "";
 	const unsigned before = st->draws;
-	exec_pass_begin(cb, st, &pass, why, sizeof(why));
+	exec_pass_begin(cb, st, &pass, NULL, why, sizeof(why));
 	s->written = s->give_back = false;      /* (shadow_drawn: not by the caller) */
 	st->pipeline = p;
 	st->textures[B2L_MTL_FRAGMENT][0] = s->planes[0];
@@ -9811,7 +9944,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 		switch (op->kind) {
 		case OP_PASS_BEGIN:
 			pass_timing_before(dev, &timing);
-			exec_pass_begin(cb, st, op->u.pass, first[0] == 0 ? first : NULL, sizeof(first));
+			exec_pass_begin(cb, st, op->u.pass, op, first[0] == 0 ? first : NULL, sizeof(first));
 			pass = op->u.pass;
 			passes++;
 			pass_timing_begin(&timing, st, pass);
