@@ -824,6 +824,8 @@ main(int argc, char **argv)
       }
       if (mode == RUN) {
          static struct nir_run run;
+         nir_run_places = info.threadgroup_places;
+         nir_run_places_base = info.threadgroup_arg_base;
          status |= !nir_run_and_say(nir, &run, 8);
          continue;
       }

@@ -363,6 +363,7 @@ struct b2l_mtl_device {
 		void *samplers[B2L_MTL_STAGES][B2L_MTL_MAX_SAMPLERS];
 		unsigned nsamplers[B2L_MTL_STAGES];
 	} bound;
+	uint32_t threadgroup_places[B2L_MTL_MAX_BUFFERS];       /* round 179: exec_dispatch */
 	unsigned long state_set, state_skipped;         /* for execute_summary */
 	uint64_t draw_us, draw_vbo_us, linear_us;       /* M4 (boot 86): where encoding goes */
 	unsigned linear_uploads, linear_unchanged, linear_writebacks;
@@ -4221,7 +4222,7 @@ function_keep(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsi
  * cache's own name for the driver covers only what compiles, round 144).
  */
 #define AIR_DISK_MAGIC 0x42324c41u              /* "B2LA" */
-#define AIR_DISK_VERSION 3u                      /* round 179: 2, with air_argbuf_pick; 3, with a varying's component and an image's levels */
+#define AIR_DISK_VERSION 3u                      /* round 179: 2, with air_argbuf_pick; 3, with a varying's component, an image's levels and threadgroup_places */
 #define ARGBUF_STEPS 0x80000000u                /* in front of the number of an argument buffer's addresses */
 
 static struct disk_cache *
@@ -4340,6 +4341,7 @@ air_info_write(struct blob *b, const struct air_shader_info *info)
 	blob_write_uint32(b, info->threadgroup_bytes);
 	blob_write_uint8(b, info->has_threadgroup_arg);
 	blob_write_uint32(b, info->threadgroup_arg_base);
+	blob_write_uint32(b, info->threadgroup_places);
 }
 
 static bool
@@ -4456,7 +4458,8 @@ air_info_read(struct blob_reader *r, void *mem, struct air_shader_info *info)
 	info->threadgroup_bytes = blob_read_uint32(r);
 	info->has_threadgroup_arg = blob_read_uint8(r);
 	info->threadgroup_arg_base = blob_read_uint32(r);
-	return !r->overrun;
+	info->threadgroup_places = blob_read_uint32(r);
+	return !r->overrun && info->threadgroup_places <= B2L_MTL_MAX_BUFFERS;
 }
 
 static bool
@@ -8741,14 +8744,32 @@ exec_dispatch(struct b2l_mtl_device *dev, struct encoder_state *st, const struct
 	struct stage_bindings with;
 	pipe->bind_compute_state(pipe, wide_stage(dev, p->wide, &bk, st->buffers[B2L_MTL_COMPUTE], p->cso, &with, MESA_SHADER_COMPUTE,
 	    p->threadgroup_bytes, p->function));
-	bind_stage(dev, st, PIPE_SHADER_COMPUTE, B2L_MTL_COMPUTE, bk);
+	/* Round 179: of several threadgroup buffers, where each begins, in a constant buffer of our own (threadgroup_places). Bytes at one
+	 * address count as unchanged (bind_stage_as_is), and these do change: what is bound there is forgotten before and after. */
+	const struct air_shader_info *info = &p->function->info;
+	unsigned shared = 0;
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		dev->threadgroup_places[i] = info->threadgroup_arg_base + shared;
+		shared += align(st->threadgroup[i], 16);
+	}
+	if (info->threadgroup_places != 0) {
+		struct bound *own = &st->buffers[B2L_MTL_COMPUTE][info->threadgroup_places - 1];
+		const struct bound kept = *own;
+		*own = (struct bound){ .bytes = (const uint8_t *)dev->threadgroup_places, .length = sizeof(dev->threadgroup_places) };
+		for (unsigned i = 0; i < bk->ubos; i++) {
+			dev->bound.cbuf[B2L_MTL_COMPUTE][i].set &= bk->ubo_slot[i] != info->threadgroup_places - 1;
+		}
+		bind_stage(dev, st, PIPE_SHADER_COMPUTE, B2L_MTL_COMPUTE, bk);
+		for (unsigned i = 0; i < bk->ubos; i++) {
+			dev->bound.cbuf[B2L_MTL_COMPUTE][i].set &= bk->ubo_slot[i] != info->threadgroup_places - 1;
+		}
+		*own = kept;
+	} else {
+		bind_stage(dev, st, PIPE_SHADER_COMPUTE, B2L_MTL_COMPUTE, bk);
+	}
 	struct pipe_grid_info grid;
 	memset(&grid, 0, sizeof(grid));
 	grid.work_dim = 3;
-	unsigned shared = 0;
-	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
-		shared += align(st->threadgroup[i], 16);
-	}
 	grid.variable_shared_mem = shared;
 	for (unsigned i = 0; i < 3; i++) {
 		grid.block[i] = threads[i];

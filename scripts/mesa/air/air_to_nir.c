@@ -3080,14 +3080,17 @@ translate_resource(struct air_ctx *c, const struct air_md *node, const struct ai
           * after everything whose size is known here: the module's static
           * threadgroup arrays, which plan_globals lays out from offset 0. Its
           * base is set once they are (below plan_globals). At base 0 it would
-          * share its bytes with the first of them. One is all the corpus uses;
-          * a second would start where the first's runtime length ends, which
-          * only the runtime knows, and is refused.
+          * share its bytes with the first of them. A second starts where the
+          * first's runtime length ends, which only the runtime knows (round
+          * 179: threadgroup_places, which it tells).
           */
-         if (index != 0)
-            return air_error(c, "interface: a second threadgroup buffer (index %u)",
-                             (unsigned)index);
-         c->tg_param_plus1 = param + 1;
+         if (param == ~0u || index >= 31)
+            return air_error(c, "interface: a threadgroup buffer that %s", index >= 31 ? "has no number Metal gives" :
+                             "is a variable of the program");
+         if (place == PLACE_FOUND) {
+            c->tg_args |= 1u << index;
+            c->tg_param[index] = param;
+         }
          break;
       default:
          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
@@ -7907,6 +7910,36 @@ uses_of_module(void *mem_ctx, const struct air_module *m)
    return u;
 }
 
+/* S10 port, round 179: where each of several [[threadgroup(n)]] arguments begins, read from the runtime's own buffer (threadgroup_places
+ * in nir_air.h). Mostly kernels of MetalPerformanceShaders and of the camera. */
+static bool
+place_threadgroup_args(struct air_ctx *c)
+{
+   struct air_shader_info *info = c->info;
+   uint32_t taken = 0;
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) && r->index < 32)
+         taken |= 1u << r->index;
+   }
+   int slot = 30;
+   while (slot >= 0 && (taken >> slot & 1))
+      slot--;
+   if (slot < 0)
+      return air_error(c, "interface: several threadgroup buffers, and no number free for where they begin");
+   info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource, info->num_resources + 1);
+   info->resources[info->num_resources++] = (struct air_resource) {
+      .kind = AIR_RESOURCE_CONSTANT_BUFFER, .index = slot, .size = 31 * 4, .read = true, .param = ~0u,
+      .name = "(threadgroup buffers)", .raster_order_group = -1, .argbuf_set = ~0u, .argbuf_id = ~0u,
+   };
+   info->threadgroup_places = (unsigned)slot + 1;
+   u_foreach_bit(n, c->tg_args) {
+      c->params[c->tg_param[n]]->ptr.offset =
+         nir_load_ubo(&c->b, 1, 32, nir_imm_int(&c->b, slot), nir_imm_int(&c->b, 4 * n), .align_mul = 4, .range = ~0u);
+   }
+   return true;
+}
+
 int
 air_level_units(struct air_ctx *c, unsigned binding)
 {
@@ -8982,7 +9015,7 @@ air_translate_module(void *mem_ctx, const void *bitcode, size_t size, const char
 
    if (!c.error[0])
       plan_globals(&c);
-   if (!c.error[0] && c.tg_param_plus1) {
+   if (!c.error[0] && c.tg_args) {
       /* the threadgroup argument past the static arrays, 16-aligned as Metal
        * aligns threadgroup memory; the value is shared with every use of the
        * parameter (air_set keeps the pointer), so setting it here moves them all
@@ -8990,8 +9023,10 @@ air_translate_module(void *mem_ctx, const void *bitcode, size_t size, const char
       c.shared_size = ALIGN_POT(c.shared_size, 16);
       c.info->has_threadgroup_arg = true;
       c.info->threadgroup_arg_base = c.shared_size;
-      if (c.shared_size)
-         c.params[c.tg_param_plus1 - 1]->ptr.offset = nir_imm_int(&c.b, c.shared_size);
+      if (util_bitcount(c.tg_args) > 1)
+         place_threadgroup_args(&c);
+      else if (c.shared_size)
+         c.params[c.tg_param[ffs(c.tg_args) - 1]]->ptr.offset = nir_imm_int(&c.b, c.shared_size);
    }
    if (!c.error[0])
       materialise_globals(&c);

@@ -351,7 +351,8 @@ struct air_ctx {
 
    unsigned scratch_size;
    unsigned shared_size;
-   unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
+   uint32_t tg_args;          /* the [[threadgroup(n)]] arguments there are, and the parameter each is */
+   unsigned tg_param[32];
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;

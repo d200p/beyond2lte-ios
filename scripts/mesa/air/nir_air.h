@@ -476,6 +476,12 @@ struct air_shader_info {
    bool has_threadgroup_arg;
    unsigned threadgroup_arg_base;
 
+   /* S10 port, round 179: with more than one of them, where each begins is known at the dispatch only: the shader reads it in a
+    * constant buffer that Metal knows nothing of, at a number nothing else has here. This is the number + 1 (0: no such buffer), and
+    * word n of it is where [[threadgroup(n)]] begins: threadgroup_arg_base, then past the lengths of those before it, each made a
+    * multiple of 16. */
+   unsigned threadgroup_places;
+
    /* S10 port (round 152): the entry point's arguments as its metadata lists them, and one bit for each that
     * the function constants given leave out (`[[function_constant(p)]]`, p false). Only what air_to_nir itself
     * was just asked: a kept translation (the disk cache) does not carry it. More than AIR_MOST_ARGS: num_args 0. */

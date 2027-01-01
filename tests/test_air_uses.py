@@ -17,7 +17,7 @@ def body(name):
     return m.group(0)
 
 
-USES = SRC[SRC.index('struct air_use {'):SRC.index('/* THE RESERVED SLOT A NULL TEXTURE LIVES IN')]
+USES = SRC[SRC.index('struct air_use {'):SRC.index('/* S10 port, round 179: where each of several [[threadgroup')]
 assert body('plan_globals').count('uses_of_module(') == 1       # once a module, for both questions
 HEADERS = {
     'util/ralloc.h': r"""

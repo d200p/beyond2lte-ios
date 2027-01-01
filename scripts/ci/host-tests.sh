@@ -227,6 +227,7 @@ python3 tests/test_surface_at.py
 python3 tests/test_kernel_room.py
 python3 tests/test_const_table.py
 python3 tests/test_varying_places.py
+python3 tests/test_threadgroup_places.py
 python3 tests/test_air_uses.py
 python3 tests/test_air_places.py
 python3 tests/test_air_sets.py

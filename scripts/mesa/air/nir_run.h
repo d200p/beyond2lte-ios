@@ -33,6 +33,10 @@ struct nir_run {
    unsigned steps;
 };
 
+/* Told before a run, of a shader with several threadgroup buffers (air_shader_info): threadgroup_places and threadgroup_arg_base. The
+ * runtime's part is played here: buffer n begins 1024 n past the base. */
+static unsigned nir_run_places, nir_run_places_base;
+
 static bool
 run_stop(struct nir_run *r, const char *what, const char *name)
 {
@@ -292,6 +296,10 @@ nir_run_and_say(nir_shader *nir, struct nir_run *r, unsigned words)
       r->size[b] = NIR_RUN_BYTES;
       for (unsigned k = 0; k < NIR_RUN_BYTES; k++)
          r->buffer[b][k] = (k * 7 + 13 + b * 31) & 0xff;
+   }
+   for (uint32_t n = 0; nir_run_places && n < 31; n++) {
+      const uint32_t at = nir_run_places_base + 1024 * n;
+      memcpy(r->buffer[nir_run_places - 1] + 4 * n, &at, 4);
    }
    if (!nir_run(nir, r)) {
       printf("STOPPED %s\n", r->why);

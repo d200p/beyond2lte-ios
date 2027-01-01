@@ -27,7 +27,7 @@ PIECES = (part('static const char *\nmd_str(', '/* -- stage ---') +
 assert 'md_key_int(node, "air.location_index"' not in SRC
 interface = part('static bool\ntranslate_resource(', '/* A TILE SHADER')
 assert interface.count('location_index(c, node, ') == 3 and interface.count('if (place == PLACE_REFUSED)') == 3
-assert interface.count('place == PLACE_FOUND') == 3        # and one the pipeline leaves out is no resource
+assert interface.count('place == PLACE_FOUND') == 4        # and one the pipeline leaves out is no resource
 assert re.search(r'md_attr_int\(c, node, li \+ 1, &set_index\)', part('translate_argument_buffer(struct', 'static unsigned\nargbuf_index_class'))
 
 PROGRAM = r"""
