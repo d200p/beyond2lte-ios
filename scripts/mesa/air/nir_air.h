@@ -129,6 +129,26 @@ struct air_sampler_state {
 /* S10 port, round 143: how many addresses deep in argument buffers a resource may be */
 #define AIR_ARGBUF_STEPS 4
 
+/* S10 port, round 179: one of an ARRAY of descriptors in a set, chosen by a number the program keeps for each instance:
+ * `meshes.textures[constants[instance].texture]`, which is how Maps binds a whole city at once (VectorKit's
+ * Flyover::flyover_bindless_*, four arrays of 16,384). Nothing but the instance is unknown there, and the program's memory
+ * is in reach when a draw is encoded, so the runtime reads the number itself and binds the one descriptor (air_pick.c).
+ */
+enum air_pick_by {
+   AIR_PICK_NONE,
+   AIR_PICK_INSTANCE,    /* Metal's [[instance_id]], the base instance counted */
+   AIR_PICK_INPUT,       /* a fragment's flat input, `link`: the same, when the vertex function writes its instance there */
+};
+struct air_argbuf_pick {
+   enum air_pick_by by;
+   const char *link;
+   unsigned set, steps, path[AIR_ARGBUF_STEPS];   /* the buffer the number is in, as argbuf_set and argbuf_path say it;
+                                                   * steps 0: the one bound at [[buffer(set)]] */
+   unsigned offset, stride;   /* the number: the 32-bit word at offset + instance * stride of it */
+   unsigned scale;            /* and scale * the number is added to the last byte of argbuf_path ... */
+   unsigned first, end;       /* ... which is a descriptor of the array's only from `first` to before `end` */
+};
+
 struct air_resource {
    enum air_resource_kind kind;
    unsigned index;   /* Metal's [[buffer(n)]], [[texture(n)]], [[sampler(n)]] --
@@ -250,6 +270,7 @@ struct air_resource {
     * set inside a set) */
    unsigned argbuf_steps;
    unsigned argbuf_path[AIR_ARGBUF_STEPS];
+   struct air_argbuf_pick pick;     /* round 179; .by AIR_PICK_NONE: the path is all */
 };
 
 struct air_varying {
@@ -261,6 +282,7 @@ struct air_varying {
    unsigned slot;     /* gl_varying_slot assigned by the translator */
    unsigned components;
    bool flat, centroid, sample, no_perspective;
+   bool instance;     /* round 179: a vertex output that is the [[instance_id]] and nothing else */
 };
 
 /* What the shader wants of each component of a vertex attribute. The LLVM type

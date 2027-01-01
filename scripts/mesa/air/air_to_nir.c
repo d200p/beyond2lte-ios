@@ -2361,7 +2361,7 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
       }
 
       struct air_argbuf_member m = {
-         .offset = base + off, .size = msize, .count = (unsigned)MAX2(MIN2(count, 4096), 1),
+         .offset = base + off, .size = msize, .count = (unsigned)MAX2(MIN2(count, 65536), 1),
          .what = AIR_ARGBUF_VALUE, .metal_id = base_id + (unsigned)first_id,
          .name = mname, .type_name = mtype, .node = desc, .numbers = desc ? NULL : numbers,
       };
@@ -2381,6 +2381,10 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
             return air_error(c, "interface: member %s of the argument buffer %s has no "
                                 "air.location_index", mname, abname);
          m.metal_id = base_id + (unsigned)mid;
+         /* round 179: `array<texture2d<half>, 16384>` with no count of its own, only as many ids as it has textures */
+         uint64_t span = 0;
+         if (m.count == 1 && md_int(desc, mli + 2, &span) && span > 1 && span <= 65536 && msize == 8 * span)
+            m.count = (unsigned)span;
 
          if (is_set + is_buffer + is_texture + is_sampler + is_value != 1) {
             const char *what = descriptor_kind_key(desc);
@@ -2673,14 +2677,14 @@ air_module_argument_buffer(void *mem_ctx, const struct air_module *m, unsigned b
  */
 static int
 argbuf_resource(struct air_ctx *c, enum air_resource_kind kind, const struct air_argbuf *ab,
-                unsigned steps, const unsigned path[AIR_ARGBUF_STEPS], unsigned metal_id,
-                unsigned size, bool read, bool write, const struct air_md *node)
+                unsigned steps, const unsigned path[AIR_ARGBUF_STEPS], const struct air_argbuf_pick *pick,
+                unsigned metal_id, unsigned size, bool read, bool write, const struct air_md *node)
 {
    struct air_shader_info *info = c->info;
    for (unsigned i = 0; i < info->num_resources; i++) {
       struct air_resource *r = &info->resources[i];
       if (r->kind == kind && r->argbuf_set == ab->metal_index && r->argbuf_steps == steps &&
-          !memcmp(r->argbuf_path, path, steps * sizeof(path[0]))) {
+          !memcmp(r->argbuf_path, path, steps * sizeof(path[0])) && air_same_pick(&r->pick, pick)) {
          r->size = MAX2(r->size, size);
          return (int)r->index;
       }
@@ -2710,6 +2714,7 @@ argbuf_resource(struct air_ctx *c, enum air_resource_kind kind, const struct air
    r->argbuf_id = metal_id;
    r->argbuf_steps = steps;
    memcpy(r->argbuf_path, path, steps * sizeof(path[0]));
+   r->pick = *pick;
    return (int)index;
 }
 
@@ -2726,7 +2731,8 @@ argbuf_bytes(struct air_ctx *c, const struct air_ptr *ptr, struct air_ptr *out)
    out->class = ab.addrspace == 1 ? AIR_PTR_SSBO : AIR_PTR_UBO;
    out->binding = ab.metal_index;
    if (ab.steps) {
-      const int index = argbuf_resource(c, kind, &ab, ab.steps, ab.path, ~0u, ab.size, true,
+      const struct air_argbuf_pick none = { AIR_PICK_NONE };
+      const int index = argbuf_resource(c, kind, &ab, ab.steps, ab.path, &none, ~0u, ab.size, true,
                                         false, ab.node);
       if (index < 0)
          return false;
@@ -2778,6 +2784,41 @@ argbuf_one_of(struct air_ctx *c, struct air_ptr ptr, const struct air_argbuf *ab
    return NULL;
 }
 
+/* The member with the descriptor or the number at byte `off` of a set; NULL: none begins there. A set that is one of an
+ * array of them has the members of the first. */
+static const struct air_argbuf_member *
+argbuf_member_at(const struct air_argbuf *ab, uint64_t off)
+{
+   const uint64_t in_set = ab->size ? off % ab->size : off;
+   for (unsigned i = 0; i < ab->num_members; i++) {
+      const struct air_argbuf_member *k = &ab->members[i];
+      if (in_set >= k->offset && in_set < k->offset + k->size * k->count &&
+          (k->what == AIR_ARGBUF_VALUE || k->what == AIR_ARGBUF_OTHER ||
+           (in_set - k->offset) % 8 == 0))
+         return k;
+   }
+   return NULL;
+}
+
+/* S10 port, round 179: byte `*off` of the set plus what `*pick` says of the instance (air_pick.c), when a descriptor of an
+ * array is there: of one member, or of the same member of one set after the other. */
+static bool
+argbuf_picked(struct air_ctx *c, nir_def *offset, const struct air_argbuf *ab, uint64_t *off,
+              struct air_argbuf_pick *pick)
+{
+   if (!air_pick(c, offset, off, pick))
+      return false;
+   const struct air_argbuf_member *m = argbuf_member_at(ab, *off);
+   const bool sets = ab->size && pick->scale % ab->size == 0;
+   if (!m || m->what != AIR_ARGBUF_RESOURCE || pick->scale % 8 || (!sets && m->count < 2)) {
+      pick->by = AIR_PICK_NONE;
+      return false;
+   }
+   pick->first = sets ? 0 : (unsigned)(*off - *off % ab->size + m->offset);
+   pick->end = sets ? ~0u : pick->first + (unsigned)m->size * m->count;
+   return true;
+}
+
 /* A load of a pointer through an argument-buffer pointer RESOLVES instead of
  * loading: the byte offset names a member, and the member's descriptor names a
  * binding.
@@ -2793,37 +2834,43 @@ struct air_val *
 air_argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                 unsigned align)
 {
+   const struct air_argbuf ab = c->argbufs[ptr.binding];
+   const char *abname = ab.name ? ab.name : "unnamed";
+   struct air_argbuf_pick pick = { AIR_PICK_NONE };
+   uint64_t off = 0;
+   const bool known = !ptr.offset || nir_src_is_const(nir_src_for_ssa(ptr.offset));
+   if (ptr.offset && known)
+      off = nir_src_as_uint(nir_src_for_ssa(ptr.offset));
+
+   /* S10 port, round 179: a texture's or a sampler's eight bytes loaded as a number, which an inttoptr makes the handle of
+    * afterwards (Metal's texture2d out of an `array` in a set). It is the handle from the start here. */
+   bool handle = false;
+   if (type->kind == AIR_TYPE_INT && type->bits == 64 && (known || argbuf_picked(c, ptr.offset, &ab, &off, &pick))) {
+      const struct air_argbuf_member *k = argbuf_member_at(&ab, off);
+      handle = k && k->what == AIR_ARGBUF_RESOURCE && argbuf_index_class(k->kind) != 0;
+   }
+
    /* A number read out of the set rather than a descriptor. */
-   if (type->kind != AIR_TYPE_POINTER) {
+   if (type->kind != AIR_TYPE_POINTER && !handle) {
       nir_def *res = air_load_ptr(c, ptr, type, align);
       return res ? air_val_ssa(c, res) : NULL;
    }
 
-   const struct air_argbuf ab = c->argbufs[ptr.binding];
-   const char *abname = ab.name ? ab.name : "unnamed";
-   uint64_t off = 0;
-   if (ptr.offset) {
-      if (!nir_src_is_const(nir_src_for_ssa(ptr.offset))) {
-         struct air_val *one = argbuf_one_of(c, ptr, &ab, type, align);
-         if (!one && !c->error[0])
-            air_error(c, "instruction: a load through the argument buffer %s at an offset "
-                         "that is not constant, which is a descriptor chosen at run time",
-                      abname);
+   if (!known && !handle) {
+      struct air_val *one = argbuf_one_of(c, ptr, &ab, type, align);
+      if (one || c->error[0])
          return one;
+      if (!argbuf_picked(c, ptr.offset, &ab, &off, &pick)) {
+         air_error(c, "instruction: a load through the argument buffer %s at an offset "
+                      "that is not constant, which is a descriptor chosen at run time",
+                   abname);
+         return NULL;
       }
-      off = nir_src_as_uint(nir_src_for_ssa(ptr.offset));
    }
 
    /* a set that is one of an array of them has the members of the first */
    const uint64_t in_set = ab.size ? off % ab.size : off;
-   const struct air_argbuf_member *m = NULL;
-   for (unsigned i = 0; i < ab.num_members && !m; i++) {
-      const struct air_argbuf_member *k = &ab.members[i];
-      if (in_set >= k->offset && in_set < k->offset + k->size * k->count &&
-          (k->what == AIR_ARGBUF_VALUE || k->what == AIR_ARGBUF_OTHER ||
-           (in_set - k->offset) % 8 == 0))
-         m = k;
-   }
+   const struct air_argbuf_member *m = argbuf_member_at(&ab, off);
    if (!m) {
       air_error(c, "instruction: a load from byte %u of the argument buffer %s, which "
                    "declares no member there", (unsigned)off, abname);
@@ -2844,7 +2891,7 @@ air_argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *ty
     * as a device buffer without a word if it were wrong.
     */
    const bool pointer = m->what == AIR_ARGBUF_SET || argbuf_index_class(m->kind) == 0;
-   if ((m->addrspace && type->addrspace != m->addrspace) ||
+   if ((m->addrspace && !handle && type->addrspace != m->addrspace) ||
        (pointer && type->addrspace != 1 && type->addrspace != 2)) {
       air_error(c, "instruction: a pointer in address space %u loaded from member %s of "
                    "the argument buffer %s, which the module's struct type puts in "
@@ -2890,12 +2937,12 @@ air_argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *ty
       kind = type->addrspace == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER;
    uint64_t size = 0;
    md_key_int(m->node, "air.buffer_size", &size);
-   const int index = argbuf_resource(c, kind, &ab, steps, path, id, (unsigned)size, m->read,
+   const int index = argbuf_resource(c, kind, &ab, steps, path, &pick, id, (unsigned)size, m->read,
                                      m->write, m->node);
    if (index < 0)
       return NULL;
 
-   struct air_ptr p = { .binding = (unsigned)index, .pointee = type->elem };
+   struct air_ptr p = { .binding = (unsigned)index, .pointee = handle ? NULL : type->elem };
    switch (kind) {
    case AIR_RESOURCE_CONSTANT_BUFFER: p.class = AIR_PTR_UBO; break;
    case AIR_RESOURCE_DEVICE_BUFFER:   p.class = AIR_PTR_SSBO; break;
@@ -3155,6 +3202,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       if (!def)
          return air_error(c, "interface: %s", sysvals[i].key);
       c->params[param] = air_val_ssa(c, fit(c, def, t));
+      if (sysvals[i].sv == AIR_SV_INSTANCE_ID)
+         c->instance_id = c->params[param]->def;   /* round 179: air_pick.c */
       return true;
    }
 
@@ -3385,6 +3434,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
       c->params[param] = air_val_ssa(c, loaded);
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT && var->data.interpolation == INTERP_MODE_FLAT)
+         air_pick_flat_input(c, loaded, md_str(node, md_key(node, "air.fragment_input") + 1));   /* round 179 */
       return true;
    }
 
@@ -4804,6 +4855,10 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
             continue; /* a field left undef is a target nothing writes */
          nir_def *d = v->elems[i]->def;
+         if (c->instance_id && d == c->instance_id)
+            c->outputs[i].instance = true;      /* round 179: what a fragment function may choose by (air_pick.c) */
+         else
+            c->outputs[i].other = true;
          if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
             d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
          /* S10 port, round 177: the layer, a ushort in Metal, is an int in NIR */
@@ -8586,6 +8641,7 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
          info->resources[i].name = ralloc_strdup(mem_ctx, info->resources[i].name);
          info->resources[i].type_name =
             ralloc_strdup(mem_ctx, info->resources[i].type_name);
+         info->resources[i].pick.link = ralloc_strdup(mem_ctx, info->resources[i].pick.link);
       }
    }
    if (info->num_varyings) {
@@ -8851,6 +8907,11 @@ interface_read:
          break;
       }
    }
+
+   for (unsigned i = 0; stage == MESA_SHADER_VERTEX && i < c.num_outputs; i++)
+      for (unsigned k = 0; k < c.info->num_varyings; k++)
+         if (c.info->varyings[k].slot == c.outputs[i].location)
+            c.info->varyings[k].instance = c.outputs[i].instance && !c.outputs[i].other;      /* round 179 */
 
    c.nir->scratch_size = c.scratch_size;
    c.nir->info.shared_size = c.shared_size;

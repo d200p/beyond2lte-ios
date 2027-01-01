@@ -168,5 +168,5 @@ assert "! -name patch_bi_unhandled.py" in build        # the shaders the phone h
 # binding alone, and it lies inside the zeros
 air = (ROOT / "scripts/mesa/air/air_to_nir.c").read_text(encoding="utf-8")
 assert mtl.count("buffer_size = AIR_NO_BUFFER_BYTES") == 1 and "== AIR_NO_BUFFER_BYTES) {" in mtl
-assert "AIR_NO_BUFFER_BYTES)" in air and "tests/air/*.ll" in build and len(list((ROOT / "tests/air").glob("*.ll"))) == 12
+assert "AIR_NO_BUFFER_BYTES)" in air and "tests/air/*.ll" in build and len(list((ROOT / "tests/air").glob("*.ll"))) == 13
 print("test_const_table: the compiler's patch and the sources ok")

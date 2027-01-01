@@ -6,7 +6,7 @@ Each has a line "; RESULT": the first words of its buffers after one thread ran,
 byte k. The Mesa workflow runs our translation of them (air2nir --run, scripts/mesa/air/nir_run.h) and compares it with that line:
 pointers in locals written by a function that was handed them, chosen between two branches, carried round a loop, read by number;
 functions chosen at run time; structs in structs returned by a function. Here the same modules are compiled for this processor, which
-knows nothing of our translator, and must give the same words. The one with textures is computed by the rule written in it."""
+knows nothing of our translator, and must give the same words. The two with textures are computed by the rule written in them."""
 import os, pathlib, re, struct, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORDS = 8
@@ -58,7 +58,7 @@ for f in sorted((ROOT / 'tests/air').glob('*.ll')):
     if r:
         want[f.stem] = r.group(1)
         (textures if '"air.texture"' in text else shaders)[f.stem] = text
-assert len(shaders) >= 10 and list(textures) == ['chosen_texture']
+assert len(shaders) >= 10 and list(textures) == ['bindless', 'chosen_texture']
 with tempfile.TemporaryDirectory() as folder:
     for n, name in enumerate(shaders):
         got = run('%s/%d' % (folder, n), name, shaders[name])
@@ -74,4 +74,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert run('%s/broken%d' % (folder, n), name, shaders[name].replace(right, wrong)) != want[name], name + ': the broken variant is not told from the good one'
 first = [100 + 1 + x % 2 + x / 2 + 100 + (0 if x < 6 else 1 + x % 2) for x in range(WORDS)]
 assert want['chosen_texture'].split(' | ')[1] == ' '.join('%08x' % struct.unpack('<I', struct.pack('<f', v)) for v in first)
+held = [[int.from_bytes(bytes((7 * (4 * i + j) + 13 + 31 * b) & 255 for j in range(4)), 'little') for i in range(WORDS)] for b in range(4)]
+one, second, same = (struct.unpack('<I', struct.pack('<f', v))[0] for v in (100, 101, 1))
+held[0][:3], held[0][5] = [held[3][2], one, second], same          # word 2 (the instance) of the buffer that got number 3
+assert want['bindless'] == 'RESULT' + ''.join(' |' + ''.join(' %08x' % v for v in b) for b in held)
 print('PASS: %d shaders of tests/air give on this processor the words written in them; %d broken ones do not' % (len(shaders), len(broken)))

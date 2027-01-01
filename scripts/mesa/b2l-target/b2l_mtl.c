@@ -4154,7 +4154,7 @@ function_keep(struct b2l_mtl_device *dev, struct b2l_mtl_function *f, const unsi
  * cache's own name for the driver covers only what compiles, round 144).
  */
 #define AIR_DISK_MAGIC 0x42324c41u              /* "B2LA" */
-#define AIR_DISK_VERSION 1u
+#define AIR_DISK_VERSION 2u                      /* round 179: 2, with air_argbuf_pick */
 #define ARGBUF_STEPS 0x80000000u                /* in front of the number of an argument buffer's addresses */
 
 static struct disk_cache *
@@ -4223,6 +4223,14 @@ air_info_write(struct blob *b, const struct air_shader_info *info)
 		for (unsigned k = 0; r->argbuf_set != ~0u && k < r->argbuf_steps; k++) {
 			blob_write_uint32(b, r->argbuf_path[k]);
 		}
+		blob_write_uint32(b, r->argbuf_set == ~0u ? AIR_PICK_NONE : (uint32_t)r->pick.by);
+		if (r->argbuf_set != ~0u && r->pick.by != AIR_PICK_NONE) {
+			const uint32_t pick[] = { r->pick.set, r->pick.steps, r->pick.offset, r->pick.stride, r->pick.scale,
+			    r->pick.first, r->pick.end };
+			blob_write_str(b, r->pick.link);
+			blob_write_bytes(b, pick, sizeof(pick));
+			blob_write_bytes(b, r->pick.path, sizeof(r->pick.path));
+		}
 	}
 	blob_write_uint32(b, info->num_varyings);
 	for (unsigned i = 0; i < info->num_varyings; i++) {
@@ -4235,6 +4243,7 @@ air_info_write(struct blob *b, const struct air_shader_info *info)
 		blob_write_uint8(b, v->centroid);
 		blob_write_uint8(b, v->sample);
 		blob_write_uint8(b, v->no_perspective);
+		blob_write_uint8(b, v->instance);
 	}
 	blob_write_uint32(b, info->num_vertex_attributes);
 	for (unsigned i = 0; i < info->num_vertex_attributes; i++) {
@@ -4305,6 +4314,24 @@ air_info_read(struct blob_reader *r, void *mem, struct air_shader_info *info)
 				x->argbuf_path[k] = blob_read_uint32(r);
 			}
 		}
+		x->pick.by = (enum air_pick_by)blob_read_uint32(r);
+		if (x->pick.by != AIR_PICK_NONE) {
+			uint32_t pick[7] = { 0 };
+			x->pick.link = blob_read_str(r, mem);
+			blob_copy_bytes(r, pick, sizeof(pick));
+			blob_copy_bytes(r, x->pick.path, sizeof(x->pick.path));
+			if (x->argbuf_set == ~0u || x->pick.by > AIR_PICK_INPUT || pick[1] > AIR_ARGBUF_STEPS ||
+			    (x->pick.by == AIR_PICK_INPUT) != (x->pick.link != NULL)) {
+				return false;
+			}
+			x->pick.set = pick[0];
+			x->pick.steps = pick[1];
+			x->pick.offset = pick[2];
+			x->pick.stride = pick[3];
+			x->pick.scale = pick[4];
+			x->pick.first = pick[5];
+			x->pick.end = pick[6];
+		}
 	}
 	info->num_varyings = blob_read_uint32(r);
 	if (r->overrun || info->num_varyings > 4096) {
@@ -4321,6 +4348,7 @@ air_info_read(struct blob_reader *r, void *mem, struct air_shader_info *info)
 		v->centroid = blob_read_uint8(r);
 		v->sample = blob_read_uint8(r);
 		v->no_perspective = blob_read_uint8(r);
+		v->instance = blob_read_uint8(r);
 	}
 	info->num_vertex_attributes = blob_read_uint32(r);
 	if (r->overrun || info->num_vertex_attributes > 4096) {
@@ -4506,6 +4534,7 @@ struct stage_bindings {
 	/* round 143: the resources that are members of argument buffers (b2l_argbuf.h) */
 	unsigned nargs, args_left_out;
 	struct b2l_arg args[48];
+	bool picks;                             /* round 179: some of them are chosen by the instance */
 	/* round 122: the bytes of each constant buffer the shader reads when it
 	 * reads fixed ones only, 0 when it also computes where to read */
 	uint32_t ubo_bytes[B2L_MTL_MAX_BUFFERS];
@@ -5268,7 +5297,8 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 			const bool fits = r->index < (r->kind == AIR_RESOURCE_SAMPLER ? B2L_MTL_MAX_SAMPLERS :
 			    r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE ? B2L_MTL_MAX_TEXTURES :
 			    B2L_MTL_MAX_BUFFERS);
-			if (!fits || r->argbuf_set >= B2L_MTL_MAX_BUFFERS || b->nargs == ARRAY_SIZE(b->args)) {
+			if (!fits || r->argbuf_set >= B2L_MTL_MAX_BUFFERS || b->nargs == ARRAY_SIZE(b->args) ||
+			    (r->pick.by != AIR_PICK_NONE && r->pick.set >= B2L_MTL_MAX_BUFFERS)) {
 				b->args_left_out++;
 				continue;
 			}
@@ -5280,6 +5310,18 @@ collect_bindings(const struct air_shader_info *info, const nir_shader *nir, stru
 			a->root = (uint8_t)r->argbuf_set;
 			a->steps = (uint8_t)r->argbuf_steps;
 			memcpy(a->path, r->argbuf_path, sizeof(a->path));
+			if (r->pick.by != AIR_PICK_NONE) {
+				b->picks = true;
+				a->pick.used = true;
+				a->pick.root = (uint8_t)r->pick.set;
+				a->pick.steps = (uint8_t)r->pick.steps;
+				memcpy(a->pick.path, r->pick.path, sizeof(a->pick.path));
+				a->pick.offset = r->pick.offset;
+				a->pick.stride = r->pick.stride;
+				a->pick.scale = r->pick.scale;
+				a->pick.first = r->pick.first;
+				a->pick.end = r->pick.end;
+			}
 		}
 		switch (r->kind) {
 		case AIR_RESOURCE_DEVICE_BUFFER:
@@ -5322,9 +5364,19 @@ static const char *
 arguments_text(const struct stage_bindings *a, const struct stage_bindings *b, char *text, size_t size)
 {
 	const unsigned n = a->nargs + (b != NULL ? b->nargs : 0), out = a->args_left_out + (b != NULL ? b->args_left_out : 0);
+	unsigned picks = 0;
+	for (unsigned s = 0; s < 2; s++) {
+		const struct stage_bindings *x = s == 0 ? a : b;
+		for (unsigned i = 0; x != NULL && i < x->nargs; i++) {
+			picks += x->args[i].pick.used;
+		}
+	}
 	text[0] = 0;
 	if (n + out != 0) {
 		snprintf(text, size, "; %u through argument buffers", n);
+	}
+	if (picks != 0) {
+		snprintf(text + strlen(text), size - strlen(text), " (%u by the instance)", picks);
 	}
 	if (out != 0) {
 		snprintf(text + strlen(text), size - strlen(text), ", %u NOT bound", out);
@@ -6231,6 +6283,55 @@ pipeline_keep(struct b2l_mtl_device *dev, const unsigned char sha1[20], struct b
 	obj_unref(old);         /* a pipeline takes the device lock to go: outside functions_lock */
 }
 
+static bool switched_off(const char *what);
+
+/*
+ * Round 179: may this pipeline's descriptors be chosen by the instance (air_pick.c)? The fragment function knows its instance from
+ * an input, which has to be the vertex function's [[instance_id]] and nothing that was made of it. `b2l_bindless=0' among the boot
+ * arguments refuses them all, as before.
+ */
+static bool
+picks_known(const struct b2l_mtl_render_pipeline_desc *desc, char *why, size_t why_size)
+{
+	struct b2l_mtl_function *const f[] = { desc->vertex, desc->fragment };
+	unsigned picks = 0;
+	for (unsigned s = 0; s < ARRAY_SIZE(f); s++) {
+		for (unsigned i = 0; f[s] != NULL && i < f[s]->info.num_resources; i++) {
+			const struct air_argbuf_pick *pick = &f[s]->info.resources[i].pick;
+			picks += pick->by != AIR_PICK_NONE;
+			bool known = pick->by != AIR_PICK_INPUT;
+			for (unsigned k = 0; !known && k < desc->vertex->info.num_varyings; k++) {
+				const struct air_varying *v = &desc->vertex->info.varyings[k];
+				known = v->instance && v->link != NULL && strcmp(v->link, pick->link) == 0;
+			}
+			if (!known) {
+				say(why, why_size, "%s chooses a descriptor by its input %s, which %s does not give the instance's "
+				    "number", function_name(f[s]), pick->link, function_name(desc->vertex));
+				return false;
+			}
+		}
+	}
+	if (picks == 0) {
+		return true;
+	}
+	static int off = -1;
+	if (off < 0) {
+		off = switched_off("b2l_bindless=0");
+	}
+	if (off) {
+		say(why, why_size, "%s chooses descriptors by the instance (b2l_bindless=0)", function_name(desc->vertex));
+		return false;
+	}
+	for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
+		if (desc->layout[i].step_function == 2 && desc->layout[i].step_rate > 1) {
+			say(why, why_size, "%s chooses descriptors by the instance, and has attributes that go on every %u of them",
+			    function_name(desc->vertex), desc->layout[i].step_rate);
+			return false;
+		}
+	}
+	return true;
+}
+
 static struct b2l_mtl_render_pipeline *
 render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipeline_desc *desc,
     struct b2l_mtl_pipeline_report *report, char *why, size_t why_size)
@@ -6257,6 +6358,9 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 	report->translate_ms = (uint32_t)((now_us() - t0) / 1000);
 	if (!translated) {
 		say(why, why_size, "%s", desc->vertex->failed ? desc->vertex->error : desc->fragment->error);
+		return NULL;
+	}
+	if (!picks_known(desc, why, why_size)) {
 		return NULL;
 	}
 	report->vs_instructions = desc->vertex->instructions;
@@ -7295,6 +7399,7 @@ struct encoder_state {
 	struct pipe_stencil_ref stencil_ref;
 	struct pipe_blend_color blend_color;
 	unsigned draws;
+	uint32_t instance;                              /* round 179: the draw's first, which bind_arguments() chooses by */
 };
 
 /* Metal's defaults for a new render encoder. */
@@ -7856,18 +7961,36 @@ argument_bytes(void *who, void *buffer, uint64_t offset, const uint8_t **bytes, 
  * What the stage reads through argument buffers put where its shader reads it,
  * for one draw: the application may write the buffer again before the next.
  */
+static const uint8_t *
+bound_bytes(struct b2l_mtl_device *dev, const struct bound *b, uint64_t *left)
+{
+	const uint8_t *bytes = b->bytes;
+	*left = b->length;
+	if (bytes == NULL && (b->buffer == NULL || !argument_bytes(dev, b->buffer, b->offset, &bytes, left))) {
+		return NULL;
+	}
+	return bytes;
+}
+
 static void
 bind_arguments(struct b2l_mtl_device *dev, struct encoder_state *st, unsigned s, const struct stage_bindings *b)
 {
+	/* (a member may get the number of a buffer the program bound and this shader does not read; the sets are not among those) */
 	for (unsigned i = 0; i < b->nargs; i++) {
 		const struct b2l_arg *a = &b->args[i];
-		const struct bound *root = &st->buffers[s][a->root];
-		const uint8_t *bytes = root->bytes;
-		uint64_t left = root->length;
-		if (bytes == NULL && (root->buffer == NULL || !argument_bytes(dev, root->buffer, root->offset, &bytes, &left))) {
-			bytes = NULL;
+		uint64_t left;
+		struct b2l_arg one;
+		const uint8_t *bytes;
+		if (a->pick.used) {                     /* round 179: one of an array, by the instance */
+			bytes = bound_bytes(dev, &st->buffers[s][a->pick.root], &left);
+			one = *a;
+			if (!b2l_arg_pick(a, &handles, bytes, left, st->instance, argument_bytes, dev, &one)) {
+				one.steps = 0;          /* none of it: nothing is bound there, as for an empty member */
+			}
+			a = &one;
 		}
-		const uint64_t address = b2l_arg_address(a, &handles, bytes, left, argument_bytes, dev);
+		bytes = bound_bytes(dev, &st->buffers[s][a->root], &left);
+		const uint64_t address = a->steps != 0 ? b2l_arg_address(a, &handles, bytes, left, argument_bytes, dev) : 0;
 		void *object = address != 0 ? b2l_handle_find(&handles, a->kind, address) : NULL;
 		if (object == NULL) {
 			/* (often right: an application leaves empty what its shader reads behind a switch) */
@@ -7875,7 +7998,7 @@ bind_arguments(struct b2l_mtl_device *dev, struct encoder_state *st, unsigned s,
 			if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 16) {
 				b2l_drm_note("mtl: stage %u reads a %s at byte %u of argument buffer %u (%u deep): %s", s,
 				    a->kind == B2L_HANDLE_BUFFER ? "buffer" : a->kind == B2L_HANDLE_TEXTURE ? "texture" : "sampler",
-				    a->path[a->steps - 1], a->root, a->steps, bytes == NULL ? "no such buffer is bound" :
+				    a->path[a->steps != 0 ? a->steps - 1 : 0], a->root, a->steps, bytes == NULL ? "no such buffer is bound" :
 				    address == 0 ? "empty" : "it names nothing that is alive");
 			}
 		}
@@ -8149,6 +8272,33 @@ exec_draw(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l
 	dev->draw_vbo_us += now_us() - v0;
 	st->draws++;
 	dev->pending = true;
+}
+
+/*
+ * Round 179: a draw as the program asked for it. When its shaders choose their descriptors by the instance (air_pick.c), each
+ * instance is a draw of its own, in their order and with its own number: to Metal that is the same picture.
+ */
+static void
+exec_draws(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l_mtl_draw *d, char *first,
+    size_t first_size)
+{
+	const struct b2l_mtl_render_pipeline *p = st->pipeline;
+	st->instance = d->base_instance;
+	if (p == NULL || d->instances <= 1 || !(p->bind[B2L_MTL_VERTEX].picks || p->bind[B2L_MTL_FRAGMENT].picks)) {
+		exec_draw(dev, st, d, first, first_size);
+		return;
+	}
+	static unsigned said;
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4) {
+		b2l_drm_note("mtl: %s: a draw of %u instances that choose their own buffers and textures: one after the other",
+		    function_name(p->vertex), d->instances);
+	}
+	struct b2l_mtl_draw one = *d;
+	one.instances = 1;
+	for (uint32_t i = 0; i < d->instances; i++) {
+		one.base_instance = st->instance = d->base_instance + i;
+		exec_draw(dev, st, &one, first, first_size);
+	}
 }
 
 /* After a command buffer: nothing of its stays bound in the context, so a
@@ -9627,7 +9777,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			break;
 		case OP_DRAW: {
 			const uint64_t d0 = now_us();
-			exec_draw(dev, st, &op->u.draw, first, sizeof(first));
+			exec_draws(dev, st, &op->u.draw, first, sizeof(first));
 			pass_timing_draw(&timing, st);
 			if (st->pipeline != NULL && (st->pipeline->bind[B2L_MTL_VERTEX].ssbo_written |
 			    st->pipeline->bind[B2L_MTL_FRAGMENT].ssbo_written) != 0) {

@@ -323,6 +323,15 @@ struct air_ctx {
    unsigned num_argbufs;
    struct air_argbuf *argbufs;
 
+   /* S10 port, round 179 (air_pick.c): the values that are the same for a whole instance, by which a descriptor may be chosen:
+    * the vertex function's [[instance_id]], and the fragment function's flat inputs of one 32-bit number */
+   nir_def *instance_id;
+   unsigned num_flat_inputs;
+   struct air_flat_input {
+      nir_def *def;
+      const char *link;
+   } *flat_inputs;
+
    /* outputs, in the order of the returned struct's fields */
    unsigned num_outputs;
    struct {
@@ -331,6 +340,7 @@ struct air_ctx {
       nir_variable *var;
       nir_variable *var2;     /* [[clip_distance]] 5 to 8: the second vec4 */
       bool absent;            /* [[function_constant(false)]]: nothing is written */
+      bool instance, other;   /* round 179: some return gives the [[instance_id]] here; some gives another value */
    } *outputs;
 
    unsigned scratch_size;
@@ -380,6 +390,11 @@ bool air_store_choice(struct air_ctx *c, const struct air_val *v, nir_def *value
 bool air_call_pointer(struct air_ctx *c, const struct air_inst *in, const struct air_val *v);
 bool air_call_sides(struct air_ctx *c, const struct air_inst *in, const char *name, unsigned operand, const struct air_val *v);
 struct air_val *air_argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align);
+
+/* a descriptor chosen by the instance (air_pick.c) */
+void air_pick_flat_input(struct air_ctx *c, nir_def *def, const char *link);
+bool air_pick(const struct air_ctx *c, nir_def *offset, uint64_t *base, struct air_argbuf_pick *pick);
+bool air_same_pick(const struct air_argbuf_pick *a, const struct air_argbuf_pick *b);
 
 /* registers for a value of type `t`, whatever way it comes: a tree of them for a struct */
 struct air_val *air_phi_regs(struct air_ctx *c, const struct air_type *t);

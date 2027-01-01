@@ -2473,3 +2473,37 @@ their names, places and types. A constant that leaves an attribute out does not 
 The list of protocols our classes declare had 96 places, and 48 are in use in every process. A protocol past the last would have been declared and not
 listed, and a method of it that is not made would have ended the process instead of answering zero. It grows now. The other list, of the methods
 said to be missing, says nothing more when it is full: before, it would have said everything each time.
+
+### Round 179: Maps' cities in 3D (Flyover)
+
+What of VectorKit's 340 functions was refused, and which of it a map on this phone asks for (read on a computer: every function through the
+whole Metal layer and Panfrost's compiler; VectorKit's own choices read in its code):
+
+| What is drawn | Functions | Before this round | Asked for here |
+| --- | --- | --- | --- |
+| the ordinary map, 3D buildings and landmarks, the globe with its stars and air, roads and routes over Flyover | all | translated | yes |
+| the photographed cities of Flyover, mesh after mesh | `Flyover::flyover_bindless_vertex`, `_fragment` | **refused** | **always** |
+| the cities made of splats ("Flyover V2") | `Flyover::splat_*`, `clear_tile`, `*_resolve_*`, and eight of the map with `useFV2BlendLayer` | refused: imageblocks, tile functions | never: only for a device of family Apple6 |
+| `DaVinci::resetLM` | the same | refused | never seen asked |
+
+VectorKit takes the bindless way for the meshes without asking the device anything, so there was no answer of ours that would have given it an
+older one: no 3D city could be drawn at all. The splats it does ask about (`supportsFamily:` Apple6, besides the map's own data), and we say no,
+which is true: that family means imageblocks and tile functions, and the Mali's tile memory can be reached by a fragment function for its own pixel
+only. So nothing of theirs is missing on this phone; the map takes the meshes instead.
+
+**How the meshes are drawn.** One set holds four arrays of 16,384: places, normals and texture places of the vertices as buffers, and the textures. A
+draw has an instance, the program keeps a struct for each (`meshConstants[iid].meshID`), and the functions take `argBuffer.textures[...]` by it. Here
+a set holds no GPU address (round 143), and Bifrost has no table that long. But the only thing unknown in that index is the instance, which the draw
+says: `air_pick.c` follows the shader's own arithmetic from the descriptor back to it, and refuses every other shape, as before; before the draw
+`b2l_arg_pick()` reads the same number in the program's memory and binds that one buffer or texture (`b2l_argbuf.h`). A draw of more instances is made
+one instance after the other (`exec_draws()`). The fragment function knows its instance from a flat input: the pipeline is refused unless the vertex
+function writes its `[[instance_id]]` there and nothing else. A number outside the array, or an empty place, is a texture that reads zeros, never
+another mesh's.
+
+`mtl M2: pipeline Flyover::flyover_bindless_vertex binds: ...; 6 through argument buffers (3 by the instance)` says one was made, and `mtl: NAME: a draw
+of 8 instances that choose their own buffers and textures: one after the other` (the first four of a process) that one was split. **To leave it
+out: `b2l_bindless=0` among the boot arguments**; the pipelines are refused then as before, with that in the reason.
+
+`tests/test_bindless.py` computes 20,000 made-up offsets both ways; `tests/air/bindless.ll` is such a shader of ours, run by the Mesa workflow. Apple's own
+pair was drawn on a computer with a driver that only writes down what is bound: each of nine draws had its mesh's three buffers and its texture. It has not
+been seen on the phone: whether the city's data arrives is another question.

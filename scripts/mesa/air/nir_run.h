@@ -109,6 +109,10 @@ run_intrinsic(struct nir_run *r, nir_intrinsic_instr *in, nir_const_value (*v)[N
       for (unsigned i = 0; i < n; i++)
          d[i].u64 = r->workgroup[i];
       return true;
+   case nir_intrinsic_load_instance_id:         /* a vertex function that writes buffers: the second of a draw from 1 */
+   case nir_intrinsic_load_base_instance:
+      d[0].u64 = 1;
+      return true;
    case nir_intrinsic_read_first_invocation:
       memcpy(d, SRC(0), sizeof(v[0]));
       return true;

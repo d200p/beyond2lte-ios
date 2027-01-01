@@ -14,6 +14,7 @@ files_libair = files(
   'air_metallib.c',
   'air_module.c',
   'air_module.h',
+  'air_pick.c',
   'air_print.c',
   'air_signature.c',
   'air_stitch.c',

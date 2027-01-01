@@ -67,3 +67,6 @@ made in a commit of its own so the difference from upstream stays readable:
   returns, nested or an array. `resolve_pointer_phi()`: edges that go back. `nir_run.h`,
   `air2nir --run`: a shader run with its memory. `air_signature.c`: what a
   [[stitchable]] function takes and returns, without translating it.
+- Round 179: `air_pick.c` (ours): one of an array of descriptors in a set, chosen by a number the program keeps for
+  each instance, written down in `air_resource.pick` for the runtime to follow; `air_varying.instance`, a vertex output
+  that is the [[instance_id]]; a texture's handle that is loaded as a number; arrays of up to 65,536 descriptors.

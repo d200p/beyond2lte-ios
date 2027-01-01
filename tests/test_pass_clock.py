@@ -176,7 +176,7 @@ assert execute.index("pass_timing_before(dev, &timing);", begin) < execute.index
 end = execute.index("case OP_PASS_END:")
 assert execute.index("exec_pass_end(dev, pass);", end) < execute.index("pass_timing_end(dev, &timing);", end) \
     < execute.index("pass = NULL;", end)
-assert execute.index("exec_draw(dev, st, &op->u.draw, first, sizeof(first));") < execute.index("pass_timing_draw(&timing, st);")
+assert execute.index("exec_draws(dev, st, &op->u.draw, first, sizeof(first));") < execute.index("pass_timing_draw(&timing, st);")
 # the summary of every 600 command buffers still tells encoding from waiting
 assert "execute_summary(dev, t_wait - t0 - timing.waited_us, now_us() - t_wait + timing.waited_us," in execute
 assert "pass_timing_done(&timing, t_wait - t0 - timing.waited_us);" in execute
