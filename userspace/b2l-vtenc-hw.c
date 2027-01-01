@@ -14,6 +14,9 @@
  *
  * Round 177: HEVC ('hvc1', with "hvcC") the same way, for films only: a photograph (HEIC) wants its picture as good as it was
  * asked and its key pictures only, which iOS's encoder does. For H.264 nothing is asked, said or given otherwise than before.
+ *
+ * Round 179: HEVC of ten bits, for films in HDR, when both the picture and the profile are. The colours (BT.2020, HLG) go into the header as
+ * any others; the description's own come from VideoToolbox, which adds those of the pictures to what it is given.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CMBlockBuffer.h>
@@ -217,12 +220,12 @@ format_of(void *session, int width, int height, const uint8_t *header, uint32_t 
 
 /* What of HEVC the block is not given: `why` says it, or is empty. */
 static void
-hevc_refused(b2l_hw_property ask, void *from, const char *profile, char *why, size_t room)
+hevc_refused(b2l_hw_property ask, void *from, const char *profile, bool ten, char *why, size_t room)
 {
 	CFTypeRef limits;
 
-	if (!b2l_hw_hevc_main(profile)) {
-		snprintf(why, room, "profile %s is asked for", profile);
+	if (!b2l_hw_hevc_main(profile, ten)) {
+		snprintf(why, room, "profile %s is asked for%s", profile, ten ? ", of pictures of ten bits" : "");
 	} else if (asked_number(ask, from, CFSTR("Quality")) > 0 && asked_number(ask, from, CFSTR("AverageBitRate")) <= 0 &&
 	    asked_number(ask, from, CFSTR("ConstantBitRate")) <= 0) {
 		limits = asked(ask, from, CFSTR("DataRateLimits"));
@@ -242,6 +245,7 @@ open_for(bool hevc, void *session, int width, int height, void *picture, b2l_hw_
 	IOSurfaceRef surface = picture != NULL ? CVPixelBufferGetIOSurface(picture) : NULL;
 	char name[64], entropy[32];
 	struct b2l_hw *hw;
+	bool ten = false;
 	CFTypeRef value;
 	int error = ENOENT;
 
@@ -275,9 +279,15 @@ open_for(bool hevc, void *session, int width, int height, void *picture, b2l_hw_
 	o.profile = hevc ? B2L_MFC_ENC_HEVC : b2l_hw_profile(name);
 	o.level = b2l_hw_level(name);
 	if (hevc) {
-		hevc_refused(ask, from, name, why, room);
+		const uint32_t kind = CVPixelBufferGetPixelFormatType(picture);
+
+		ten = kind == B2L_HW_X420 || kind == B2L_HW_XF20;
+		hevc_refused(ask, from, name, ten, why, room);
 		if (why[0] != 0) {
 			return NULL;
+		}
+		if (ten) {
+			o.profile = B2L_MFC_ENC_HEVC10;
 		}
 	} else if (strcmp(entropy, "CAVLC") == 0 && o.profile != 3) {
 		snprintf(why, room, "CAVLC is asked for in profile %s", name);
@@ -324,7 +334,7 @@ open_for(bool hevc, void *session, int width, int height, void *picture, b2l_hw_
 		return NULL;
 	}
 	snprintf(why, room, "%s, level %u, %u kbit/s (%s), %u a second, a key picture every %u or %u ms, colours %u %u %u",
-	    hevc ? "HEVC" : o.profile == 2 ? "high" : o.profile == 1 ? "main" : "baseline", o.header_bytes > 7 && !hevc ? o.header[7] : o.level, hw->set.rate / 1000,
+	    ten ? "HEVC of ten bits" : hevc ? "HEVC" : o.profile == 2 ? "high" : o.profile == 1 ? "main" : "baseline", o.header_bytes > 7 && !hevc ? o.header[7] : o.level, hw->set.rate / 1000,
 	    hw->set.constant ? "a limit" : "an average", hw->set.fps, hw->set.key_pictures, (uint32_t)(hw->set.key_seconds * 1000), o.primaries, o.transfer,
 	    o.matrix);
 	return hw;

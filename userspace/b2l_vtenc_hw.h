@@ -22,7 +22,8 @@ typedef int (*b2l_hw_property)(void *from, CFStringRef key, void *value);
  */
 struct b2l_hw *b2l_hw_open(void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
     __attribute__((visibility("hidden")));
-/* The same for HEVC (Main, eight bits): films. Whatever is a photograph, or asks for more, is iOS's encoder's. */
+/* The same for HEVC (Main, and since round 179 Main 10 of pictures of ten bits): films. Whatever is a photograph, or asks for more, is iOS's
+ * encoder's. */
 struct b2l_hw *b2l_hw_open_hevc(void *session, int width, int height, void *picture, b2l_hw_property ask, void *from, char *why, size_t room)
     __attribute__((visibility("hidden")));
 /*
@@ -161,8 +162,8 @@ b2l_hevc_lengths(const uint8_t *s, uint32_t bytes, uint8_t *to)
 
 /*
  * The header (one VPS, one SPS, one PPS) as a film's description has it ("hvcC", ISO/IEC 14496-15). The profile, the tier and the
- * level are twelve bytes of the SPS, less the ones put in so that nothing looks like a start code. Eight bits, 4:2:0: what
- * the block was asked for. Its bytes, 0: not a header.
+ * level are twelve bytes of the SPS, less the ones put in so that nothing looks like a start code. 4:2:0, of ten bits in Main 10 and
+ * of eight in Main: what the block was asked for. Its bytes, 0: not a header.
  */
 static inline uint32_t
 b2l_hvcc(const uint8_t *s, uint32_t bytes, uint8_t *to, uint32_t room)
@@ -198,9 +199,9 @@ b2l_hvcc(const uint8_t *s, uint32_t bytes, uint8_t *to, uint32_t room)
 	to[k++] = 0xf0;                 /* nothing said of slices, nor of decoding side by side */
 	to[k++] = 0;
 	to[k++] = 0xfc;
-	to[k++] = 0xfd;                 /* 4:2:0, 8 bits, 8 bits */
-	to[k++] = 0xf8;
-	to[k++] = 0xf8;
+	to[k++] = 0xfd;                 /* 4:2:0, and the bits over eight twice */
+	to[k++] = (ptl[1] & 31) == 2 ? 0xfa : 0xf8;
+	to[k++] = (ptl[1] & 31) == 2 ? 0xfa : 0xf8;
 	to[k++] = 0;                    /* pictures a second: not said */
 	to[k++] = 0;
 	to[k++] = (uint8_t)(1 << 3 | (ptl[0] & 1) << 2 | 3);    /* one layer, may they nest, lengths of four bytes */
@@ -217,12 +218,18 @@ b2l_hvcc(const uint8_t *s, uint32_t bytes, uint8_t *to, uint32_t room)
 	return k;
 }
 
-/* Is it Main of eight bits that is asked for ("HEVC_Main_AutoLevel", "HEVC_Main_4_1", or nothing)? Not Main10, a still's, 4:2:2. */
+/*
+ * Is it what these pictures are that is asked for: Main of eight bits ("HEVC_Main_AutoLevel", "HEVC_Main_4_1", or nothing), Main 10 of ten,
+ * by its name ("HEVC_Main10_AutoLevel")? Not a still's, 4:2:2, nor ten bits out of eight.
+ */
 static inline bool
-b2l_hw_hevc_main(const char *name)
+b2l_hw_hevc_main(const char *name, bool ten)
 {
-	return name[0] == 0 || strncmp(name, "HEVC_Main_", 10) == 0;
+	return ten ? strncmp(name, "HEVC_Main10_", 12) == 0 : name[0] == 0 || strncmp(name, "HEVC_Main_", 10) == 0;
 }
+
+#define B2L_HW_X420     0x78343230u     /* the pictures of ten bits the block takes: 64 to 940 */
+#define B2L_HW_XF20     0x78663230u     /* 0 to 1023 */
 
 /* ---- the client's settings as the block's ---- */
 

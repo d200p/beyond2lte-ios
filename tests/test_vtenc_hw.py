@@ -9,7 +9,8 @@ every reason for which the block is not used leaves nothing open and nothing beh
 the client asks; a rate changed on the way; and whatever goes wrong with a picture before the session has counted it hands it
 back, after that it is the session's error.
 
-Round 177: HEVC the same way ("hvcC", units with a header of two bytes, no photograph, no ten bits). And all that an H.264 session
+Round 177: HEVC the same way ("hvcC", units with a header of two bytes, no photograph); round 179: of ten bits, when the pictures and the
+profile both are. And all that an H.264 session
 gives the device and the client, CarPlay's among them, byte by byte as one number, against round 176's file.
 """
 from pathlib import Path
@@ -66,7 +67,7 @@ CFArrayRef CMSampleBufferGetSampleAttachmentsArray(CMSampleBufferRef, Boolean);
 #define kCMSampleAttachmentKey_DependsOnOthers CFSTR("DependsOnOthers")
 #define kCMSampleAttachmentKey_EarlierDisplayTimesAllowed CFSTR("EarlierDisplayTimesAllowed")
 """,
-    "CoreVideo/CVPixelBuffer.h": "#pragma once\n#include <CoreFoundation/CoreFoundation.h>\nCFTypeRef CVBufferCopyAttachment(void *, CFStringRef, void *);\n",
+    "CoreVideo/CVPixelBuffer.h": "#pragma once\n#include <CoreFoundation/CoreFoundation.h>\nCFTypeRef CVBufferCopyAttachment(void *, CFStringRef, void *);\nuint32_t CVPixelBufferGetPixelFormatType(void *);\n",
     "CoreVideo/CVPixelBufferIOSurface.h": "#pragma once\ntypedef struct test_surface *IOSurfaceRef;\nIOSurfaceRef CVPixelBufferGetIOSurface(void *);\n",
     "IOSurface/IOSurfaceRef.h": "#pragma once\nenum { kIOSurfaceLockReadOnly = 1 };\nuint32_t IOSurfaceGetID(IOSurfaceRef); int IOSurfaceLock(IOSurfaceRef, uint32_t, uint32_t *); int IOSurfaceUnlock(IOSurfaceRef, uint32_t, uint32_t *);\n",
     "dlfcn.h": "#pragma once\n#define RTLD_NOW 2\n#define RTLD_GLOBAL 8\nvoid *dlopen(const char *, int); void *dlsym(void *, const char *);\n",
@@ -135,8 +136,9 @@ void CFDictionarySetValue(CFMutableDictionaryRef d, const void *k, const void *v
 
 /* ---- pictures ---- */
 struct test_surface { uint32_t id; int locks; };
-struct picture { struct test_surface *surface; const struct object *primaries, *transfer, *matrix; };
+struct picture { struct test_surface *surface; const struct object *primaries, *transfer, *matrix; uint32_t kind; };
 static struct test_surface surface = { 77, 0 }; static struct picture pic = { .surface = &surface }; static int lock_fails;
+static int hevc; uint32_t CVPixelBufferGetPixelFormatType(void *p) { assert(hevc); return ((struct picture *)p)->kind; }        /* never asked for H.264 */
 IOSurfaceRef CVPixelBufferGetIOSurface(void *p) { return ((struct picture *)p)->surface; }
 CFTypeRef CVBufferCopyAttachment(void *p, CFStringRef key, void *mode) { const struct picture *q = p; assert(!mode);
  const struct object *o = key == test_string("CVImageBufferColorPrimaries") ? q->primaries : key == test_string("CVImageBufferTransferFunction") ? q->transfer : key == test_string("CVImageBufferYCbCrMatrix") ? q->matrix : (assert(!"a mark"), NULL);
@@ -147,7 +149,7 @@ int IOSurfaceUnlock(IOSurfaceRef s, uint32_t o, uint32_t *seed) { assert(o == 1 
 
 /* ---- the device ---- */
 static struct { int absent, taken, open_error, frame_error, no_key, garbage, opens, closes, live, frames, keys; struct b2l_mfc_enc_open o; struct b2l_mfc_enc_frame f; } dev;
-static int hevc; static uint32_t vps_at;
+static uint32_t vps_at;
 /* VPS, SPS and PPS of a real film's kind: 0 0 3 in the twelve bytes that are copied */
 static const uint8_t hevc_head[] = { 0, 0, 0, 1, 0x40, 1, 0x0c, 1, 0xff, 0xff, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x78, 0x95, 0x98, 9,
  0, 0, 0, 1, 0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x78, 0xa0, 3, 0xc0, 0x80, 0x10, 0xe5, 0, 0, 0, 1, 0x44, 1, 0xc1, 0x72, 0xb4, 0x62, 0x40 };
@@ -160,7 +162,7 @@ int test_ioctl(int fd, unsigned long cmd, void *arg) {
  assert(fd >= 100 && dev.live == 1);
  { const uint32_t which = (uint32_t)cmd; note(&which, 4); }
  if (cmd == (unsigned long)B2L_MFC_ENC_OPEN) { struct b2l_mfc_enc_open *o = arg; dev.o = *o; note(o, sizeof(*o)); if (dev.open_error) { errno = dev.open_error; return -1; }
-  if (hevc) { memcpy(o->header, hevc_head, sizeof(hevc_head)); o->header_bytes = dev.garbage == 1 ? 4 : sizeof(hevc_head); if (dev.garbage == 4) o->header[vps_at] = 0x50; o->stream_room = 4096; return 0; }
+  if (hevc) { memcpy(o->header, hevc_head, sizeof(hevc_head)); o->header_bytes = dev.garbage == 1 ? 4 : sizeof(hevc_head); if (o->profile == B2L_MFC_ENC_HEVC10) o->header[35] = 2; if (dev.garbage == 4) o->header[vps_at] = 0x50; o->stream_room = 4096; return 0; }
   memcpy(o->header, head, sizeof(head)); o->header_bytes = dev.garbage == 1 ? 4 : sizeof(head); o->stream_room = 4096; return 0; }
  assert(cmd == (unsigned long)B2L_MFC_ENC_FRAME); struct b2l_mfc_enc_frame *f = arg; dev.f = *f; { struct b2l_mfc_enc_frame p = *f; p.stream = 0; note(&p, sizeof(p)); } assert(f->surface == 77 && surface.locks == !lock_fails);
  if (dev.frame_error) { f->error_code = 9; errno = dev.frame_error; return -1; }
@@ -191,7 +193,9 @@ static int the_dequeue(void *s, CMTime *t) { assert(s == &the_session && queue =
 static int the_describe(void *s, uint32_t codec, int32_t w, int32_t h, CFDictionaryRef e, CMFormatDescriptionRef *out) {
  if (hevc) { static const uint8_t hvcc[] = { 1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x78, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 3, 0xa0, 0, 1, 0, 24 };
   const struct object *all = CFDictionaryGetValue(e, test_string("SampleDescriptionExtensionAtoms")), *called = CFDictionaryGetValue(e, test_string("FormatName")), *a = CFDictionaryGetValue(all, test_string("hvcC"));
-  assert(s == &the_session && codec == 0x68766331u && w == 1920 && h == 1080 && !strcmp(called->text, "HEVC") && a->kind == DATA && a->n == 28 + 24 + 5 + 24 + 5 + 7 && !memcmp(a->bytes, hvcc, 28));
+  assert(s == &the_session && codec == 0x68766331u && w == 1920 && h == 1080 && !strcmp(called->text, "HEVC") && a->kind == DATA && a->n == 28 + 24 + 5 + 24 + 5 + 7);
+  if (dev.o.profile == B2L_MFC_ENC_HEVC10) { uint8_t ten[28]; memcpy(ten, hvcc, 28); ten[1] = 2; ten[17] = ten[18] = 0xfa; assert(!memcmp(a->bytes, ten, 28)); last_format = new_object(FORMAT); *out = last_format; return 0; }
+  assert(!memcmp(a->bytes, hvcc, 28));
   assert(!memcmp(a->bytes + 28, hevc_head + 4, 24) && !memcmp(a->bytes + 52, (const uint8_t[]){ 0xa1, 0, 1, 0, 24 }, 5) && !memcmp(a->bytes + 57, hevc_head + 32, 24) && !memcmp(a->bytes + 81, (const uint8_t[]){ 0xa2, 0, 1, 0, 7 }, 5) && !memcmp(a->bytes + 86, hevc_head + 60, 7));
   last_format = new_object(FORMAT); *out = last_format; return 0; }
  assert(s == &the_session && codec == 0x61766331u && w == 1920 && h == 1080); if (describe_status) return describe_status;
@@ -235,7 +239,12 @@ static void the_hevc(void) {
  assert(!mark("NotSync") && mark("DependsOnOthers") == &no && shown(hw, 1020, NULL, false) == 0 && !dev.f.key && mark("NotSync") == &yes && ((const struct object *)last_sample->value[0])->bytes[14] == 2);
  dev.garbage = 2; assert(shown(hw, 1040, NULL, false) == B2L_HW_NOT && strstr(why, "no picture in what came")); dev.garbage = 0; b2l_hw_close(hw); fresh();
  tell("ProfileLevel", text("HEVC_Main_4_1")); hw = opened(); assert(hw && dev.o.level == 41); b2l_hw_close(hw); fresh(); hw = opened(); assert(hw && dev.o.profile == B2L_MFC_ENC_HEVC); b2l_hw_close(hw); fresh();
- /* what stays with iOS's encoder: ten bits, stills, a quality without a rate; a kernel that has it not; a header that is none */
+ /* ten bits (round 179), for HDR: the pictures and the profile, or neither */
+ for (int full = 0; full < 2; full++) { pic.kind = full ? 0x78663230 : 0x78343230; pic.primaries = pic.matrix = test_string("ITU_R_2020"); pic.transfer = test_string("ITU_R_2100_HLG"); tell("ProfileLevel", text("HEVC_Main10_AutoLevel")); tell("AverageBitRate", numb(0, 12000000));
+  hw = opened(); assert(hw && dev.o.profile == B2L_MFC_ENC_HEVC10 && dev.o.primaries == 9 && dev.o.transfer == 18 && dev.o.matrix == 9 && strstr(why, "HEVC of ten bits, level 0, 12000 kbit/s")); assert(shown(hw, 1000, NULL, false) == 0 && emitted == 1); b2l_hw_close(hw); fresh(); }
+ { static const char *const names[] = { "HEVC_Main_AutoLevel", "", "HEVC_Main42210_AutoLevel" }; for (int i = 0; i < 3; i++) { pic.kind = 0x78343230; tell("ProfileLevel", text(names[i])); not_for_it("of pictures of ten bits", 0); } }
+ pic.kind = 0x78343230; dev.open_error = 6; tell("ProfileLevel", text("HEVC_Main10_AutoLevel")); not_for_it("does not take them (6)", 1);
+ /* what stays with iOS's encoder: ten bits of eight, stills, a quality without a rate; a kernel that has it not; a header that is none */
  { static const char *const names[] = { "HEVC_Main10_AutoLevel", "HEVC_MainStill_AutoLevel", "HEVC_Main42210_AutoLevel", "HEVC_Main4228_AutoLevel", "HEVC_Monochrome_AutoLevel", "H264_High_AutoLevel" };
   for (int i = 0; i < 6; i++) { tell("ProfileLevel", text(names[i])); tell("AverageBitRate", numb(0, 8000000)); not_for_it(names[i], 0); } }
  tell("Quality", numb(0, 0.8)); not_for_it("a quality is asked for", 0); tell("AllowTemporalCompression", &no); not_for_it("every picture is to be a key one", 0);
@@ -318,6 +327,10 @@ MUTANTS = [
     ("the 3s left in the profile", HEADER, "if (zeros >= 2 && b == 3) {", "if (zeros > 9 && b == 3) {"),
     ("no VPS in the description", HEADER, "(0x80 | (32 + i))", "(0x80 | (33 + i))"),
     ("a still taken", HEADER, 'strncmp(name, "HEVC_Main_", 10) == 0', 'strncmp(name, "HEVC_Main", 9) == 0'),
+    ("ten bits asked for as eight", SOURCE, "o.profile = B2L_MFC_ENC_HEVC10;", ";"),
+    ("ten bits described as eight", HEADER, "to[k++] = (ptl[1] & 31) == 2 ? 0xfa : 0xf8;\n\tto[k++] = (ptl[1] & 31) == 2 ? 0xfa : 0xf8;", "to[k++] = 0xf8;\n\tto[k++] = 0xf8;"),
+    ("pictures of ten bits in a film of eight", HEADER, 'ten ? strncmp(name, "HEVC_Main10_", 12) == 0 : name[0]', 'ten ? name[0] == 0 || strncmp(name, "HEVC_Main", 9) == 0 : name[0]'),
+    ("ten bits of full range not known", SOURCE, "kind == B2L_HW_X420 || kind == B2L_HW_XF20", "kind == B2L_HW_X420"),
     ("HEVC described as H.264", SOURCE, "hevc ? 0x68766331u", "hevc ? 0x61766331u"),
     ("a quality nobody listens to", SOURCE, 'snprintf(why, room, "a quality is asked for and no rate");', "(void)room;"),
     ("H.264 asked for in another profile", SOURCE, "hevc ? B2L_MFC_ENC_HEVC : b2l_hw_profile(name)", "hevc ? B2L_MFC_ENC_HEVC : 2 + 0 * b2l_hw_profile(name)"),
