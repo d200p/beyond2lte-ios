@@ -2521,3 +2521,13 @@ Two messages the logs up to boot 196 show asked of our classes and not made, bot
   and goes on, WebGPU does not look at it. What a page holds in the GPU is counted against WebKit's GPU process, as before.
 
 `-bitCodeHash` is there since round 172.
+
+## Round 179: draws and dispatches whose numbers are in a buffer
+
+`drawPrimitives:indirectBuffer:…`, `drawIndexedPrimitives:…indirectBuffer:…` and `dispatchThreadgroupsWithIndirectBuffer:…` were not
+there: nothing was drawn, and no log has anybody asking. `cmdbuf_indirect` (version 18) says that how much the next command draws is in a
+buffer; `exec_indirect` reads it just before, once the GPU is done if a shader may have written it. Panfrost would read such numbers on the
+processor too on this GPU, and the layer goes through a draw's indices and instances by itself anyway.
+
+With it a fault beside it: the lowest and highest index of a draw were read from an index buffer that a kernel was still writing. A
+buffer a shader wrote is known now, and waited for only when it is the one. `tests/test_indirect.py`.
