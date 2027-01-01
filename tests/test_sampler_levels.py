@@ -60,7 +60,8 @@ static struct b2l_mtl_sampler *mesa_sampler(id x) { return x != NULL ? ((struct 
 static unsigned plain;
 static void set_sampler(id self, SEL s, uint32_t stage, id sampler, unsigned long index) { (void)self; (void)s; (void)stage; (void)sampler; (void)index; plain++; }
 static void say(const char *f, ...) { (void)f; }
-enum { B2L_MTL_VERTEX, B2L_MTL_FRAGMENT };
+enum { B2L_MTL_VERTEX, B2L_MTL_FRAGMENT, B2L_MTL_COMPUTE };
+#define KERN_NOT_SUPPORTED 46
 FUNCTIONS
 static struct sampler_state *sampler(float lo, float hi)
 {
@@ -98,14 +99,21 @@ int main(void)
     assert(nbound == 2 && bound[0].s == s->ms && bound[0].index == 5 && bound[1].index == 6 && bound[1].s->d.lod_min == 3 && bound[1].s->d.lod_max == 4);
     render_fragment_samplers_clamped(commands, "x", both, NULL, hi, (CFRange){ 5, 2 });
     assert(nbound == 2);
+    /* the same for a vertex function and a kernel */
+    render_vertex_sampler_clamped(commands, "x", t, 3, 4, 2);
+    compute_sampler_clamped(commands, "x", t, 3, 4, 2);
+    render_vertex_samplers_clamped(commands, "x", both, lo, hi, (CFRange){ 0, 1 });
+    compute_samplers_clamped(commands, "x", both, lo, hi, (CFRange){ 0, 1 });
+    assert(nbound == 6 && bound[2].stage == B2L_MTL_VERTEX && bound[3].stage == B2L_MTL_COMPUTE && bound[2].s == bound[1].s && bound[3].s == bound[1].s);
+    assert(bound[4].stage == B2L_MTL_VERTEX && bound[5].stage == B2L_MTL_COMPUTE && bound[4].s == s->ms && bound[5].s == s->ms);
     /* none can be made: the one it was made from, and not nothing */
     refuse = 1;
     render_fragment_sampler_clamped(commands, "x", t, 7, 8, 1);
-    assert(bound[2].s == t->ms);
+    assert(bound[6].s == t->ms);
     /* no sampler, no command buffer: as the message without levels */
     render_fragment_sampler_clamped(commands, "x", NULL, 7, 8, 1);
     render_fragment_sampler_clamped(NULL, "x", t, 7, 8, 1);
-    assert(plain == 2 && nbound == 3);
+    assert(plain == 2 && nbound == 7 && object_owner_with_identity(NULL, "x", 5) != 0);
     over();
     sampler_free(s);
     sampler_free(t);
@@ -116,7 +124,8 @@ int main(void)
 }
 """
 NAMES = ("sampler_free", "sampler_clamped", "set_sampler_clamped", "set_samplers_clamped", "render_fragment_sampler_clamped",
-         "render_fragment_samplers_clamped")
+         "render_fragment_samplers_clamped", "render_vertex_sampler_clamped", "render_vertex_samplers_clamped", "compute_sampler_clamped",
+         "compute_samplers_clamped", "object_owner_with_identity")
 good = "\n".join(fn(n) for n in NAMES)
 BROKEN = {"the levels not looked at": ("s->clamped[i].lod_min == lod_min && s->clamped[i].lod_max == lod_max", "true"),
           "a sampler lost": ("\t\tif (s->clamped[i].ms != NULL) {\n\t\t\tmtl->sampler_release(s->clamped[i].ms);\n\t\t}\n\t\ts->", "\t\ts->"),
