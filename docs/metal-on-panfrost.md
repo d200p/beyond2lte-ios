@@ -2508,6 +2508,35 @@ out: `b2l_bindless=0` among the boot arguments**; the pipelines are refused then
 pair was drawn on a computer with a driver that only writes down what is bound: each of nine draws had its mesh's three buffers and its texture. It has not
 been seen on the phone: whether the city's data arrives is another question.
 
+### Round 179: every library of iOS through the translator
+
+The 264 shader libraries of iOS 27.2.1 went through the translator and Panfrost's compiler on a PC. Of 12 440 functions 1 971 did not pass; 230
+of those do now, and no function that passed is refused. The Celosia wallpaper's 52 come on top: its library could not be opened. None of this
+has run on the phone yet.
+
+- **Tables of constants** (`b2l_const_table.h`): every read looked through all the tables of its module. `Vitra::fragment_s` has 31, and register
+  allocation did not end in 100 s; it compiles in 70 ms. A read looks in its own table (BASE and RANGE), at the steps its place is made of.
+- **Resources that are variables of the program** (`plan_global_binding()`): `!air.global_bindings`, the textures of Ajisai and Jurin.
+- **More than 32 values between two stages** (`air_varying_place()`, `share_varyings()`): tori has 40 to 54. They share slots, given again at the
+  pipeline, where both stages are known. A function with 32 or fewer keeps its slots. Log: `mtl M2: 40 outputs and ... share 12 slots`.
+- **An image at a level the shader chooses** (`air_level_units()`): an image unit is one level, so such an image takes 13 units more, its levels,
+  and a level the texture has not is an empty unit. Panfrost's own turns for differing image numbers crash its compiler, so `chosen_textures()`
+  takes those too.
+- **read() of a line of texels or of a multisampled texture** has no offset among its arguments. The level, or the sample, was taken for one and the
+  next word for the level: those reads were wrong, though they compiled.
+- **Several threadgroup buffers** (`threadgroup_places`): their lengths come with the dispatch, so the shader reads where each begins in a constant
+  buffer of the runtime's own, at a number the shader leaves free.
+- **A function of the module that returns a pointer** (`return_pointer()`), CoreRE's vertex functions; two buffers compared by their addresses; quads,
+  reductions, the bits of a word, RGB9E5 and RG11B10 (`air_intrinsics.c`).
+- **Four shaders ended the process** in the compiler. Three leave by a jump it has no code for (`nir_lower_returns`), one has vectors of ten numbers
+  and is refused.
+
+Still refused: tile shaders, ray tracing, mesh, tessellation, tables of visible functions, tensors, most of MPSNDArray, kernels with `stage_in`, rasterization
+rate maps, a sampled cube read by texel, `calculate_clamped_lod`, `simd_shuffle_and_fill`, `primitive_id`.
+
+The translations kept on disk are made again once (`AIR_DISK_VERSION` 3). `tests/air/*.ll`, `tests/test_varying_places.py`,
+`tests/test_threadgroup_places.py`, `tests/test_const_table.py`, `tests/test_native_metallib.py`.
+
 ### Round 179: a web page's samplers, and whose memory a texture is
 
 Two messages the logs up to boot 196 show asked of our classes and not made, both by WebKit's GPU process, never by Maps:
