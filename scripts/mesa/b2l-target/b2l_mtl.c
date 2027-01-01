@@ -255,6 +255,7 @@ struct b2l_mtl_device {
 	uint64_t serial;                                /* round 143: command buffers run so far, this one included */
 	bool gpu_wrote;                                 /* a buffer, in this command buffer */
 	bool gpu_wrote_since;                           /* in any, and not waited for yet (settle) */
+	uint64_t settled;                               /* round 179: how often it was waited for (gpu_wrote_these) */
 	/* visibility results (seen_set): what the command buffer in progress asked, the question that is open, and those free again */
 	struct seen_ask *asks;
 	unsigned num_asks, room_asks;
@@ -659,6 +660,7 @@ settle(struct b2l_mtl_device *dev)
 	}
 	dev->pending = false;
 	dev->gpu_wrote_since = false;
+	dev->settled++;
 }
 
 /* ---- formats ---- */
@@ -904,6 +906,7 @@ struct b2l_mtl_buffer {
 	 * yet (buffer_wrote): on dev->wrote while wrote_to is not 0. */
 	uint64_t wrote_from, wrote_to;
 	struct b2l_mtl_buffer *wrote_next;
+	uint64_t gpu_wrote;             /* round 179: dev->settled + 1 when a shader wrote it: not waited for while that is so */
 	void (*over)(void *context);    /* round 144: buffer_on_release */
 	void *over_context;
 };
@@ -6836,6 +6839,7 @@ enum op_kind {
 	OP_SET_STENCIL_REF,
 	OP_SET_BLEND_COLOR,
 	OP_SET_VISIBILITY,              /* round 178 */
+	OP_INDIRECT,                    /* round 179: how much the OP_DRAW or OP_DISPATCH after it draws */
 	OP_DRAW,
 	/* compute */
 	OP_COMPUTE_BEGIN,
@@ -6905,6 +6909,10 @@ struct op {
 			uint32_t mode;
 		} visibility;
 		struct b2l_mtl_draw draw;
+		struct {
+			struct b2l_mtl_buffer *buffer;
+			uint64_t offset;
+		} indirect;
 		struct b2l_mtl_compute_pipeline *compute;
 		struct {
 			uint32_t index, length;
@@ -6979,6 +6987,9 @@ op_unref(struct op *op)
 		break;
 	case OP_SET_VISIBILITY:
 		obj_unref(op->u.visibility.buffer);
+		break;
+	case OP_INDIRECT:
+		obj_unref(op->u.indirect.buffer);
 		break;
 	case OP_SET_COMPUTE_PIPELINE:
 		obj_unref(op->u.compute);
@@ -7326,6 +7337,16 @@ cmdbuf_draw(struct b2l_mtl_cmdbuf *cb, const struct b2l_mtl_draw *draw)
 }
 
 static void
+cmdbuf_indirect(struct b2l_mtl_cmdbuf *cb, struct b2l_mtl_buffer *buffer, uint64_t offset)
+{
+	struct op *op = cmdbuf_push(cb, OP_INDIRECT);
+	if (op != NULL) {
+		op->u.indirect.buffer = obj_ref(buffer);
+		op->u.indirect.offset = offset;
+	}
+}
+
+static void
 cmdbuf_compute_begin(struct b2l_mtl_cmdbuf *cb)
 {
 	cmdbuf_push(cb, OP_COMPUTE_BEGIN);
@@ -7653,6 +7674,17 @@ gpu_wrote_buffer(struct b2l_mtl_device *dev)
 	for (unsigned s = 0; s < B2L_MTL_STAGES; s++) {
 		for (unsigned i = 0; i < B2L_MTL_MAX_BUFFERS; i++) {
 			dev->bound.cbuf[s][i].set = false;
+		}
+	}
+}
+
+/* Round 179: and which, for what cannot wait at every draw for any of them (an index buffer, which exec_draw reads). */
+static void
+gpu_wrote_these(struct b2l_mtl_device *dev, const struct bound *buffers, uint32_t which)
+{
+	u_foreach_bit(i, which) {
+		if (buffers[i].buffer != NULL) {
+			buffers[i].buffer->gpu_wrote = dev->settled + 1;
 		}
 	}
 }
@@ -8085,13 +8117,16 @@ wide_stage(struct b2l_mtl_device *dev, struct wide_code *w, const struct stage_b
 /* The lowest and highest index a draw reads, from the buffer's mapping (the
  * CPU wrote it), so that Panfrost needs no index cache of its own. */
 static bool
-index_bounds(const struct b2l_mtl_draw *d, unsigned size, bool restart, unsigned *min, unsigned *max)
+index_bounds(struct b2l_mtl_device *dev, const struct b2l_mtl_draw *d, unsigned size, bool restart, unsigned *min, unsigned *max)
 {
 	const struct b2l_mtl_buffer *b = d->index_buffer;
-	if (d->index_offset % size != 0 || d->index_offset + (uint64_t)d->count * size > b->length) {
+	if (d->index_offset % size != 0 || d->index_offset > b->length || d->count > (b->length - d->index_offset) / size) {
 		return false;
 	}
-	const uint8_t *p = buffer_cpu(b) + d->index_offset;
+	if (b->gpu_wrote == dev->settled + 1) {
+		settle(dev);            /* round 179: a kernel made the indices, and may not be done */
+	}
+	const uint8_t *p = (dev->gpu_wrote && b->map != NULL ? b->map : buffer_cpu(b)) + d->index_offset;
 	uint32_t lo = UINT32_MAX, hi = 0, restart_index = size == 2 ? 0xffffu : UINT32_MAX;
 	for (uint32_t i = 0; i < d->count; i++) {
 		uint32_t v = size == 2 ? ((const uint16_t *)p)[i] : ((const uint32_t *)p)[i];
@@ -8147,7 +8182,7 @@ exec_draw(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2l
 		unsigned size = d->index_type == 1 ? 4 : 2;
 		bool strip = mode == MESA_PRIM_LINE_STRIP || mode == MESA_PRIM_TRIANGLE_STRIP;
 		unsigned lo = 0, hi = 0;
-		if (!index_bounds(d, size, strip, &lo, &hi)) {
+		if (!index_bounds(dev, d, size, strip, &lo, &hi)) {
 			if (first != NULL && first[0] == 0) {
 				say(first, first_size, "drawIndexedPrimitives: indices outside the index buffer");
 			}
@@ -8295,6 +8330,42 @@ exec_draws(struct b2l_mtl_device *dev, struct encoder_state *st, const struct b2
 	for (uint32_t i = 0; i < d->instances; i++) {
 		one.base_instance = st->instance = d->base_instance + i;
 		exec_draw(dev, st, &one, first, first_size);
+	}
+}
+
+/*
+ * Round 179: how much the draw or the dispatch after it draws, from the buffer where the program or one of its kernels put it. The
+ * GPU could read it there by itself; the indices a draw reads and its instances are gone through here first, as in every other
+ * draw, so the kernel is waited for. Nothing is drawn when the numbers are not in the buffer.
+ */
+static void
+exec_indirect(struct b2l_mtl_device *dev, const struct op *op, struct op *next, char *first, size_t first_size)
+{
+	const bool dispatch = next->kind == OP_DISPATCH;
+	struct b2l_mtl_draw *d = &next->u.draw;
+	const unsigned words = dispatch ? 3 : d->index_buffer != NULL ? 5 : 4;
+	uint32_t n[5] = { 0 };
+	const uint8_t *bytes;
+	uint64_t left;
+	if (argument_bytes(dev, op->u.indirect.buffer, op->u.indirect.offset, &bytes, &left) && left >= words * sizeof(n[0])) {
+		memcpy(n, bytes, words * sizeof(n[0]));
+	} else if (first[0] == 0) {
+		say(first, first_size, "indirectBuffer: %u numbers at byte %llu, outside the buffer", words,
+		    (unsigned long long)op->u.indirect.offset);
+	}
+	if (dispatch) {
+		memcpy(next->u.dispatch.groups, n, sizeof(next->u.dispatch.groups));
+		return;
+	}
+	d->count = n[0];
+	d->instances = n[1];
+	if (d->index_buffer != NULL) {
+		d->index_offset += (uint64_t)n[2] * (d->index_type == 1 ? 4 : 2);
+		d->base_vertex = (int32_t)n[3];
+		d->base_instance = n[4];
+	} else {
+		d->start = n[2];
+		d->base_instance = n[3];
 	}
 }
 
@@ -9704,8 +9775,9 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	dev->serial++;
 	/* Boot 99: shared (NoCopy) buffers the GPU reads, in step with their memory. */
 	util_dynarray_foreach(&cb->ops, struct op, sop) {
-		if (sop->kind == OP_SET_BUFFER || sop->kind == OP_DRAW) {
-			struct b2l_mtl_buffer *b = sop->kind == OP_DRAW ? sop->u.draw.index_buffer : sop->u.bind.buffer;
+		if (sop->kind == OP_SET_BUFFER || sop->kind == OP_DRAW || sop->kind == OP_INDIRECT) {
+			struct b2l_mtl_buffer *b = sop->kind == OP_DRAW ? sop->u.draw.index_buffer :
+			    sop->kind == OP_INDIRECT ? sop->u.indirect.buffer : sop->u.bind.buffer;
 			if (b != NULL && b->in_step != dev->serial) {   /* once, however often it is bound */
 				b->in_step = dev->serial;
 				buffer_refresh(b);
@@ -9772,6 +9844,11 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 				seen_set(dev, op->u.visibility.buffer, op->u.visibility.mode, op->u.visibility.offset, passes);
 			}
 			break;
+		case OP_INDIRECT:
+			if (op + 1 < (struct op *)util_dynarray_end(&cb->ops) && (op[1].kind == OP_DRAW || op[1].kind == OP_DISPATCH)) {
+				exec_indirect(dev, op, op + 1, first, sizeof(first));
+			}
+			break;
 		case OP_DRAW: {
 			const uint64_t d0 = now_us();
 			exec_draws(dev, st, &op->u.draw, first, sizeof(first));
@@ -9779,6 +9856,9 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			if (st->pipeline != NULL && (st->pipeline->bind[B2L_MTL_VERTEX].ssbo_written |
 			    st->pipeline->bind[B2L_MTL_FRAGMENT].ssbo_written) != 0) {
 				gpu_wrote_buffer(dev);
+				for (unsigned s = B2L_MTL_VERTEX; s <= B2L_MTL_FRAGMENT; s++) {
+					gpu_wrote_these(dev, st->buffers[s], st->pipeline->bind[s].ssbo_written);
+				}
 			}
 			dev->draw_us += now_us() - d0;
 			slow_draw(st, now_us() - d0);
@@ -9794,6 +9874,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			exec_dispatch(dev, st, op, first, sizeof(first));
 			if (st->compute != NULL && st->compute->bind.ssbo_written != 0) {
 				gpu_wrote_buffer(dev);
+				gpu_wrote_these(dev, st->buffers[B2L_MTL_COMPUTE], st->compute->bind.ssbo_written);
 			}
 			break;
 		case OP_COPY_BUFFER:
@@ -10015,6 +10096,7 @@ static const struct b2l_mtl_api api = {
 	.function_linked = function_linked,
 	.function_signature = function_signature,
 	.cmdbuf_set_visibility = cmdbuf_set_visibility,
+	.cmdbuf_indirect = cmdbuf_indirect,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -10022,5 +10104,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 17 add to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 18 add to the end */
 }

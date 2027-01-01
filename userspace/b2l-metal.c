@@ -6817,6 +6817,43 @@ render_draw_indexed_base(id self, SEL _cmd, unsigned long type, unsigned long co
 	draw(self, _cmd, type, 0, count, instances, base_instance, buffer, index_type, offset, base_vertex);
 }
 
+/*
+ * Round 179: the same two with how much they draw in a buffer, that a kernel may have written (games that have the GPU throw away
+ * what is not seen). The methods were not made and nothing was drawn.
+ */
+static bool
+indirect_from(struct b2l_mtl_cmdbuf *mc, SEL _cmd, id buffer, unsigned long offset)
+{
+	struct b2l_mtl_buffer *from = mesa_buffer(buffer);
+	if (from == NULL) {
+		foreign(mc, _cmd, buffer);
+		return false;
+	}
+	mtl->cmdbuf_indirect(mc, from, offset);
+	return true;
+}
+
+static void
+render_draw_indirect(id self, SEL _cmd, unsigned long type, id from, unsigned long from_offset)
+{
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	if (mc != NULL && indirect_from(mc, _cmd, from, from_offset)) {
+		draw(self, _cmd, type, 0, 0, 0, 0, nil, 0, 0, 0);
+	}
+}
+
+static void
+render_draw_indexed_indirect(id self, SEL _cmd, unsigned long type, unsigned long index_type, id buffer, unsigned long offset,
+    id from, unsigned long from_offset)
+{
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	if (mc != NULL && mesa_buffer(buffer) == NULL) {
+		foreign(mc, _cmd, buffer);      /* (before the numbers are said to be for the next draw) */
+	} else if (mc != NULL && indirect_from(mc, _cmd, from, from_offset)) {
+		draw(self, _cmd, type, 0, 0, 0, 0, buffer, index_type, offset, 0);
+	}
+}
+
 static void
 blit_copy_buffer(id self, SEL _cmd, id from, unsigned long from_offset, id to, unsigned long to_offset,
     unsigned long size)
@@ -7046,6 +7083,18 @@ compute_dispatch_groups(id self, SEL _cmd, mtl_size groups, mtl_size threads)
 	struct b2l_mtl_cmdbuf *mc = recording(self);
 	if (mc != NULL) {
 		const uint32_t g[3] = { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth };
+		const uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
+		mtl->cmdbuf_dispatch(mc, g, t);
+	}
+}
+
+/* Round 179: how many threadgroups is in a buffer (render_draw_indirect) */
+static void
+compute_dispatch_indirect(id self, SEL _cmd, id from, unsigned long from_offset, mtl_size threads)
+{
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	if (mc != NULL && indirect_from(mc, _cmd, from, from_offset)) {
+		const uint32_t g[3] = { 0, 0, 0 };
 		const uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
 		mtl->cmdbuf_dispatch(mc, g, t);
 	}
@@ -7823,6 +7872,9 @@ register_object_classes(Class device)
 		class_addMethod(c, S("drawPrimitives:vertexStart:vertexCount:instanceCount:"), (IMP)render_draw4, "v@:QQQQ");
 		class_addMethod(c, S("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
 		    (IMP)render_draw5, "v@:QQQQQ");
+		class_addMethod(c, S("drawPrimitives:indirectBuffer:indirectBufferOffset:"), (IMP)render_draw_indirect, "v@:Q@Q");
+		class_addMethod(c, S("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"),
+		    (IMP)render_draw_indexed_indirect, "v@:QQ@Q@Q");
 		class_addMethod(c, S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
 		    (IMP)render_draw_indexed, "v@:QQQ@Q");
 		class_addMethod(c,
@@ -7885,6 +7937,8 @@ register_object_classes(Class device)
 		class_addMethod(c, S("setSamplerStates:lodMinClamps:lodMaxClamps:withRange:"), (IMP)compute_samplers_clamped,
 		    "v@:r^@r^fr^f{_NSRange=QQ}");
 		class_addMethod(c, S("setThreadgroupMemoryLength:atIndex:"), (IMP)compute_threadgroup_memory, "v@:QQ");
+		class_addMethod(c, S("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
+		    (IMP)compute_dispatch_indirect, "v@:@Q" SIZE);
 		class_addMethod(c, S("dispatchThreadgroups:threadsPerThreadgroup:"), (IMP)compute_dispatch_groups,
 		    "v@:" SIZE SIZE);
 		class_addMethod(c, S("dispatchThreads:threadsPerThreadgroup:"), (IMP)compute_dispatch_threads,

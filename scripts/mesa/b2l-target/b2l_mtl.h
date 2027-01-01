@@ -23,8 +23,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 17     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
-                                    * 15: function_constant, function_linked; 16: function_signature; 17: cmdbuf_set_visibility */
+#define B2L_MTL_API_VERSION 18     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
+                                    * 15: function_constant, function_linked; 16: function_signature; 17: cmdbuf_set_visibility;
+                                    * 18: cmdbuf_indirect */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -483,6 +484,11 @@ struct b2l_mtl_api {
 	 * any sample is seen, 2 how many, 0 nothing. `buffer` is the pass's visibilityResultBuffer; its 8 bytes at `offset` have the
 	 * number once the command buffer is done. */
 	void (*cmdbuf_set_visibility)(struct b2l_mtl_cmdbuf *cmdbuf, struct b2l_mtl_buffer *buffer, uint32_t mode, uint64_t offset);
+
+	/* Version 18 (round 179, the draws and dispatches with an indirectBuffer). How much the cmdbuf_draw or cmdbuf_dispatch that
+	 * comes next draws is in `buffer` at `offset`, as the GPU leaves it there: Metal's MTLDrawPrimitivesIndirectArguments,
+	 * MTLDrawIndexedPrimitivesIndirectArguments or MTLDispatchThreadgroupsIndirectArguments. That one is given with zeros. */
+	void (*cmdbuf_indirect)(struct b2l_mtl_cmdbuf *cmdbuf, struct b2l_mtl_buffer *buffer, uint64_t offset);
 };
 
 /* The table, or NULL if this library does not have that version. */
