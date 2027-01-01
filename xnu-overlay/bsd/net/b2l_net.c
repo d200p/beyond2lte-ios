@@ -50,7 +50,8 @@
 #include "../../iokit/Kernel/arm/b2l_sleep.h"
 
 extern bool b2l_sleeping(void);                 /* iokit/Kernel/arm/B2LSleep.h */
-extern void b2l_sleep_end(const char *why);
+extern void b2l_sleep_end_by_frame(uint32_t from);
+void b2l_net_link_state(int *up, unsigned *links);
 
 extern void B2LNetRegistryStart(const char *name, const uint8_t *address, int wireless);
 extern void B2LNetRegistryVirtual(const char *name, const char *prefix, const char *role, const uint8_t *address, unsigned mtu);
@@ -275,7 +276,7 @@ b2l_net_input(const uint8_t *frame, unsigned length)
 	b2l_net_tally(&b2l_net_in, frame, length, 0);
 	b2l_net_kind(&b2l_net_kinds_in, frame, length);
 	if (b2l_sleeping() && b2l_sleep_frame_counts(frame, length)) {  /* round 177 */
-		b2l_sleep_end("the network has something for a program");
+		b2l_sleep_end_by_frame(b2l_sleep_frame_from(frame, length));
 	}
 	/* As Ethernet drivers do before ifnet_input: note the header, then step over it. */
 	header = mbuf_data(packet);
@@ -406,6 +407,14 @@ b2l_net_link_event(ifnet_t ifp, uint32_t code)
 	about->if_unit = ifnet_unit(ifp);
 	strlcpy(about->if_name, ifnet_name(ifp), IFNAMSIZ);
 	ifnet_event(ifp, header);
+}
+
+/* Round 179: is there a link, and which one since the start: for the phone's sleep, which says whether it was kept. */
+void
+b2l_net_link_state(int *up, unsigned *links)
+{
+	*up = b2l_net_up;
+	*links = b2l_net_links;
 }
 
 void

@@ -3513,6 +3513,13 @@ b2l_wifi_chip_asleep(void)
 {
     return __atomic_load_n(&wifi_ws.down, __ATOMIC_ACQUIRE) != 0;
 }
+/* Round 179: it did not come back from a sleep; there is no Wi-Fi until the phone starts again. */
+_Bool b2l_wifi_chip_lost(void);
+_Bool
+b2l_wifi_chip_lost(void)
+{
+    return wifi_ws.answer == B2L_WS_LOST;
+}
 static struct wifi_region wifi_alive = { 0x15850000, 0, 0x4000 };       /* its pin, WLAN_HOST_WAKE: gpa0-7 */
 static uint8_t wifi_filtered, wifi_filter_made, wifi_filter_ip[4], wifi_link_low;            /* the filter is on; the link's own deeper rest: 1 ready, 2 not to be had */
 static unsigned wifi_found[3];                          /* where the link was in the first of those sleeps: awake, L1, L1.2 */

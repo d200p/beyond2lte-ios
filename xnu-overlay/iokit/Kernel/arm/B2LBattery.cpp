@@ -967,7 +967,9 @@ B2LBattery::seeCharger(const uint8_t c[3])
 
 extern "C" void b2l_sleep_look(unsigned percent, unsigned milliwatts);  /* B2LSleep.h, round 177 */
 extern "C" void b2l_sleep_end(const char *why);
+extern "C" void b2l_sleep_glance(void);
 extern "C" int b2l_battery_cable(void);
+extern "C" int b2l_battery_fed(void);
 extern "C" int
 b2l_battery_cable(void)
 {
@@ -976,6 +978,15 @@ b2l_battery_cable(void)
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return at == 0 || ns / 1000 - at > B2L_CABLE_FRESH_US ? -1 : gB2LSocketHasVolts;
+}
+
+/* Round 179: and a wireless pad. iOS has to hear of both, and looks after the charge: no sleep on either. */
+int
+b2l_battery_fed(void)
+{
+	const int cable = b2l_battery_cable();
+
+	return cable == 0 && gB2LOnPad ? 1 : cable;
 }
 
 /* The registers of b2l_clock_gates.h, each page mapped the first time it is met and kept. */
@@ -1577,8 +1588,10 @@ B2LBattery::poll(OSObject *owner, IOTimerEventSource *sender)
 			b2l_sleep_end("a cable");
 		}
 	}
+	b2l_sleep_glance();
 	if (heard && b2l_chg_seen(c) != s->chargerSeen) {
 		whole = true;
+		b2l_sleep_end("the charger says something new");        /* (a pad: round 179) */
 		if (s->chargerLines++ < 60) {
 			b2l_diag_record("B2L BATTERY: the charger's state changed (0x%x, now 0x%x): iOS is told now, not %u s later\n",
 			    s->chargerSeen, b2l_chg_seen(c), (unsigned)((B2L_BAT_POLL_MS * 1000ull - since) / 1000000));

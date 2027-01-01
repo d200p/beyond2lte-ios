@@ -35,4 +35,7 @@ void b2l_try_forget(const char *path);
 bool b2l_try_done(const char *path);
 /* Round 171: has any kernel, this one or the last that was tried here? Then this one still has its own b2l_try_begin() before it. */
 bool b2l_try_known(const char *path);
+/* Round 179: a note of any text, by the same way: on the disk itself when it says true; and read again, all of it or false. */
+bool b2l_try_keep(const char *path, char *text, unsigned bytes);
+bool b2l_try_kept(const char *path, char *text, unsigned bytes);
 #endif

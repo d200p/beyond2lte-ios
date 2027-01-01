@@ -18,22 +18,25 @@
 
 #define B2L_SLEEP_DARK_S        60u             /* the display off for so long first */
 #define B2L_SLEEP_AFTER_START_S 300u
-#define B2L_SLEEP_APART_S       60u             /* between two sleeps, and twice that after each short one, up to: */
-#define B2L_SLEEP_APART_MOST_S  900u
-#define B2L_SLEEP_SHORT_S       600u            /* less than this was a short one */
+#define B2L_SLEEP_STIR_S        15u             /* nor so soon after a key, a cable or the like */
+#define B2L_SLEEP_APART_S       30u             /* between two sleeps, as an iPhone; twice that after each that something cut short, up to: */
+#define B2L_SLEEP_APART_MOST_S  480u
+#define B2L_SLEEP_SHORT_S       120u            /* cut short: by something else than its own end, and sooner than this */
 #define B2L_SLEEP_MOST_S        3600u           /* never longer at a time */
-#define B2L_SLEEP_BLIND_S       900u            /* nor than this when iOS did not say when it wants to be woken */
+#define B2L_SLEEP_BLIND_S       300u            /* nor than this when iOS did not say when it wants to be woken: an alarm could be late by as much */
 #define B2L_SLEEP_EARLY_S       2u              /* awake so long before that */
 #define B2L_SLEEP_LEAST_S       10u             /* for less it does not begin */
 #define B2L_SLEEP_LOW_PERCENT   5u              /* below, iOS itself has to watch the battery */
 #define B2L_SLEEP_ASKED_FOR_S   600u            /* a console's `sleep' waits so long for the dark and no cable */
 
 struct b2l_sleep_state {
-	bool on;                /* b2l_sleep=1 or 2 */
+	bool on;                /* chosen on the console, or b2l_sleep=1 or 2 */
 	bool asked;             /* on the console, just once */
 	bool lit, car, linked, sound, camera, low;
+	bool made;              /* a program made a device for somebody's controls: a car's touch screen, its knob, its buttons */
 	int cable;              /* 1, 0, or -1: not known */
 	uint32_t up_s, dark_s;
+	uint32_t stirred_s;     /* since anything that would have ended a sleep; UINT32_MAX: there was none */
 	uint32_t since_s, apart_s;      /* since the last one ended; how long that has to be. since_s UINT32_MAX: there was none */
 };
 
@@ -47,8 +50,12 @@ b2l_sleep_not(const struct b2l_sleep_state *s)
 	if (s->lit) {
 		return "the display is on";
 	}
-	if (s->car) {
-		return "a car's screen is drawn";
+	/* A key just before the programs were stopped, a call just after: who would have answered stands still now. */
+	if (s->stirred_s < B2L_SLEEP_STIR_S) {
+		return "something came in just now: a key, a cable, the network";
+	}
+	if (s->car || s->made) {
+		return s->car ? "a car's screen is drawn" : "a car's controls are here";
 	}
 	if (s->cable != 0) {
 		return s->cable > 0 ? "a cable is in" : "whether a cable is in is not known";
@@ -80,11 +87,14 @@ b2l_sleep_not(const struct b2l_sleep_state *s)
 	return 0;
 }
 
-/* How long the next one has to wait, after one of `lasted' seconds. */
+/*
+ * How long the next one has to wait, after one of `lasted' seconds. `whole': it went to its own end. Most do after some four minutes:
+ * locationd asks for that (boots 185 and 187), and to wait longer after those would leave the phone awake for most of a night.
+ */
 static inline uint32_t
-b2l_sleep_apart(uint32_t before, uint32_t lasted)
+b2l_sleep_apart(uint32_t before, uint32_t lasted, bool whole)
 {
-	if (lasted >= B2L_SLEEP_SHORT_S || before < B2L_SLEEP_APART_S) {
+	if (whole || lasted >= B2L_SLEEP_SHORT_S || before < B2L_SLEEP_APART_S) {
 		return B2L_SLEEP_APART_S;
 	}
 	return before * 2 > B2L_SLEEP_APART_MOST_S ? B2L_SLEEP_APART_MOST_S : before * 2;
@@ -190,6 +200,16 @@ b2l_sleep_frame_counts(const uint8_t *f, uint32_t length)
 	return (f[at + 13] & 7u) != 0 || at + (uint32_t)(f[at + 12] >> 4) * 4u < end;
 }
 
+/* Of such a frame, for the log: its protocol above the other side's port (0: none to be read). Nobody's address. */
+static inline uint32_t
+b2l_sleep_frame_from(const uint8_t *f, uint32_t length)
+{
+	const bool four = f[12] == 0x08u;
+	const uint32_t at = four ? 14 + (f[14] & 15u) * 4u : 14 + 40, proto = four ? f[14 + 9] : f[14 + 6];
+
+	return proto << 16 | (at + 2 <= length ? (uint32_t)f[at] << 8 | f[at + 1] : 0);
+}
+
 /* What Bluetooth's chip says that a program has to hear now: somebody wants a link, or there is one. An event as it comes, from its type on. */
 static inline bool
 b2l_sleep_bt_counts(const uint8_t *e, uint32_t length)
@@ -205,5 +225,55 @@ static inline bool
 b2l_sleep_bt_stale(const uint8_t *e, uint32_t length)
 {
 	return length > 3 && e[0] == 4 && e[1] == 0x3e && (e[3] == 0x02 || e[3] == 0x0b || e[3] == 0x0d || e[3] == 0x0f);
+}
+
+/* The sum of a day, for the log: how much of the dark was slept, and how much of it iOS would have let be slept. */
+#define B2L_SLEEP_DAY_S         86400u
+
+struct b2l_sleep_day {
+	uint32_t since_s, last_s;       /* it began; the last look */
+	uint32_t dark_s, let_s;         /* the display off and nothing feeding the phone; of that, iOS had nothing against a sleep */
+	uint32_t asleep_s, times, whole, network;       /* whole: to their own end */
+	uint32_t awake_n, asleep_n;     /* the gauge's readings in the dark, and their sums in mW */
+	uint64_t awake_mw, asleep_mw;
+};
+
+/* A look at it, every 20 s. */
+static inline void
+b2l_sleep_day_look(struct b2l_sleep_day *d, uint32_t now, bool dark, bool asleep, bool let, unsigned milliwatts)
+{
+	const uint32_t past = d->last_s != 0 && now > d->last_s ? now - d->last_s : 0;
+
+	d->last_s = now;
+	if (!dark) {
+		return;
+	}
+	d->dark_s += past;
+	if (asleep) {
+		d->let_s += past;
+		d->asleep_mw += milliwatts;
+		d->asleep_n++;
+	} else {
+		d->let_s += let ? past : 0;
+		d->awake_mw += milliwatts;
+		d->awake_n++;
+	}
+}
+
+/* One is over. */
+static inline void
+b2l_sleep_day_slept(struct b2l_sleep_day *d, uint32_t lasted, bool whole, bool network)
+{
+	d->asleep_s += lasted;
+	d->times++;
+	d->whole += whole;
+	d->network += network;
+}
+
+/* A new one, if this one is full. */
+static inline bool
+b2l_sleep_day_over(const struct b2l_sleep_day *d, uint32_t now)
+{
+	return now - d->since_s >= B2L_SLEEP_DAY_S;
 }
 #endif

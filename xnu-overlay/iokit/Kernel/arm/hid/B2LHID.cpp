@@ -583,9 +583,7 @@ b2l_hid_key(int key, int down)
 	if (key == 3 && action == 0) {
 		key = 5;
 	}
-	if (down) {
-		b2l_sleep_end("a key, or two taps");    /* B2LSleep.h, round 177 */
-	}
+	b2l_sleep_end("a key, or two taps");            /* B2LSleep.h, round 177; let go too: it may have gone down just before the sleep */
 	if (gB2LButtons && key >= 0 && key < (int)(sizeof(keys) / sizeof(keys[0]))) {
 		gB2LButtons->key(keys[key].page, keys[key].usage, down != 0);
 	}

@@ -26,11 +26,10 @@ mark_make(char text[B2L_MFC_MARK_BYTES], char state)
 }
 
 /* true when it is on the disk itself */
-static bool
-mark_write(const char *path, char state)
+bool
+b2l_try_keep(const char *path, char *text, unsigned bytes)
 {
 	const vfs_context_t ctx = vfs_context_kernel();
-	char text[B2L_MFC_MARK_BYTES];
 	vnode_t vp = NULLVP;
 	int resid = 0;
 	bool written = false;
@@ -38,34 +37,50 @@ mark_write(const char *path, char state)
 	if (vnode_open(path, FREAD | FWRITE | O_CREAT, 0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
 		return false;
 	}
-	mark_make(text, state);
-	if (vnode_isreg(vp) && vn_rdwr(UIO_WRITE, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(ctx),
+	if (vnode_isreg(vp) && vn_rdwr(UIO_WRITE, vp, text, (int)bytes, 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(ctx),
 	    &resid, vfs_context_proc(ctx)) == 0 && resid == 0) {
 		written = VNOP_IOCTL(vp, F_FULLFSYNC, NULL, 0, ctx) == 0;
 	}
 	return vnode_close(vp, FREAD | FWRITE, ctx) == 0 && written;
 }
 
+/* so many bytes of it, or false */
+bool
+b2l_try_kept(const char *path, char *text, unsigned bytes)
+{
+	const vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	int resid = 0;
+
+	if (vnode_open(path, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
+		return false;
+	}
+	const bool all = vnode_isreg(vp) && vn_rdwr(UIO_READ, vp, text, (int)bytes, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
+	    vfs_context_proc(ctx)) == 0 && resid == 0;
+	(void)vnode_close(vp, FREAD, ctx);
+	return all;
+}
+
+static bool
+mark_write(const char *path, char state)
+{
+	char text[B2L_MFC_MARK_BYTES];
+
+	mark_make(text, state);
+	return b2l_try_keep(path, text, sizeof(text));
+}
+
 /* the letter this very kernel left there, or '\0'; `any': whichever kernel did */
 static char
 mark_read(const char *path, bool any)
 {
-	const vfs_context_t ctx = vfs_context_kernel();
 	char text[B2L_MFC_MARK_BYTES], mine[B2L_MFC_MARK_BYTES];
-	vnode_t vp = NULLVP;
-	int resid = 0;
-	char left = '\0';
 
-	if (vnode_open(path, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
-		return left;
+	if (!b2l_try_kept(path, text, sizeof(text))) {
+		return '\0';
 	}
-	if (vnode_isreg(vp) && vn_rdwr(UIO_READ, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
-	    vfs_context_proc(ctx)) == 0 && resid == 0) {
-		mark_make(mine, text[0]);
-		left = any ? b2l_mfc_mark_letter(text, sizeof(text)) : memcmp(text, mine, sizeof(text)) == 0 ? text[0] : '\0';
-	}
-	(void)vnode_close(vp, FREAD, ctx);
-	return left;
+	mark_make(mine, text[0]);
+	return any ? b2l_mfc_mark_letter(text, sizeof(text)) : memcmp(text, mine, sizeof(text)) == 0 ? text[0] : '\0';
 }
 
 /* A mark that cannot be kept is a try that would not be known of: no. */

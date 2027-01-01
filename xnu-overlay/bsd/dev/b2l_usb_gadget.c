@@ -476,6 +476,7 @@ static struct { bool active; uint32_t rsc; uint32_t len; } pep[NPEPS];
 extern void b2l_hid_touch_shown(int second, int down, int x, int y);    /* hid/B2LHID.cpp */
 extern void b2l_hid_key(int key, int down);
 extern void b2l_sleep_ask(uint32_t seconds, bool chip);        /* B2LSleep.h */
+extern void b2l_sleep_switch(int what, char *out, size_t room);        /* the same */
 extern int b2l_fb_display_is_off(void);         /* B2LFramebuffer.cpp */
 extern void b2l_fb_answer_finger(int down);
 extern void b2l_fb_shown_size(uint32_t *width, uint32_t *height);
@@ -1671,12 +1672,37 @@ remote_line(const char *verb, char *arg)
 	return true;
 }
 
-/* Round 177: the phone's sleep, once (iokit/Kernel/arm/B2LSleep.h). Not with this cable in: it waits until it is out and the display dark. */
+/*
+ * The phone's sleep (iokit/Kernel/arm/B2LSleep.h). `sleep on', `sleep chip', `sleep off': from now on and for every start, kept on the disk
+ * (round 179); `sleep' alone says how it is and how it went. `sleep 60': once (round 177). Not with this cable in: it waits until it is out
+ * and the display dark.
+ */
 static void
 console_sleep(char *arg)
 {
+	static const char *const words[] = { "off", "on", "chip" };
 	uint32_t seconds = 0;
+	int what = -1;
 
+	for (int i = 0; i < 3; i++) {
+		what = strcmp(arg, words[i]) == 0 ? i : what;
+	}
+	if (what >= 0 || *arg == 0) {
+		char answer[480], *at = answer, *end;
+
+		answer[0] = 0;
+		b2l_sleep_switch(what, answer, sizeof(answer));
+		while (at != NULL) {
+			end = strchr(at, '\n');
+			if (end != NULL) {
+				*end++ = 0;
+			}
+			say("sleep: %s\n", at);
+			at = end;
+		}
+		return;
+	}
+	const bool number = *arg >= '0' && *arg <= '9';
 	while (*arg >= '0' && *arg <= '9' && seconds < 100000) {
 		seconds = seconds * 10 + (uint32_t)(*arg++ - '0');
 	}
@@ -1684,8 +1710,8 @@ console_sleep(char *arg)
 		arg++;
 	}
 	const bool chip = strcmp(arg, "chip") == 0;
-	if ((*arg != 0 && !chip) || (seconds != 0 && seconds < 20)) {
-		say("sleep: sleep [SECONDS (20 or more)] [chip]\n");
+	if (!number || (*arg != 0 && !chip) || (seconds != 0 && seconds < 20)) {
+		say("sleep: sleep [on | chip | off], or once: sleep SECONDS (20 or more; 0: as iOS wants) [chip]\n");
 		return;
 	}
 	b2l_sleep_ask(seconds, chip);
@@ -1710,7 +1736,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], sleep [S [chip]], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], sleep [on|chip|off|S [chip]], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,

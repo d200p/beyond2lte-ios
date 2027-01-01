@@ -162,6 +162,9 @@ void b2l_hid_key(int key, int down);
 void b2l_hid_key(int key, int down) { assert(key_n < 64); keys[key_n].at = now_ns; keys[key_n].key = key; keys[key_n++].down = down; }
 void b2l_sleep_ask(uint32_t seconds, bool chip);
 void b2l_sleep_ask(uint32_t seconds, bool chip) { slept = seconds * 2 + chip; }
+static int switched = -2;
+void b2l_sleep_switch(int what, char *out, size_t room);
+void b2l_sleep_switch(int what, char *out, size_t room) { switched = what; snprintf(out, room, "the switch %d\nits second line\nits last line", what); }
 int b2l_fb_display_is_off(void);
 int b2l_fb_display_is_off(void) { return dark; }
 void b2l_fb_answer_finger(int down);
@@ -1020,8 +1023,13 @@ int main(void)
 	assert(taken_n > quiet && n_in == taken_n);
 
 	/* round 177: the sleep that the console asks for, and what it does not take */
-	type("sleep 600 chip\r\n"); assert(slept == 1201); type("sleep 60\r\n"); assert(slept == 120); type("sleep\r\n"); assert(slept == 0);
-	type("sleep 5\r\n"); type("sleep 60 all\r\n"); assert(slept == 0);
+	type("sleep 600 chip\r\n"); assert(slept == 1201); type("sleep 60\r\n"); assert(slept == 120); type("sleep 0\r\n"); assert(slept == 0 && switched == -2);
+	type("sleep 5\r\n"); type("sleep 60 all\r\n"); type("sleep onn\r\n"); type("sleep chips\r\n"); type("sleep on 60\r\n"); assert(slept == 0 && switched == -2);
+	/* round 179: and its switch, with its answer a line at a time */
+	type("sleep on\r\n"); assert(switched == 1); type("sleep chip\r\n"); assert(switched == 2); type("sleep off\r\n"); assert(switched == 0);
+	type("sleep\r\n"); assert(switched == -1 && slept == 0);
+	take_all();
+	assert(strstr(taken, "sleep: the switch -1") && strstr(taken, "sleep: its second line") && strstr(taken, "sleep: its last line"));
 	/* the console */
 	type("help\r\n");
 	type("upt");
@@ -1222,7 +1230,8 @@ def main():
     either = '(act->kind == B2L_REMOTE_SCREEN || act->kind == B2L_REMOTE_TOUCH) && b2l_code_asked_for()'
     taken = 'memset(remote.code, 0, sizeof(remote.code));\n\t\t\tif (!taken) {'
     for old, new in ((either, 'act->kind == B2L_REMOTE_TOUCH && b2l_code_asked_for()'), (either, 'act->kind == B2L_REMOTE_SCREEN && b2l_code_asked_for()'),
-                     ('b2l_code_asked_for() ? "the phone is locked" : ', ''), (taken, 'if (!taken) {')):
+                     ('b2l_code_asked_for() ? "the phone is locked" : ', ''), (taken, 'if (!taken) {'),
+                     ('{ "off", "on", "chip" }', '{ "on", "off", "chip" }'), ("const bool number = *arg >= '0' && *arg <= '9';", 'const bool number = true;')):
         assert driver.count(old) == 1, old
         assert run(driver.replace(old, new), quiet=True).returncode != 0, 'not noticed: ' + new
 

@@ -105,6 +105,14 @@ enum {
 static SInt32 gB2LHIDResDevices;        /* alive now */
 static SInt32 gB2LHIDResMade;           /* since boot: the first ones are described in the log */
 
+/* Round 179, for the phone's sleep (B2LSleep.h): a car is there as long as its touch screen and buttons are, whatever its picture does. */
+extern "C" int b2l_hid_made_alive(void);
+int
+b2l_hid_made_alive(void)
+{
+	return gB2LHIDResDevices;
+}
+
 /* The keys IOHIDFamily refuses in a device's properties. */
 static const char *const kB2LHIDResRefused[] = {
 	"IOUserClientClass", "IOClass", "IOProviderClass", "IOKitDebug", "IOServiceDEXTEntitlements", "Privileged",
