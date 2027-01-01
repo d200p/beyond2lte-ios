@@ -182,7 +182,9 @@ The system starts from APFS (25 December 2026, boot 163). Its log had four thing
 - **Pages asked for in advance.** `F_RDADVISE` and `F_SPECULATIVE_READ` come to the file system as ioctls; refused, RunningBoard
   could not read an app's pages before it starts, as it had done on HFS+. They start a read now.
 - **Room.** The levels at which iOS is told that the room runs out (`HFSIOC_GET_LOW_DISK` and its kin, for Camera and `deleted`) are
-  kept, and crossing one is announced after the commit.
+  kept, and crossing one is announced after the commit. Since round 179 they are those iOS 27 takes for a volume that cannot say
+  them (500 MB, 700 MB, 1 GB, and 2 GB or a hundredth of the volume), and a fifth is answered (`_IOR('J', 134)`): 200 MB under the
+  last, below which `VQ_IDLE_PURGE_NOTIFY` has `deleted` clear the caches once the phone is at rest.
 
 What a file system is asked and does not know is counted (`B2L MISS: fsctl`). Snapshots: there are none, and the list of them is empty (`fs_snapshot_list`, `patches/0118`, round 179).
 

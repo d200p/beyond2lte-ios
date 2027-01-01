@@ -731,6 +731,7 @@ vfs_event_signal(const void *fsid, uint32_t event, intptr_t data)
 #define VQ_VERYLOWDISK 0x200
 #define VQ_NEARLOWDISK 0x2000
 #define VQ_DESIRED_DISK 0x4000
+#define VQ_IDLE_PURGE_NOTIFY 0x20000
 
 /* [FROM, TO) of VP: zeroes, or (U) what it brings */
 static int

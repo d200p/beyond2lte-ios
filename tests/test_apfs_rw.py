@@ -35,6 +35,7 @@ BROKEN = (
     ('packed', 'sums', 'st.alloced - st.sparse + blocks * 4096', 'st.alloced - st.sparse'),
     ('users', 'mapped', 'VATTR_RETURN(vap, va_clone_refcnt, users);', 'VATTR_RETURN(vap, va_clone_refcnt, 1);'),
     ('none', 'mapped', 'ap->a_data)->filled = 0;\n\t\treturn 0;\n\tcase RW_APFSIOC_PURGEABLE_TAGGED', 'ap->a_data)->filled += 0;\n\t\treturn 0;\n\tcase RW_APFSIOC_PURGEABLE_TAGGED'),
+    ('rest', 'ahead', 'now = VQ_IDLE_PURGE_NOTIFY;', 'now = 0;'),
     ('batch', 'sums', 's->next = APFS_COOKIE_FIRST;\n\t\twhile (error == 0 && more) {', 'while (error == 0 && more) {\n\t\t\ts->next = APFS_COOKIE_FIRST;'),
 )
 

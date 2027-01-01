@@ -725,6 +725,11 @@ case_ahead(void)
 	}
 	const uint32_t left = (uint32_t)apfs_w_space(&rm->rm_w);
 
+	/* the level iOS clears at: between the two, and on the phone's own volume what CacheDelete reckons by itself */
+	CHECK(ioctl_it(root, RW_APFSIOC_GET_IDLE_DISK, &level) == 0 && level > blocks[2] && level < blocks[3]);
+	rm->rm_room[2] = 262144, rm->rm_room[3] = 524288;
+	CHECK(ioctl_it(root, RW_APFSIOC_GET_IDLE_DISK, &level) == 0 && level * 4096ull == 1937768448ull);
+
 	/* down a step at a time, each said once; up again, only when there is enough */
 	rm->rm_room[0] = 1, rm->rm_room[1] = 2, rm->rm_room[2] = 3, rm->rm_room[3] = 4;
 	room_count = 0;
@@ -732,8 +737,14 @@ case_ahead(void)
 	CHECK(room_count == 0);
 	level = left + 20;
 	CHECK(ioctl_it(root, RW_HFSIOC_SET_DESIRED_DISK, &level) == 0);
+	rm->rm_room[2] = left - 30;             /* (the middle is under what is left) */
 	rw_say_room(rm);
 	CHECK(room_count == 0);
+	rm->rm_room[2] = left - 10;
+	rw_say_room(rm);
+	rw_say_room(rm);
+	CHECK(room_count == 1 && room_events[0] == VQ_IDLE_PURGE_NOTIFY);
+	room_count = 0;
 	level = left + 10;
 	CHECK(ioctl_it(root, RW_APFSIOC_SET_NEAR_LOW_DISK, &level) == 0);
 	rw_say_room(rm);

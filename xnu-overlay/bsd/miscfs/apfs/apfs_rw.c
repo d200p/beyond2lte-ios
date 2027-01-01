@@ -904,6 +904,18 @@ rw_push_all(struct apfs_rwmount *rm, bool every)
 }
 
 /*
+ * Round 179: the level between soon little and enough below which iOS clears its caches while nobody uses the phone: 200 MB
+ * under enough, as CacheDelete takes it where a volume cannot say; the middle of the two on a small volume.
+ */
+static uint32_t
+rw_room_idle(const struct apfs_rwmount *rm)
+{
+	const uint32_t soon = rm->rm_room[2], enough = rm->rm_room[3], middle = soon + (enough - soon) / 2;
+
+	return enough > middle + 51200 ? enough - 51200 : middle;
+}
+
+/*
  * Round 153: programs told when there is little room on the volume (iOS clears its caches then), as Apple's file systems do:
  * once for every step down, and that it is over only when there is enough again.
  */
@@ -916,9 +928,12 @@ rw_say_room(struct apfs_rwmount *rm)
 
 	for (int i = 0; i < 3; i++) {
 		if (left < rm->rm_room[i]) {
-			now = i == 0 ? step[0] : step[i] | (rm->rm_room_said & ~(uint32_t)VQ_VERYLOWDISK);
+			now = i == 0 ? step[0] : step[i] | (rm->rm_room_said & ~(uint32_t)(VQ_VERYLOWDISK | VQ_IDLE_PURGE_NOTIFY));
 			break;
 		}
+	}
+	if (now == 0 && left < rw_room_idle(rm)) {      /* (the headers: "above nearlowdisk and below desired") */
+		now = VQ_IDLE_PURGE_NOTIFY;
 	}
 	if (now != rm->rm_room_said) {
 		rm->rm_room_said = now;
@@ -3387,6 +3402,7 @@ _Static_assert(sizeof(struct rw_purgeable_above) == 16 && sizeof(struct rw_purge
 #define RW_HFSIOC_GET_DESIRED_DISK      _IOR('h', 29, uint32_t)
 #define RW_APFSIOC_SET_NEAR_LOW_DISK    _IOW('J', 17, uint32_t)
 #define RW_APFSIOC_GET_NEAR_LOW_DISK    _IOR('J', 18, uint32_t)
+#define RW_APFSIOC_GET_IDLE_DISK        _IOR('J', 134, uint32_t)        /* CacheDelete's: below what it clears at rest (round 179) */
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
@@ -3721,6 +3737,9 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		return 0;
 	case RW_HFSIOC_GET_DESIRED_DISK:
 		*value = rm->rm_room[3];
+		return 0;
+	case RW_APFSIOC_GET_IDLE_DISK:
+		*value = rw_room_idle(rm);
 		return 0;
 	case RW_HFSIOC_SET_VERY_LOW_DISK:
 		return rw_set_room(rm, 0, *value, ap->a_context);
@@ -4480,11 +4499,14 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	sp->f_bused = sp->f_blocks - sp->f_bfree;
 	sp->f_files = sp->f_blocks;
 	sp->f_ffree = sp->f_bfree;
-	/* (a data volume's levels as HFS sets them: 150 MB, 500 MB, 1 GB and 1.2 GB, or 1, 2, 10 and 12 % of a smaller one) */
-	rm->rm_room[0] = (uint32_t)MIN(sp->f_blocks / 100, 38400);
-	rm->rm_room[1] = (uint32_t)MIN(sp->f_blocks / 50, 128000);
+	/*
+	 * The levels iOS 27 takes for a volume that cannot say them (round 179; HFS's until then): 500 MB, 700 MB, 1 GB and
+	 * 2 GB, or a hundredth of the volume where that is more; or 1, 2, 10 and 12 % of a small one.
+	 */
+	rm->rm_room[0] = (uint32_t)MIN(sp->f_blocks / 100, 128000);
+	rm->rm_room[1] = (uint32_t)MIN(sp->f_blocks / 50, 179200);
 	rm->rm_room[2] = (uint32_t)MIN(sp->f_blocks / 10, 262144);
-	rm->rm_room[3] = (uint32_t)MIN(sp->f_blocks * 12 / 100, 313344);
+	rm->rm_room[3] = (uint32_t)MIN(sp->f_blocks * 12 / 100, MAX(sp->f_blocks / 100, 524288));
 	/* S10 port: the device's name alone, which iOS's programs take apart (disk1, its volume 2) */
 	strlcpy(sp->f_mntfromname, path, MAXPATHLEN);
 
