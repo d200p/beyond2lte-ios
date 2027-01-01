@@ -21,6 +21,7 @@ struct componentname; struct vnode_attr;    /* mac_policy.h only names them, ins
 #include <os/atomic_private.h>
 #include <os/refcnt.h>
 #include <kern/kalloc.h>
+#include <libkern/crypto/sha2.h>
 #include <kern/mach_filter.h>
 #include <arm64/b2l_arm64e_compat.h>
 #include <arm64/b2l_diag.h>
