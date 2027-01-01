@@ -2580,8 +2580,18 @@ case_sums(void)
 	ds = (struct rw_dir_stats){ .version = 1, .flags = RW_DS_NUMBERS };
 	CHECK(ioctl_it(vp, RW_APFSIOC_COUNT_DIR, &ds) == ENOTDIR && ds.flags == RW_DS_NUMBERS);
 	vnode_put(vp);
-	ds.flags |= RW_DS_BY_KEY;
-	CHECK(ioctl_it(app, RW_APFSIOC_COUNT_DIR, &ds) == ENOTSUP);
+	/* by a number, of any directory: which count is its, and whose a count is; no sums with it, and it says so */
+	ds = (struct rw_dir_stats){ .version = 1, .flags = RW_DS_NUMBERS | RW_DS_BY_ORIGIN, .origin = NODE(app)->n_id };
+	CHECK(ioctl_it(root, RW_APFSIOC_COUNT_DIR, &ds) == 0 && ds.key == NODE(app)->n_id);
+	CHECK(ds.flags == (RW_DS_BY_ORIGIN | RW_DS_COUNTED) && ds.names == 0 && ds.bytes == 0);
+	ds = (struct rw_dir_stats){ .version = 1, .flags = RW_DS_NUMBERS | RW_DS_BY_KEY, .key = NODE(app)->n_id };
+	CHECK(ioctl_it(root, RW_APFSIOC_COUNT_DIR, &ds) == 0 && ds.origin == NODE(app)->n_id);
+	ds = (struct rw_dir_stats){ .version = 1, .flags = RW_DS_NUMBERS | RW_DS_BY_KEY, .key = 1ull << 40 };
+	CHECK(ioctl_it(root, RW_APFSIOC_COUNT_DIR, &ds) == ENOENT);
+	CHECK(lookup(app, "packed", 0, &vp) == 0);
+	ds = (struct rw_dir_stats){ .version = 1, .flags = RW_DS_NUMBERS | RW_DS_BY_ORIGIN, .origin = NODE(vp)->n_id };
+	CHECK(ioctl_it(root, RW_APFSIOC_COUNT_DIR, &ds) == ENOTDIR);
+	vnode_put(vp);
 	ds.flags = 0;
 	CHECK(ioctl_it(app, RW_APFSIOC_COUNT_DIR, &ds) == 0 && ds.flags == RW_DS_COUNTED && ds.names == 0 && ds.key == NODE(app)->n_id);
 	ds.flags = RW_DS_NUMBERS;

@@ -3604,7 +3604,22 @@ rw_dir_stats(vnode_t vp, struct rw_dir_stats *ds)
 		return 0;               /* (to begin to count: there is nothing to begin) */
 	}
 	if (ds->flags & (RW_DS_BY_ORIGIN | RW_DS_BY_KEY)) {
-		return ENOTSUP;         /* by a tag put on files, which nobody here keeps */
+		/* Round 179: of any directory of the volume: whose count is this, and which is its. Here the two are one number. Nobody
+		 * who asks so takes the sums, so they are not counted, and the answer does not say that they are there. */
+		const uint64_t id = (ds->flags & RW_DS_BY_KEY) ? ds->key : ds->origin;
+		struct apfs_fs_inode st;
+
+		rw_lock_shared(node->n_mount);
+		error = apfs_fs_stat(&node->n_mount->rm_v, id, &st);
+		rw_unlock_shared(node->n_mount);
+		if (error != 0 || IFTOVT(st.mode) != VDIR) {
+			return error != 0 ? error : ENOTDIR;
+		}
+		ds->flags = (ds->flags & ~RW_DS_NUMBERS) | RW_DS_COUNTED;
+		ds->counts = RW_DS_KINDS;
+		ds->origin = ds->key = id;
+		ds->above = ds->names = ds->bytes = ds->cloned = ds->purgeable = 0;
+		return 0;
 	}
 	if (node->n_type != VDIR) {
 		return ENOTDIR;
