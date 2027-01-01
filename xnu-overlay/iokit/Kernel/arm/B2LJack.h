@@ -137,7 +137,8 @@ static const struct b2l_mic_reg b2l_jack_watched[] = {
     { 0x02a9, 0x3f3f, 0x252b, 0 }, { 0x02a8, 0x3f3f, 0x333c, 0 }, { 0x02a7, 0x3f3f, 0x3f3f, 0 }, { 0x02a6, 0x3f3f, 0x3f3f, 0 },
     { 0x0299, 0x0007, 0x0001, 0 }, { 0x041a, 0x0007, 0x0001, 0 },       /* the headphones' ground is beside the microphone's */
     { 0x1840, 0x0080, 0x0080, 0 },              /* its line: not for having started, */
-    { 0x1846, 0xffff, 0xffcf, 0 },              /* only for the clamp, either way */
+    { 0x1846, 0x0030, 0x0000, 0 },              /* only for the clamp, either way: all the others are shut before this table (a bit that the
+                                                 * chip has not reads 0: asked for here, it kept the jack dead from round 171 to 178) */
     { 0x02d3, 0x0003, 0x0003, 2 },              /* and both jack pins looked at */
 };
 /* Registers one after the other in one word on the wires, as the chip takes them. */

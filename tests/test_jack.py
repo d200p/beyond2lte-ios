@@ -225,4 +225,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-Wno-missing-field-initializers", "-fsanitize=address,undefined", "-I", str(ARM), str(src), "-o", str(exe)], check=True)
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300)
     assert run.returncode == 0 and run.stdout.strip().endswith("PASS"), run.stdout + run.stderr[-3000:]
+    # round 179: the table of rounds 171 to 178 asked the chip for mask bits it has not: no jack in any start of the phone (boots 185 to 197)
+    header = (ARM / "B2LJack.h").read_text(encoding="utf-8")
+    good = "{ 0x1846, 0x0030, 0x0000, 0 }"
+    assert header.count(good) == 1
+    (Path(tmp) / "B2LJack.h").write_text(header.replace(good, "{ 0x1846, 0xffff, 0xffcf, 0 }"), encoding="utf-8")
+    subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I", tmp, "-I", str(ARM), str(src), "-o", str(exe)], check=True)
+    assert subprocess.run([str(exe)], capture_output=True, text=True, timeout=300).returncode != 0, "the old table went unnoticed"
 print("test_jack: ok,", run.stdout.split("\n")[0])

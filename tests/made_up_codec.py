@@ -123,7 +123,7 @@ static uint16_t codec_get(uint32_t r) {
  if (wrong.codec_gone || !awake || now_us - reset_off_us < 2000) return 0xffff;
  assert(r < 0x2000);
  if (r == 0) return 0x6371;
- if (now_us - reset_off_us > 8000 && !said_started) { said_started = true; codec[0x1800] |= talks ? 0x180 : 0x80; if (talks) { codec[0x180b] |= 3; codec[0x1814] |= 1; } }
+ if (now_us - reset_off_us > 8000 && !said_started) { said_started = true; codec[0x1800] |= talks ? 0x280 : 0x80; if (talks) { codec[0x180b] |= 3; codec[0x1814] |= 1; } }
  if (r == 0x1880) return said_started ? 0x80 : 0;
  if (r == 0x1886) { assert(jack_allowed); return clamp_open() && now_us - reset_off_us >= raw_late ? 0x10 : 0; }
  if (r == 0x1805) { if ((codec[0x2a3] & 1) && bias2() && fll_locked() && now_us - det_on_us > 25000) codec[r] |= 0x100; return codec[r]; }
@@ -150,6 +150,8 @@ static void codec_put(uint32_t r, uint16_t v) {
  if (r == 0x172) v &= 0x7fff;
  if (r == 0x321 || r == 0x329) v &= 0x1ff;
  if (r == 0x708 && wrong.stuck_reg) return;
+ if (r == 0x1840) v &= 0x1280;                                                  /* of these two words of masks the chip has so many bits (read on the phone); */
+ if (r == 0x1846) v &= 0x0f3f;                                                  /* the others read 0 whatever is written */
  if (r == 0x171 && (v & 1) && !(codec[r] & 1)) fll_on_us = now_us;
  codec[r] = v;
  if (kept(r)) jack_moved();
