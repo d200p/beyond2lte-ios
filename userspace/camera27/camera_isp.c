@@ -2244,7 +2244,7 @@ render_magnified(const struct isp *isp, const struct isp_hlg *const hlg, const s
 
 		for (uint32_t l = 0; l < 1 + second; l++) {
 			const uint32_t c0 = between(y0 + ((l ? src1 : src0) + 0.5f) * sy - 0.5f, cells_h, &weight), other = 256 - weight;
-			const uint8_t *restrict a = cells + (size_t)(c0 - ylo) * 3 * ncols, *restrict z = a + 3 * (size_t)ncols;
+			const uint8_t *restrict a = cells + (ten ? 0 : (size_t)(c0 - ylo) * 3 * ncols), *restrict z = a + (ten ? 0 : 3 * (size_t)ncols);
 			const uint16_t *restrict at = tens + (ten ? (size_t)(c0 - ylo) * 3 * ncols : 0), *restrict zt = at + (ten ? 3 * (size_t)ncols : 0);
 			uint8_t *restrict o = y + (size_t)(row + l) * y_stride;
 			uint16_t *const ot = (uint16_t *)(void *)o;

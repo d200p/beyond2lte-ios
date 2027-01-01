@@ -141,9 +141,11 @@ b2l_vault_text(const uint8_t paper[B2L_VAULT_PAPER], char text[B2L_VAULT_TEXT])
 	const uint32_t check = b2l_vault_check(paper);
 
 	for (unsigned i = 0, at = 0; i < 36; i++) {
-		unsigned v = check >> (5 * (35 - i)) & 31;
+		unsigned v;
 
-		if (i < 32) {
+		if (i >= 32) {
+			v = check >> (5 * (35 - i)) & 31;
+		} else {
 			const unsigned bit = 5 * i, byte = bit / 8;
 			const unsigned two = (unsigned)paper[byte] << 8 | (byte + 1 < B2L_VAULT_PAPER ? paper[byte + 1] : 0);
 

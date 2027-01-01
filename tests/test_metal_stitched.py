@@ -302,7 +302,8 @@ def run(states, body, reader=READER):
         # the frees use the driver's table, which is below them in the file as in b2l-metal.c
         (Path(d) / "t.c").write_text(text, encoding="utf-8", newline="\n")
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-misleading-indentation", "-Wno-unused-variable",
-                        "-Wno-unused-parameter", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", d, str(Path(d) / "t.c"), "-o", str(Path(d) / "t")], check=True)
+                        "-Wno-unused-parameter", "-fsanitize=address,undefined", "-fno-sanitize=function", "-fno-sanitize-recover=all",   # one made-up message send stands for all
+                        "-I", d, str(Path(d) / "t.c"), "-o", str(Path(d) / "t")], check=True)
         return subprocess.run([str(Path(d) / "t")], capture_output=True, text=True, timeout=60)
 
 
