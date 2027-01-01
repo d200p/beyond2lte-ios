@@ -280,10 +280,36 @@ struct air_varying {
     * a fragment input `name` is its air.arg_name, which is not that. */
    const char *link;
    unsigned slot;     /* gl_varying_slot assigned by the translator */
+   unsigned component;   /* round 179: where in the slot it begins (air_varying_place); 0 unless there are more than 32 */
    unsigned components;
    bool flat, centroid, sample, no_perspective;
    bool instance;     /* round 179: a vertex output that is the [[instance_id]] and nothing else */
 };
+
+/* b2l_varying_place (tests/test_varying_places.py takes it from here) */
+/* S10 port, round 179: PLACES FOR MORE VALUES THAN THERE ARE SLOTS. Between a vertex and a fragment function NIR has 32 slots of four
+ * numbers, and each value took one, a single float too: iOS 27's tori wallpapers have 40 (four of three numbers, 36 of one), and were
+ * refused. Values of one kind (KEY, not 0: what has to be the same for a whole slot) share slots: the first one with room is taken.
+ * Slot times four and the first number in it, or -1. */
+#define AIR_VARYING_SLOTS 32
+struct air_varying_room {
+   uint8_t key[AIR_VARYING_SLOTS], used[AIR_VARYING_SLOTS];
+};
+
+static inline int
+air_varying_place(struct air_varying_room *r, unsigned key, unsigned components)
+{
+   for (unsigned s = 0; s < AIR_VARYING_SLOTS && components >= 1 && components <= 4; s++) {
+      if (r->used[s] && (r->key[s] != key || r->used[s] + components > 4))
+         continue;
+      const int place = (int)(4 * s + r->used[s]);
+      r->key[s] = key;
+      r->used[s] += components;
+      return place;
+   }
+   return -1;
+}
+/* b2l_varying_place end */
 
 /* What the shader wants of each component of a vertex attribute. The LLVM type
  * cannot say whether an integer is signed -- `int4` and `uint4` are both

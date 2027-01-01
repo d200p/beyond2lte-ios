@@ -345,6 +345,10 @@ struct air_ctx {
       bool instance, other;   /* round 179: some return gives the [[instance_id]] here; some gives another value */
    } *outputs;
 
+   /* S10 port, round 179: more than 32 values to or from the other stage, which share slots (air_varying_place) */
+   bool pack_varyings;
+   struct air_varying_room varying_room;
+
    unsigned scratch_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */

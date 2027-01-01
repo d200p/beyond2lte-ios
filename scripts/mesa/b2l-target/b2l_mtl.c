@@ -4305,6 +4305,7 @@ air_info_write(struct blob *b, const struct air_shader_info *info)
 		blob_write_str(b, v->name);
 		blob_write_str(b, v->link);
 		blob_write_uint32(b, v->slot);
+		blob_write_uint32(b, v->component);
 		blob_write_uint32(b, v->components);
 		blob_write_uint8(b, v->flat);
 		blob_write_uint8(b, v->centroid);
@@ -4410,6 +4411,7 @@ air_info_read(struct blob_reader *r, void *mem, struct air_shader_info *info)
 		v->name = blob_read_str(r, mem);
 		v->link = blob_read_str(r, mem);
 		v->slot = blob_read_uint32(r);
+		v->component = blob_read_uint32(r);
 		v->components = blob_read_uint32(r);
 		v->flat = blob_read_uint8(r);
 		v->centroid = blob_read_uint8(r);
@@ -4986,6 +4988,135 @@ link_varyings(nir_shader *fs, const struct air_shader_info *vi, const struct air
 		var->data.location = to;
 	}
 	fs->info.inputs_read = (fs->info.inputs_read & ~old_bits) | new_bits;
+}
+
+/*
+ * Round 179: a function with more than 32 values to or from the other stage has them share slots (place_varying, air_to_nir.c),
+ * each stage as it found room. The places are given again here, where both are known: what the fragment function does not read has
+ * none (and is not written), what it reads and the vertex function does not write is zero, and a slot has one kind of
+ * interpolation, which only the fragment function says. False: there is no room even so.
+ */
+static bool
+varyings_share(const struct air_shader_info *info)
+{
+	for (unsigned i = 0; i < info->num_varyings; i++) {
+		if (info->varyings[i].component != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The loads and the stores of the variables in the set go: a load is zero. */
+static bool
+without_varying(nir_builder *b, nir_intrinsic_instr *in, void *gone)
+{
+	const bool store = in->intrinsic == nir_intrinsic_store_deref;
+	if (!store && in->intrinsic != nir_intrinsic_load_deref && in->intrinsic != nir_intrinsic_interp_deref_at_centroid &&
+	    in->intrinsic != nir_intrinsic_interp_deref_at_sample && in->intrinsic != nir_intrinsic_interp_deref_at_offset &&
+	    in->intrinsic != nir_intrinsic_interp_deref_at_vertex) {
+		return false;
+	}
+	const nir_variable *var = nir_intrinsic_get_var(in, 0);
+	if (var == NULL || _mesa_set_search(gone, var) == NULL) {
+		return false;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	if (!store) {
+		nir_def_rewrite_uses(&in->def, nir_imm_zero(b, in->def.num_components, in->def.bit_size));
+	}
+	nir_instr_remove(&in->instr);
+	return true;
+}
+
+static void
+drop_varyings(nir_shader *nir, nir_variable_mode mode, struct set *gone)
+{
+	if (gone->entries != 0) {
+		nir_shader_intrinsics_pass(nir, without_varying, nir_metadata_control_flow, gone);
+		nir_remove_dead_derefs(nir);
+		nir_foreach_variable_with_modes_safe(var, nir, mode) {
+			if (_mesa_set_search(gone, var) != NULL) {
+				exec_node_remove(&var->node);
+			}
+		}
+	}
+	_mesa_set_destroy(gone, NULL);
+}
+
+struct shared_varying {
+	nir_variable *var;
+	const struct air_varying *is;
+	bool linked;
+};
+
+static unsigned
+shared_varyings(nir_shader *nir, nir_variable_mode mode, const struct air_shader_info *info, struct shared_varying out[4 * AIR_VARYING_SLOTS])
+{
+	unsigned n = 0;
+	nir_foreach_variable_with_modes(var, nir, mode) {
+		for (unsigned i = 0; i < info->num_varyings && n < 4 * AIR_VARYING_SLOTS; i++) {
+			const struct air_varying *v = &info->varyings[i];
+			if ((int)v->slot == var->data.location && v->component == var->data.location_frac) {
+				out[n++] = (struct shared_varying){ .var = var, .is = v };
+				break;
+			}
+		}
+	}
+	return n;
+}
+
+static bool
+share_varyings(nir_shader *vs, nir_shader *fs, const struct air_shader_info *vi, const struct air_shader_info *fi,
+    struct b2l_mtl_pipeline_report *report)
+{
+	struct shared_varying out[4 * AIR_VARYING_SLOTS], in[4 * AIR_VARYING_SLOTS];
+	const unsigned outs = shared_varyings(vs, nir_var_shader_out, vi, out), ins = shared_varyings(fs, nir_var_shader_in, fi, in);
+	struct set *unread = _mesa_pointer_set_create(NULL), *unwritten = _mesa_pointer_set_create(NULL);
+	struct air_varying_room room;
+	bool fits = true;
+	memset(&room, 0, sizeof(room));
+	for (unsigned i = 0; i < outs; i++) {
+		struct shared_varying *r = NULL;
+		for (unsigned k = 0; k < ins && r == NULL; k++) {
+			if (!in[k].linked && in[k].is->link != NULL && out[i].is->link != NULL && strcmp(in[k].is->link, out[i].is->link) == 0) {
+				r = &in[k];
+			}
+		}
+		if (r == NULL) {
+			_mesa_set_add(unread, out[i].var);
+			continue;
+		}
+		const unsigned kind = (r->var->data.interpolation & 7u) << 3 | r->var->data.centroid << 2 | r->var->data.sample << 1 |
+		    !glsl_type_is_float_16_32(r->var->type);
+		const int place = air_varying_place(&room, 1 + kind, MAX2(out[i].is->components, r->is->components));
+		if (place < 0) {
+			fits = false;
+			break;
+		}
+		r->linked = true;
+		r->var->data.location = out[i].var->data.location = (int)VARYING_SLOT_VAR0 + place / 4;
+		r->var->data.location_frac = out[i].var->data.location_frac = (unsigned)place % 4;
+		report->varyings_linked++;
+	}
+	for (unsigned k = 0; k < ins; k++) {
+		if (!in[k].linked) {
+			_mesa_set_add(unwritten, in[k].var);
+			report->varyings_unmatched++;
+		}
+	}
+	static unsigned noted;
+	if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 24) {
+		unsigned slots = 0;
+		while (slots < AIR_VARYING_SLOTS && room.used[slots] != 0) {
+			slots++;
+		}
+		b2l_drm_detail("mtl M2: %u outputs and %u inputs share %u slots: %u linked, %u not read, %u not written (zeros)%s", outs, ins,
+		    slots, report->varyings_linked, unread->entries, unwritten->entries, fits ? "" : "; THERE IS NO ROOM");
+	}
+	drop_varyings(vs, nir_var_shader_out, unread);
+	drop_varyings(fs, nir_var_shader_in, unwritten);
+	return fits;
 }
 
 /*
@@ -6456,7 +6587,16 @@ render_pipeline_new(struct b2l_mtl_device *dev, const struct b2l_mtl_render_pipe
 
 	nir_shader *vs = nir_shader_clone(NULL, desc->vertex->nir);
 	nir_shader *fs = desc->fragment != NULL ? nir_shader_clone(NULL, desc->fragment->nir) : NULL;
-	if (fs != NULL) {
+	if (fs != NULL && (varyings_share(&desc->vertex->info) || varyings_share(&desc->fragment->info))) {
+		if (!share_varyings(vs, fs, &desc->vertex->info, &desc->fragment->info, report)) {
+			say(why, why_size, "%s and %s: more values between them than %u slots of four numbers hold",
+			    function_name(desc->vertex), function_name(desc->fragment), AIR_VARYING_SLOTS);
+			ralloc_free(vs);
+			ralloc_free(fs);
+			obj_unref(p);
+			return NULL;
+		}
+	} else if (fs != NULL) {
 		link_varyings(fs, &desc->vertex->info, &desc->fragment->info, report);
 	}
 	if (strstr(desc->label, "b2l:keep") == NULL) {

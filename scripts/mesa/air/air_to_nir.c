@@ -1937,18 +1937,28 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
 /* S10 port, round 177: NIR numbers thirty-two. One more was the first number of a tessellation patch, a slot Panfrost keeps no room
  * for: it wrote past its table and took the process with it (a poster of iOS 26 has a vertex function with 41). */
 static bool
-room_for_varying(struct air_ctx *c, unsigned next)
+place_varying(struct air_ctx *c, unsigned *next, const struct air_type *t, unsigned kind, unsigned *slot, unsigned *component)
 {
-   return next < VARYING_SLOT_PATCH0 - VARYING_SLOT_VAR0 ||
-          air_error(c, "interface: more than %u values between the vertex and the fragment function",
-                    (unsigned)(VARYING_SLOT_PATCH0 - VARYING_SLOT_VAR0));
+   if (c->pack_varyings) {
+      /* (round 179) the pipeline puts both stages' in the same places, and looks at how the fragment function reads them */
+      const int place = air_varying_place(&c->varying_room, 1 + 2 * kind + !air_type_is_float(air_type_scalar(t)),
+                                          air_nir_components(t));
+      *slot = VARYING_SLOT_VAR0 + (unsigned)MAX2(place, 0) / 4;
+      *component = (unsigned)MAX2(place, 0) % 4;
+      return place >= 0 || air_error(c, "interface: more values between the vertex and the fragment function than %u slots "
+                                        "of four numbers hold", AIR_VARYING_SLOTS);
+   }
+   *slot = VARYING_SLOT_VAR0 + (*next)++;
+   *component = 0;
+   return *slot < VARYING_SLOT_PATCH0 ||
+          air_error(c, "interface: more than %u values between the vertex and the fragment function", AIR_VARYING_SLOTS);
 }
 
 /* fragment inputs and vertex outputs take the slots in the order they appear;
  * the runtime links the two sides by name (docs/air.md section 7.5)
  */
 static void
-add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
+add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned component, unsigned comps,
             const struct air_md *node)
 {
    struct air_shader_info *info = c->info;
@@ -1963,7 +1973,7 @@ add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
       link_key = md_key(node, "air.vertex_output");
    const char *link = link_key >= 0 ? md_str(node, link_key + 1) : NULL;
    info->varyings[info->num_varyings++] = (struct air_varying) {
-      .name = name, .link = link ? link : name, .slot = slot, .components = comps,
+      .name = name, .link = link ? link : name, .slot = slot, .component = component, .components = comps,
       .flat = md_key(node, "air.flat") >= 0,
       .centroid = md_key(node, "air.centroid") >= 0,
       .sample = md_key(node, "air.sample") >= 0,
@@ -3435,22 +3445,27 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        * (VFX's skin_*, blend_* and deformer_*) */
       if (c->nir->info.stage == MESA_SHADER_COMPUTE)
          return air_error(c, "interface: a kernel with attributes of its own (stage_in)");
-      if (!room_for_varying(c, *next_varying))
+      const bool centroid = md_key(node, "air.centroid") >= 0, sample = md_key(node, "air.sample") >= 0;
+      const unsigned interpolation =
+         md_key(node, "air.flat") >= 0 || !air_type_is_float(air_type_scalar(t)) ? INTERP_MODE_FLAT :   /* a whole number is never between two */
+         md_key(node, "air.no_perspective") >= 0 ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
+      /* (round 179) where places are short, one that is not read, or that this pipeline does not have, takes none */
+      if (c->pack_varyings && (md_key(node, "air.arg_unused") >= 0 || md_gated_off(c, node))) {
+         c->params[param] = absent_val(c, t, 16);
+         return true;
+      }
+      unsigned slot, component;
+      if (!place_varying(c, next_varying, t, interpolation * 4 + centroid * 2 + sample, &slot, &component))
          return false;
-      unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
       const char *name = md_key_str(node, "air.arg_name");
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
+      var->data.location_frac = component;
       var->data.driver_location = c->nir->num_inputs++;
-      if (md_key(node, "air.flat") >= 0 || !air_type_is_float(air_type_scalar(t)))   /* a whole number is never between two */
-         var->data.interpolation = INTERP_MODE_FLAT;
-      else if (md_key(node, "air.no_perspective") >= 0)
-         var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
-      else
-         var->data.interpolation = INTERP_MODE_SMOOTH;
-      var->data.centroid = md_key(node, "air.centroid") >= 0;
-      var->data.sample = md_key(node, "air.sample") >= 0;
+      var->data.interpolation = interpolation;
+      var->data.centroid = centroid;
+      var->data.sample = sample;
       if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
-         add_varying(c, name, slot, air_nir_components(t), node);
+         add_varying(c, name, slot, component, air_nir_components(t), node);
       nir_def *loaded = nir_load_var(&c->b, var);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
@@ -3511,11 +3526,11 @@ static bool
 translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
                  const struct air_type *t, unsigned *next_varying)
 {
-   unsigned location = ~0u, index = 0;
+   unsigned location = ~0u, index = 0, component = 0;
    const char *name = md_key_str(node, "air.arg_name");
 
    /* S10 port (round 122): a result behind a function constant that is false is
-    * not written, whatever it is. A varying keeps its turn in the numbering. */
+    * not written, whatever it is. A varying keeps its turn in the numbering (where there is one: place_varying). */
    if (md_gated_off(c, node)) {
       if (md_key(node, "air.vertex_output") >= 0)
          (*next_varying)++;
@@ -3582,10 +3597,9 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    } else if (md_key(node, "air.viewport_array_index") >= 0) {
       location = VARYING_SLOT_VIEWPORT;
    } else if (md_key(node, "air.vertex_output") >= 0) {
-      if (!room_for_varying(c, *next_varying))
+      if (!place_varying(c, next_varying, t, 0, &location, &component))
          return false;
-      location = VARYING_SLOT_VAR0 + (*next_varying)++;
-      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
+      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location, component,
                   air_nir_components(t), node);
    } else {
       for (unsigned pass = 0; pass < 2; pass++) {
@@ -3636,6 +3650,7 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
 
    nir_variable *var = make_io_var(c, nir_var_shader_out, t, location, name);
    var->data.index = index;
+   var->data.location_frac = component;
    var->data.driver_location = c->nir->num_outputs++;
    c->outputs[field].location = location;
    c->outputs[field].index = index;
@@ -8892,6 +8907,14 @@ air_translate_module(void *mem_ctx, const void *bitcode, size_t size, const char
    c.num_outputs = num_fields;
    c.outputs = rzalloc_array(ctx, __typeof__(*c.outputs), MAX2(num_fields, 1));
 
+   /* S10 port, round 179: with more than 32 values the two stages' share slots; with fewer they are numbered as they come */
+   const struct air_md *io_node = (wrap || stage == MESA_SHADER_COMPUTE) ? NULL :
+                                  stage == MESA_SHADER_VERTEX ? out_node : entry->num_ops > 2 ? entry->ops[2] : NULL;
+   unsigned num_io = 0;
+   for (unsigned i = 0; i < (io_node ? io_node->num_ops : 0); i++)
+      num_io += io_node->ops[i] && md_key(io_node->ops[i], stage == MESA_SHADER_VERTEX ? "air.vertex_output" : "air.fragment_input") >= 0;
+   c.pack_varyings = num_io > AIR_VARYING_SLOTS;
+
    unsigned next_out_varying = 0, next_in_varying = 0;
    if (out_node && out_node->num_ops != num_fields && num_fields) {
       air_error(&c, "interface: %u outputs for %u result fields", out_node->num_ops,
@@ -9006,7 +9029,8 @@ interface_read:
 
    for (unsigned i = 0; stage == MESA_SHADER_VERTEX && i < c.num_outputs; i++)
       for (unsigned k = 0; k < c.info->num_varyings; k++)
-         if (c.info->varyings[k].slot == c.outputs[i].location)
+         if (c.info->varyings[k].slot == c.outputs[i].location &&
+             c.info->varyings[k].component == (c.outputs[i].var ? c.outputs[i].var->data.location_frac : 0))
             c.info->varyings[k].instance = c.outputs[i].instance && !c.outputs[i].other;      /* round 179 */
 
    c.nir->scratch_size = c.scratch_size;
