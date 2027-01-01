@@ -23,9 +23,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define B2L_MTL_API_VERSION 18     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
+#define B2L_MTL_API_VERSION 19     /* 11: what argument buffers hold; 12: buffer_on_release; 13: cmdbuf_submit; 14: reflection;
                                     * 15: function_constant, function_linked; 16: function_signature; 17: cmdbuf_set_visibility;
-                                    * 18: cmdbuf_indirect */
+                                    * 18: cmdbuf_indirect; 19: buffer_on_surface */
 
 #define B2L_MTL_MAX_COLORS     8
 #define B2L_MTL_MAX_ATTRIBUTES 31
@@ -489,6 +489,10 @@ struct b2l_mtl_api {
 	 * comes next draws is in `buffer` at `offset`, as the GPU leaves it there: Metal's MTLDrawPrimitivesIndirectArguments,
 	 * MTLDrawIndexedPrimitivesIndirectArguments or MTLDispatchThreadgroupsIndirectArguments. That one is given with zeros. */
 	void (*cmdbuf_indirect)(struct b2l_mtl_cmdbuf *cmdbuf, struct b2l_mtl_buffer *buffer, uint64_t offset);
+
+	/* Version 19 (round 179, newBufferWithIOSurface:). The memory of this buffer_new_shared is a surface's: textures of the same
+	 * surface write it too, on the GPU, between two encoders of one command buffer as well. */
+	void (*buffer_on_surface)(struct b2l_mtl_buffer *buffer);
 };
 
 /* The table, or NULL if this library does not have that version. */

@@ -909,6 +909,7 @@ struct b2l_mtl_buffer {
 	uint64_t wrote_from, wrote_to;
 	struct b2l_mtl_buffer *wrote_next;
 	uint64_t gpu_wrote;             /* round 179: dev->settled + 1 when a shader wrote it: not waited for while that is so */
+	bool on_surface;                /* round 179: buffer_on_surface */
 	void (*over)(void *context);    /* round 144: buffer_on_release */
 	void *over_context;
 };
@@ -1123,6 +1124,13 @@ buffer_on_release(struct b2l_mtl_buffer *b, void (*over)(void *context), void *c
 	b->over_context = context;
 }
 
+/* Version 19 (round 179). */
+static void
+buffer_on_surface(struct b2l_mtl_buffer *b)
+{
+	b->on_surface = true;
+}
+
 /* A buffer's GPU copy: a resource mapped for good (not filled). Under
  * dev->lock; false with the reason, the buffer left without one. */
 static bool
@@ -1317,6 +1325,9 @@ buffer_refresh(struct b2l_mtl_buffer *b)
 	if (b == NULL || b->source == NULL) {
 		return;
 	}
+	if (b->on_surface && b->dev->pending) {
+		settle(b->dev);         /* what the GPU still draws may be this memory */
+	}
 	if (b->map == NULL) {
 		buffer_ready(b);        /* round 116: made now, from the caller's memory */
 		return;
@@ -1327,6 +1338,25 @@ buffer_refresh(struct b2l_mtl_buffer *b)
 	}
 	memcpy(b->map, b->source, (size_t)b->length);
 	shared_refreshes++;
+}
+
+/*
+ * Round 179: before an encoder of a command buffer that uses buffers over surfaces (buffer_on_surface). The encoder before it
+ * may have written one of them, which is in the GPU's copy and not in the surface, or drawn into a texture of the surface,
+ * which is not in the copy. The GPU finishes, the one goes back, the other is taken.
+ */
+#define SURFACE_BUFFERS 16
+static void
+surface_buffers_meet(struct b2l_mtl_device *dev, struct b2l_mtl_buffer *const *b, unsigned count)
+{
+	if (count == 0 || !dev->pending) {
+		return;
+	}
+	settle(dev);
+	buffers_give_back(dev);
+	for (unsigned i = 0; i < count; i++) {
+		buffer_refresh(b[i]);
+	}
 }
 
 static uint64_t
@@ -9914,6 +9944,8 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 	/* M4: textures on buffers take what the CPU wrote there since. */
 	struct b2l_mtl_texture *linear[LINEAR_MAX];
 	bool linear_written[LINEAR_MAX];
+	struct b2l_mtl_buffer *on_surfaces[SURFACE_BUFFERS];
+	unsigned surfaces = 0;
 	dev->serial++;
 	/* Boot 99: shared (NoCopy) buffers the GPU reads, in step with their memory. */
 	util_dynarray_foreach(&cb->ops, struct op, sop) {
@@ -9923,6 +9955,9 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			if (b != NULL && b->in_step != dev->serial) {   /* once, however often it is bound */
 				b->in_step = dev->serial;
 				buffer_refresh(b);
+				if (b->on_surface && surfaces < SURFACE_BUFFERS) {
+					on_surfaces[surfaces++] = b;
+				}
 			}
 		} else if (sop->kind == OP_COPY_BUFFER) {
 			buffer_refresh(sop->u.copy_buffer.from);
@@ -9952,6 +9987,7 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 		struct pipe_box box;
 		switch (op->kind) {
 		case OP_PASS_BEGIN:
+			surface_buffers_meet(dev, on_surfaces, surfaces);
 			pass_timing_before(dev, &timing);
 			exec_pass_begin(cb, st, op->u.pass, op, first[0] == 0 ? first : NULL, sizeof(first));
 			pass = op->u.pass;
@@ -10007,6 +10043,9 @@ cmdbuf_submit(struct b2l_mtl_cmdbuf *cb, uint64_t *gpu_us, uint64_t *left, char 
 			break;
 		}
 		case OP_COMPUTE_BEGIN:
+			surface_buffers_meet(dev, on_surfaces, surfaces);
+			exec_state(st, op);
+			break;
 		case OP_COMPUTE_END:
 		case OP_SET_COMPUTE_PIPELINE:
 		case OP_SET_THREADGROUP_MEMORY:
@@ -10239,6 +10278,7 @@ static const struct b2l_mtl_api api = {
 	.function_signature = function_signature,
 	.cmdbuf_set_visibility = cmdbuf_set_visibility,
 	.cmdbuf_indirect = cmdbuf_indirect,
+	.buffer_on_surface = buffer_on_surface,
 };
 
 /* Versions 3 and 4 (M4) only add to the end of version 2's table, so a
@@ -10246,5 +10286,5 @@ static const struct b2l_mtl_api api = {
 B2L_EXPORT const struct b2l_mtl_api *
 b2l_mtl_api(uint32_t version)
 {
-	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 18 add to the end */
+	return version == B2L_MTL_API_VERSION ? &api : NULL;     /* versions 8 to 10 changed a structure, 11 to 19 add to the end */
 }

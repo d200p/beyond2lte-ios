@@ -59,9 +59,9 @@ src = r"""#include <assert.h>
 struct pipe_resource { int refs; };
 struct b2l_mtl_buffer;
 """ + cut("struct obj {", "\n};\n") + r"""
-struct b2l_mtl_device { int lock; void *pipe; uint64_t serial; struct b2l_mtl_buffer *wrote; struct obj *gone; };
+struct b2l_mtl_device { int lock; bool pending; void *pipe; uint64_t serial; struct b2l_mtl_buffer *wrote; struct obj *gone; };
 struct b2l_mtl_buffer { struct obj base; struct b2l_mtl_device *dev; struct pipe_resource *res; uint8_t *map; void *transfer; uint64_t length;
-	const uint8_t *source; bool lazy; uint32_t handle; uint64_t in_step, wrote_from, wrote_to; struct b2l_mtl_buffer *wrote_next;
+	const uint8_t *source; bool lazy, on_surface; uint32_t handle; uint64_t in_step, wrote_from, wrote_to; struct b2l_mtl_buffer *wrote_next;
 	void (*over)(void *context); void *over_context; };
 static int handles, alive_lazy_buffers, alive_lazy_bytes, alive_buffers, alive_buffer_bytes;
 static void device_worked(struct b2l_mtl_device *dev) { (void)dev; }
@@ -80,6 +80,7 @@ static uint64_t align64(uint64_t a, uint64_t b) { return (a + b - 1) & ~(b - 1);
 static struct pipe_resource gpu;
 static uint8_t copies[4][16384];
 static unsigned made;
+static void settle(struct b2l_mtl_device *dev) { (void)dev; assert(0); }   /* none of these is over a surface */
 static bool buffer_gpu_locked(struct b2l_mtl_buffer *b, char *why, size_t n)
 { (void)why; (void)n; b->res = &gpu; b->map = copies[made++ % 4]; b->transfer = &gpu; return true; }
 """ + fn("buffer_cpu") + fn("buffer_wrote") + fn("buffers_give_back") + fn("gone_take") + \

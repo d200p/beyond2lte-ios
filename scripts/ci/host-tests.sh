@@ -354,6 +354,7 @@ python3 tests/test_ipa_install.py
 python3 tests/test_usb_install.py
 python3 tests/test_weights.py
 python3 tests/test_metal_objects.py
+python3 tests/test_metal_gaps.py
 python3 tests/test_function_constants.py
 python3 tests/test_metal_wait.py
 python3 tests/test_metal_left.py

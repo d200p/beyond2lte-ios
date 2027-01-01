@@ -2531,3 +2531,29 @@ processor too on this GPU, and the layer goes through a draw's indices and insta
 
 With it a fault beside it: the lowest and highest index of a draw were read from an index buffer that a kernel was still writing. A
 buffer a shader wrote is known now, and waited for only when it is the one. `tests/test_indirect.py`.
+
+## Round 179: all of Metal held against what is here
+
+Until now what was missing came to light when an app asked and the log said so. On 1 January 2027 it was looked for: every method
+of Metal's protocols in iOS 27.2.1 against our classes, every place in iOS's own code that sends one of those we lack, and every function of
+the 269 shader libraries on the system volume through the translator and Panfrost's compiler (10,469 of 12,440 pass).
+
+Filled, because something in iOS sends them here (`tests/test_metal_gaps.py`, which also holds the type string of each of our 448 methods
+against its name and its function):
+
+- **Compute pipelines with a handler**, by descriptor or with options. `_MTLDevice` hands them to Apple's compiler, which is nil here, so the
+  handler was never called and who waited for it waited for ever: ComputeGraph, RealityKit's deformer, VFX.
+- **`newBufferWithIOSurface:`** and **`newBufferWithDescriptor:`**: 25 of iOS's parts, nearly all of them pictures on their way through Core ML, MPSGraph or the
+  camera's steps. The contents are the surface's memory; the GPU has a copy, as of any memory of the caller's. Textures over the same surface write it
+  too, so between two encoders of a command buffer with such a buffer the GPU finishes, what it wrote in the copy goes to the surface, and the copy takes the
+  surface (`surface_buffers_meet`, version 19's `buffer_on_surface`). That wait is the price of not sharing the memory; no other command buffer pays it.
+- **Copies** of several slices and levels, of whole textures with more than one (the levels both have), and the two with `options:`. The depth alone or the
+  stencil alone of a texture that has both is refused, in the command buffer's error.
+- **Store actions said at the end** (`setColorStoreAction:atIndex:` and its kin): accepted, and nothing is left to do, as a pass begun with an unknown
+  action keeps and resolves what it can.
+- `newTextureWithDescriptor:iosurface:plane:slice:`, which the base class answers with an exception that ends the program; `buffer`, `bufferOffset` and
+  `bufferBytesPerRow` of a texture on a buffer; `allocatedSize` of a heap.
+
+Not there, and not offered, as the device says it is of an early family: tile functions and imageblocks, tessellation, mesh and object functions, ray
+tracing, tables of functions, indirect command buffers, Metal 4, tensors, sparse textures, counters, dynamic libraries, rasterization rate maps, kernels
+with `stage_in`, parallel render encoders.

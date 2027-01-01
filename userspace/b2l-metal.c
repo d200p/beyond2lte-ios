@@ -69,6 +69,7 @@
 #include <unistd.h>
 #include "b2l_mali_uapi.h"
 #include "b2l_mtl.h"
+#include "b2l_surface_at.h"
 #include "b2l_arg_layout.h"
 #include "b2l_constant_type.h"
 #include "b2l_reflection.h"
@@ -1100,6 +1101,69 @@ device_new_buffer_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, u
 	return o;
 }
 
+/*
+ * Round 179: a buffer over an IOSurface's memory, which 25 of iOS's own parts ask for (Core ML's and MPSGraph's pictures, the
+ * camera's and the videos' steps) and nobody answered. Its contents are the surface's, from the first byte of it, as Metal's.
+ * The GPU gets a copy, as of the memory of newBufferWithBytesNoCopy:; that textures write the same surface is the library's to
+ * know (buffer_on_surface).
+ */
+static void
+surface_over(void *surface)
+{
+	CFRelease(surface);
+}
+
+static id
+device_new_buffer_iosurface(id self, SEL _cmd, IOSurfaceRef surface)
+{
+	(void)self;
+	if (!gpu_ready("newBufferWithIOSurface:")) {
+		return nil;
+	}
+	const uint8_t *start = surface != NULL ? b2l_surface_start(surface) : NULL;
+	const size_t length = surface != NULL ? IOSurfaceGetAllocSize(surface) : 0;
+	if (start == NULL || length == 0) {
+		say("newBufferWithIOSurface:%u: %s", surface != NULL ? IOSurfaceGetID(surface) : 0,
+		    surface != NULL ? "its memory is not in this process" : "no surface");
+		return nil;
+	}
+	id o = buffer_make_as(length, start, 0, "newBufferWithIOSurface:", true);
+	struct buffer_state *s = state_of(o);
+	if (s != NULL) {
+		mtl->buffer_on_surface(s->mb);
+		mtl->buffer_on_release(s->mb, surface_over, (void *)CFRetain(surface));
+		if (trace_wanted() && first_time(_cmd)) {
+			say("newBufferWithIOSurface:%u: %zu bytes", IOSurfaceGetID(surface), length);
+		}
+	}
+	return o;
+}
+
+/* MTLBufferDescriptor: one of the four above, by what it holds. A place of its own in the GPU's addresses, or pages that come
+ * later, are not to be had here. */
+static id
+device_new_buffer_descriptor(id self, SEL _cmd, id d)
+{
+	const unsigned long length = msg_u(d, "length"), options = msg_u(d, "resourceOptions");
+	IOSurfaceRef surface = (IOSurfaceRef)(void *)msg(d, "iosurface");
+	void *bytes = (void *)msg(d, "contents");
+	if (msg_u(d, "pinnedGPUAddress") != 0 || msg_u(d, "parentGPUAddress") != 0 || msg_u(d, "placementSparsePageSize") != 0) {
+		say("newBufferWithDescriptor: %lu bytes at an address of the caller's, or sparse: nil", length);
+		return nil;
+	}
+	if (surface != NULL) {
+		return device_new_buffer_iosurface(self, _cmd, surface);
+	}
+	if (bytes == NULL) {
+		return device_new_buffer(self, _cmd, length, options);
+	}
+	if (msg_b(d, "noCopy")) {
+		return device_new_buffer_nocopy(self, _cmd, bytes, length, options,
+		    (void (^)(void *, unsigned long))(void *)msg(d, "deallocator"));
+	}
+	return device_new_buffer_bytes(self, _cmd, bytes, length, options);
+}
+
 static void *
 buffer_contents(id self, SEL _cmd)
 {
@@ -1235,6 +1299,8 @@ struct texture_state {
 	void (^deallocator)(void *, unsigned long);     /* newTextureWithBytesNoCopy */
 	void *nocopy;
 	unsigned long nocopy_length;
+	id on_buffer;                   /* round 179: the buffer it is a texture on, retained, and where */
+	unsigned long buffer_offset, buffer_row;
 };
 
 static void
@@ -1249,6 +1315,9 @@ texture_free(void *p)
 	}
 	if (s->parent != nil) {
 		objc_release(s->parent);
+	}
+	if (s->on_buffer != nil) {
+		objc_release(s->on_buffer);
 	}
 	if (s->deallocator != NULL) {
 		s->deallocator(s->nocopy, s->nocopy_length);
@@ -1367,6 +1436,19 @@ device_new_texture_iosurface(id self, SEL _cmd, id descriptor, IOSurfaceRef surf
 	return texture_wrap(mt, &desc, surface, (uint32_t)plane, msg_u(descriptor, "resourceOptions"));
 }
 
+/* Round 179: one of a surface's slices (Core Video's). The base class answers this one with an exception, which ends the
+ * program; a surface here has slice 0 alone. */
+static id
+device_new_texture_iosurface_slice(id self, SEL _cmd, id descriptor, IOSurfaceRef surface, unsigned long plane, unsigned long slice)
+{
+	if (slice != 0) {
+		say("newTextureWithDescriptor:iosurface:%u plane %lu slice %lu: one slice only", surface != NULL ? IOSurfaceGetID(surface) : 0,
+		    plane, slice);
+		return nil;
+	}
+	return device_new_texture_iosurface(self, _cmd, descriptor, surface, plane);
+}
+
 /* M4 (boot 83): -[MTLBuffer newLinearTextureWithDescriptor:offset:bytesPerRow:
  * bytesPerImage:], which backboardd asked once and was answered nil. The
  * texture is kept in step with the buffer by libb2l-mesa (API version 4). */
@@ -1390,7 +1472,14 @@ buffer_new_linear_texture(id self, SEL _cmd, id descriptor, unsigned long offset
 		    mb == NULL ? "not this device's buffer" : why);
 		return nil;
 	}
-	return texture_wrap(mt, &desc, NULL, 0, msg_u(descriptor, "resourceOptions"));
+	id o = texture_wrap(mt, &desc, NULL, 0, msg_u(descriptor, "resourceOptions"));
+	struct texture_state *s = state_of(o);
+	if (s != NULL) {
+		s->on_buffer = objc_retain(self);
+		s->buffer_offset = offset;
+		s->buffer_row = bytes_per_row;
+	}
+	return o;
 }
 
 /* The public form, which iOS 27's WidgetRenderer asks for (boot 120: answered nil). */
@@ -1478,6 +1567,8 @@ TEXTURE_FIELD(texture_storage_mode, s->desc.storage_mode)
 TEXTURE_FIELD(texture_plane, s->plane)
 TEXTURE_FIELD(texture_rotation, s->desc.rotation)
 TEXTURE_FIELD(texture_options, s->options)
+TEXTURE_FIELD(texture_buffer_offset, s->buffer_offset)
+TEXTURE_FIELD(texture_buffer_row, s->buffer_row)
 TEXTURE_FIELD(texture_allocated_size, mtl->texture_allocated_size(s->mt))
 
 static IOSurfaceRef
@@ -1579,6 +1670,14 @@ texture_view_swizzle(id self, SEL _cmd, unsigned long format, unsigned long type
 		    swizzle >> 8 & 0xff, swizzle >> 16 & 0xff, swizzle >> 24);
 	}
 	return texture_view_make(self, _cmd, format, type, levels, slices, swizzle);
+}
+
+static id
+texture_on_buffer(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct texture_state *s = state_of(self);
+	return s != NULL ? s->on_buffer : nil;
 }
 
 static id
@@ -4262,6 +4361,50 @@ device_new_compute_async(id self, SEL _cmd, id function, void (^handler)(id, id)
 	}
 }
 
+/* Round 179: the other three. The base class hands them to Apple's compiler, which there is none of here: the message went to
+ * nil and the handler was never called, so who waited for it (ComputeGraph, RealityKit, VFX) waited for ever. */
+static void
+device_new_compute_descriptor_async(id self, SEL _cmd, id descriptor, void (^handler)(id, id))
+{
+	(void)_cmd;
+	id error = nil;
+	id p = compute_make(self, msg(descriptor, "computeFunction"), descriptor, NULL, &error);
+	if (handler != NULL) {
+		handler(p, error);
+	}
+	if (p != nil) {
+		objc_release(p);
+	}
+}
+
+static void
+compute_make_told(id self, id function, id descriptor, unsigned long options, void (^handler)(id, id, id))
+{
+	id error = nil, reflection = nil;
+	id p = compute_make(self, function, descriptor, options != 0 ? &reflection : NULL, &error);
+	if (handler != NULL) {
+		handler(p, reflection, error);
+	}
+	if (p != nil) {
+		objc_release(p);
+	}
+}
+
+static void
+device_new_compute_options_async(id self, SEL _cmd, id function, unsigned long options, void (^handler)(id, id, id))
+{
+	(void)_cmd;
+	compute_make_told(self, function, nil, options, handler);
+}
+
+static void
+device_new_compute_descriptor_options_async(id self, SEL _cmd, id descriptor, unsigned long options,
+    void (^handler)(id, id, id))
+{
+	(void)_cmd;
+	compute_make_told(self, msg(descriptor, "computeFunction"), descriptor, options, handler);
+}
+
 static void
 device_new_render_async(id self, SEL _cmd, id descriptor, void (^handler)(id, id))
 {
@@ -6666,6 +6809,27 @@ render_blend_color(id self, SEL _cmd, float red, float green, float blue, float 
 	}
 }
 
+/*
+ * Round 179: setColorStoreAction:atIndex:, setDepthStoreAction:, setStencilStoreAction: and their ...Options:, said at the end of a
+ * pass begun with MTLStoreActionUnknown (4). Nothing is left to do: such a pass keeps what it draws and, where its descriptor
+ * has a resolveTexture, leaves the average there (exec_resolve), which is every action there is but "don't care", and that
+ * one asks for nothing.
+ */
+static void
+render_store_action(id self, SEL _cmd, unsigned long action, unsigned long index)
+{
+	(void)self;
+	(void)_cmd;
+	(void)action;
+	(void)index;
+}
+
+static void
+render_store_action_one(id self, SEL _cmd, unsigned long action)
+{
+	render_store_action(self, _cmd, action, 0);
+}
+
 /* useResource:, useHeap:, barriers: nothing to do here (one queue, jobs run
  * to their end). */
 static void
@@ -6906,20 +7070,87 @@ blit_copy_texture(id self, SEL _cmd, id from, unsigned long from_slice, unsigned
 	    (uint32_t)to_level, (uint32_t)to_origin.x, (uint32_t)to_origin.y, (uint32_t)to_origin.z);
 }
 
-/* copyFromTexture:toTexture: the whole of level 0 of slice 0 (what M2a needs). */
+/* b2l_texture_shape (tests/test_metal_gaps.py) */
+static uint32_t
+shape_slices(const struct b2l_mtl_texture_desc *d)
+{
+	const uint32_t n = ONE(d->array_length);
+	return d->type == 5 ? 6 : d->type == 6 ? 6 * n : d->type == 7 ? 1 : n;  /* MTLTextureTypeCube, CubeArray, 3D */
+}
+
+static mtl_size
+shape_level(const struct b2l_mtl_texture_desc *d, uint32_t level)
+{
+	const uint32_t w = d->width >> level, h = d->height >> level, z = d->type == 7 ? d->depth >> level : 1;
+	return (mtl_size){ ONE(w), ONE(h), ONE(z) };
+}
+
+/* What copyFromTexture:toTexture: copies: the slices both have, and the levels of one size, from the first that is in both (the
+ * smaller texture's largest). Returns how many levels, 0 when no level of one has the other's size. */
+static uint32_t
+shape_common(const struct b2l_mtl_texture_desc *a, const struct b2l_mtl_texture_desc *b, uint32_t *from, uint32_t *to,
+    uint32_t *slices)
+{
+	const uint32_t la = ONE(a->mip_levels), lb = ONE(b->mip_levels);
+	*slices = shape_slices(a) < shape_slices(b) ? shape_slices(a) : shape_slices(b);
+	for (uint32_t i = 0; i < la + lb; i++) {
+		*from = i < la ? i : 0;
+		*to = i < la ? 0 : i - la;
+		const mtl_size x = shape_level(a, *from), y = shape_level(b, *to);
+		if (x.width == y.width && x.height == y.height && x.depth == y.depth) {
+			return la - *from < lb - *to ? la - *from : lb - *to;
+		}
+	}
+	return 0;
+}
+/* b2l_texture_shape end */
+
+/* Round 179: whole levels of whole slices. */
+static void
+blit_copy_texture_slices(id self, SEL _cmd, id from, unsigned long from_slice, unsigned long from_level, id to,
+    unsigned long to_slice, unsigned long to_level, unsigned long slices, unsigned long levels)
+{
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	struct texture_state *a = mesa_texture(from) != NULL ? state_of(from) : NULL;
+	struct texture_state *b = mesa_texture(to) != NULL ? state_of(to) : NULL;
+	if (mc == NULL) {
+		return;
+	}
+	if (a == NULL || b == NULL) {
+		mtl->cmdbuf_unsupported(mc, "copyFromTexture: a texture that is not this device's");
+		return;
+	}
+	if (from_slice + slices > shape_slices(&a->desc) || to_slice + slices > shape_slices(&b->desc) ||
+	    from_level + levels > ONE(a->desc.mip_levels) || to_level + levels > ONE(b->desc.mip_levels)) {
+		mtl->cmdbuf_unsupported(mc, "copyFromTexture: slices or levels that a texture does not have");
+		return;
+	}
+	const mtl_origin zero = { 0, 0, 0 };
+	for (unsigned long s = 0; s < slices; s++) {
+		for (unsigned long l = 0; l < levels; l++) {
+			blit_copy_texture(self, _cmd, from, from_slice + s, from_level + l, zero,
+			    shape_level(&a->desc, (uint32_t)(from_level + l)), to, to_slice + s, to_level + l, zero);
+		}
+	}
+}
+
 static void
 blit_copy_texture_whole(id self, SEL _cmd, id from, id to)
 {
-	mtl_origin zero = { 0, 0, 0 };
-	mtl_size size = { msg_u(from, "width"), msg_u(from, "height"), msg_u(from, "depth") };
-	if (msg_u(from, "mipmapLevelCount") > 1 || msg_u(from, "arrayLength") > 1) {
-		struct b2l_mtl_cmdbuf *mc = recording(self);
-		if (mc != NULL) {
-			mtl->cmdbuf_unsupported(mc, "copyFromTexture:toTexture: of more than one level or slice");
-		}
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	struct texture_state *a = mesa_texture(from) != NULL ? state_of(from) : NULL;
+	struct texture_state *b = mesa_texture(to) != NULL ? state_of(to) : NULL;
+	if (mc == NULL) {
 		return;
 	}
-	blit_copy_texture(self, _cmd, from, 0, 0, zero, size, to, 0, 0, zero);
+	uint32_t from_level = 0, to_level = 0, slices = 0;
+	const uint32_t levels = a != NULL && b != NULL ? shape_common(&a->desc, &b->desc, &from_level, &to_level, &slices) : 0;
+	if (levels == 0) {
+		mtl->cmdbuf_unsupported(mc, a == NULL || b == NULL ? "copyFromTexture:toTexture: a texture that is not this device's" :
+		    "copyFromTexture:toTexture: of two sizes that have no level in common");
+		return;
+	}
+	blit_copy_texture_slices(self, _cmd, from, 0, from_level, to, 0, to_level, slices, levels);
 }
 
 static void
@@ -6960,6 +7191,41 @@ blit_texture_to_buffer(id self, SEL _cmd, id from, unsigned long slice, unsigned
 	struct b2l_mtl_region r = region_of(origin, size);
 	mtl->cmdbuf_copy_texture_to_buffer(mc, t, (uint32_t)slice, (uint32_t)level, &r, b, offset, bytes_per_row,
 	    bytes_per_image);
+}
+
+/* Round 179: the two above with MTLBlitOption: 1 and 2, the depth or the stencil of a texture that has both (here none is made
+ * with both in one: MTLPixelFormatDepth32Float_Stencil8 goes out as eight bytes, not as one of the two), 4, PVRTC in rows. */
+static bool
+blit_options_plain(struct b2l_mtl_cmdbuf *mc, id texture, unsigned long options)
+{
+	struct texture_state *s = mesa_texture(texture) != NULL ? state_of(texture) : NULL;
+	const uint32_t format = s != NULL ? s->desc.pixel_format : 0;
+	if ((options & 3) != 0 && (format == 255 || format == 260)) {
+		mtl->cmdbuf_unsupported(mc, "a copy of the depth or of the stencil alone, of a texture that has both");
+		return false;
+	}
+	return true;
+}
+
+static void
+blit_buffer_to_texture_options(id self, SEL _cmd, id from, unsigned long offset, unsigned long bytes_per_row,
+    unsigned long bytes_per_image, mtl_size size, id to, unsigned long slice, unsigned long level, mtl_origin origin,
+    unsigned long options)
+{
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	if (mc != NULL && blit_options_plain(mc, to, options)) {
+		blit_buffer_to_texture(self, _cmd, from, offset, bytes_per_row, bytes_per_image, size, to, slice, level, origin);
+	}
+}
+
+static void
+blit_texture_to_buffer_options(id self, SEL _cmd, id from, unsigned long slice, unsigned long level, mtl_origin origin,
+    mtl_size size, id to, unsigned long offset, unsigned long bytes_per_row, unsigned long bytes_per_image, unsigned long options)
+{
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	if (mc != NULL && blit_options_plain(mc, from, options)) {
+		blit_texture_to_buffer(self, _cmd, from, slice, level, origin, size, to, offset, bytes_per_row, bytes_per_image);
+	}
 }
 
 /* M4 (boot 82): Core Animation's one command buffer error. */
@@ -7641,6 +7907,8 @@ register_object_classes(Class device)
 		class_addMethod(device, S("newBufferWithBytes:length:options:"), (IMP)device_new_buffer_bytes, "@@:r^vQQ");
 		class_addMethod(device, S("newBufferWithBytesNoCopy:length:options:deallocator:"),
 		    (IMP)device_new_buffer_nocopy, "@@:^vQQ@?");
+		class_addMethod(device, S("newBufferWithIOSurface:"), (IMP)device_new_buffer_iosurface, "@@:^{__IOSurface=}");
+		class_addMethod(device, S("newBufferWithDescriptor:"), (IMP)device_new_buffer_descriptor, "@@:@");
 	}
 	if ((c = object_class("B2LMetalTexture", texture)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)texture_dealloc, "v@:");
@@ -7675,7 +7943,9 @@ register_object_classes(Class device)
 		    "@@:QQ{_NSRange=QQ}{_NSRange=QQ}");
 		class_addMethod(c, S("newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:"),
 		    (IMP)texture_view_swizzle, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}{?=CCCC}");
-		class_addMethod(c, S("buffer"), (IMP)object_nil, "@@:");
+		class_addMethod(c, S("buffer"), (IMP)texture_on_buffer, "@@:");
+		class_addMethod(c, S("bufferOffset"), (IMP)texture_buffer_offset, "Q@:");
+		class_addMethod(c, S("bufferBytesPerRow"), (IMP)texture_buffer_row, "Q@:");
 		class_addMethod(c, S("heap"), (IMP)object_nil, "@@:");
 		class_addMethod(c, S("compressionType"), (IMP)object_zero, "q@:");
 		class_addMethod(c, S("swizzle"), (IMP)texture_swizzle, "{?=CCCC}@:");
@@ -7696,6 +7966,8 @@ register_object_classes(Class device)
 		class_addMethod(device, S("newTextureWithDescriptor:"), (IMP)device_new_texture, "@@:@");
 		class_addMethod(device, S("newTextureWithDescriptor:iosurface:plane:"), (IMP)device_new_texture_iosurface,
 		    "@@:@^{__IOSurface=}Q");
+		class_addMethod(device, S("newTextureWithDescriptor:iosurface:plane:slice:"), (IMP)device_new_texture_iosurface_slice,
+		    "@@:@^{__IOSurface=}QQ");
 		class_addMethod(device, S("newTextureWithBytesNoCopy:length:descriptor:deallocator:"),
 		    (IMP)device_new_texture_nocopy, "@@:^vQ@@?");
 	}
@@ -7726,6 +7998,7 @@ register_object_classes(Class device)
 	}
 	if ((c = object_class("B2LMetalDepthStencilState", depth)) != Nil) {
 		class_addMethod(c, S("dealloc"), (IMP)depth_stencil_dealloc, "v@:");
+		class_addMethod(c, S("gpuResourceID"), (IMP)object_resource_id, "{?=Q}@:");
 		objc_registerClassPair(c);
 		gDepthStencilClass = c;
 		class_addMethod(device, S("newDepthStencilStateWithDescriptor:"), (IMP)device_new_depth_stencil, "@@:@");
@@ -7857,6 +8130,12 @@ register_object_classes(Class device)
 		class_addMethod(c, S("setVisibilityResultMode:offset:"), (IMP)render_visibility, "v@:QQ");
 		class_addMethod(c, S("useResource:usage:"), (IMP)render_ignore_id_number, "v@:@Q");
 		class_addMethod(c, S("useResource:usage:stages:"), (IMP)render_ignore_id_number2, "v@:@QQ");
+		class_addMethod(c, S("setColorStoreAction:atIndex:"), (IMP)render_store_action, "v@:QQ");
+		class_addMethod(c, S("setColorStoreActionOptions:atIndex:"), (IMP)render_store_action, "v@:QQ");
+		class_addMethod(c, S("setDepthStoreAction:"), (IMP)render_store_action_one, "v@:Q");
+		class_addMethod(c, S("setDepthStoreActionOptions:"), (IMP)render_store_action_one, "v@:Q");
+		class_addMethod(c, S("setStencilStoreAction:"), (IMP)render_store_action_one, "v@:Q");
+		class_addMethod(c, S("setStencilStoreActionOptions:"), (IMP)render_store_action_one, "v@:Q");
 		class_addMethod(c, S("useHeap:"), (IMP)object_nothing_id, "v@:@");
 		class_addMethod(c, S("useHeap:stages:"), (IMP)render_ignore_id_number, "v@:@Q");
 		class_addMethod(c, S("useResources:count:usage:"), (IMP)render_ignore_id_number2, "v@:r^@QQ");
@@ -7902,17 +8181,31 @@ register_object_classes(Class device)
 		    (IMP)blit_copy_texture, "v@:@QQ" ORIGIN SIZE "@QQ" ORIGIN);
 		class_addMethod(c, S("copyFromTexture:toTexture:"), (IMP)blit_copy_texture_whole, "v@:@@");
 		class_addMethod(c,
+		    S("copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:"),
+		    (IMP)blit_copy_texture_slices, "v@:@QQ@QQQQ");
+		class_addMethod(c,
 		    S("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:"
 		      "destinationSlice:destinationLevel:destinationOrigin:"),
 		    (IMP)blit_buffer_to_texture, "v@:@QQQ" SIZE "@QQ" ORIGIN);
 		class_addMethod(c,
+		    S("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:"
+		      "destinationSlice:destinationLevel:destinationOrigin:options:"),
+		    (IMP)blit_buffer_to_texture_options, "v@:@QQQ" SIZE "@QQ" ORIGIN "Q");
+		class_addMethod(c,
 		    S("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:"
 		      "destinationBytesPerRow:destinationBytesPerImage:"),
 		    (IMP)blit_texture_to_buffer, "v@:@QQ" ORIGIN SIZE "@QQQ");
+		class_addMethod(c,
+		    S("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:"
+		      "destinationBytesPerRow:destinationBytesPerImage:options:"),
+		    (IMP)blit_texture_to_buffer_options, "v@:@QQ" ORIGIN SIZE "@QQQQ");
 		class_addMethod(c, S("generateMipmapsForTexture:"), (IMP)blit_mipmaps, "v@:@");
 		class_addMethod(c, S("synchronizeResource:"), (IMP)object_nothing_id, "v@:@");
 		class_addMethod(c, S("synchronizeTexture:slice:level:"), (IMP)blit_synchronize_texture, "v@:@QQ");
 		class_addMethod(c, S("optimizeContentsForGPUAccess:"), (IMP)object_nothing_id, "v@:@");
+		class_addMethod(c, S("optimizeContentsForGPUAccess:slice:level:"), (IMP)blit_synchronize_texture, "v@:@QQ");
+		class_addMethod(c, S("optimizeContentsForCPUAccess:"), (IMP)object_nothing_id, "v@:@");
+		class_addMethod(c, S("optimizeContentsForCPUAccess:slice:level:"), (IMP)blit_synchronize_texture, "v@:@QQ");
 		class_addMethod(c, S("updateFence:"), (IMP)encoder_fence, "v@:@");
 		class_addMethod(c, S("waitForFence:"), (IMP)encoder_fence, "v@:@");
 		objc_registerClassPair(c);
@@ -7975,6 +8268,12 @@ register_object_classes(Class device)
 		    (IMP)device_new_compute_descriptor_options, "@@:@Q^@^@");
 		class_addMethod(device, S("newComputePipelineStateWithFunction:completionHandler:"),
 		    (IMP)device_new_compute_async, "v@:@@?");
+		class_addMethod(device, S("newComputePipelineStateWithFunction:options:completionHandler:"),
+		    (IMP)device_new_compute_options_async, "v@:@Q@?");
+		class_addMethod(device, S("newComputePipelineStateWithDescriptor:completionHandler:"),
+		    (IMP)device_new_compute_descriptor_async, "v@:@@?");
+		class_addMethod(device, S("newComputePipelineStateWithDescriptor:options:completionHandler:"),
+		    (IMP)device_new_compute_descriptor_options_async, "v@:@Q@?");
 		class_addMethod(device, S("newRenderPipelineStateWithDescriptor:completionHandler:"),
 		    (IMP)device_new_render_async, "v@:@@?");
 		class_addMethod(device, S("newRenderPipelineStateWithDescriptor:options:completionHandler:"),
@@ -8010,6 +8309,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("size"), (IMP)heap_size, "Q@:");
 		class_addMethod(c, S("usedSize"), (IMP)heap_used, "Q@:");
 		class_addMethod(c, S("currentAllocatedSize"), (IMP)heap_size, "Q@:");
+		class_addMethod(c, S("allocatedSize"), (IMP)heap_size, "Q@:");
 		class_addMethod(c, S("type"), (IMP)heap_type, "q@:");
 		class_addMethod(c, S("resourceOptions"), (IMP)heap_options, "Q@:");
 		class_addMethod(c, S("storageMode"), (IMP)heap_storage_mode, "Q@:");
