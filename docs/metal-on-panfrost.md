@@ -2419,7 +2419,7 @@ cause was another one (boot 54).
 - **What a function returns inside a struct in a struct** was read as nothing, and an array was refused. 26 functions of VFX have it: `particle_*_vert`
   gets the particle's matrices that way.
 - **A texture, a function or a buffer chosen while the shader runs** (`air_choice.c`): a texture by its number in the table, where Bifrost
-  wants one number for the four pixels, so the choice is unrolled (`chosen_textures()`; `mtl M2: a fragment function chooses its texture while
+  wants one number for the four pixels, so the choice is unrolled (`chosen_textures()`; `mtl M2: a fragment function chooses its texture or image while
   it runs`); for a function or a buffer there is a call for each on a way of its own, four choices deep at most.
 - **Six fragment functions of VFX ended the process**: a colour of two or three halves is filled up to four before the compiler sees it
   (`whole_half_color()`). A vertex function with more than 32 values for the fragment's did the same; it is refused. So did a question about a
