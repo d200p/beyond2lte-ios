@@ -623,7 +623,7 @@ static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
    if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
-       a->function != b->function)
+       a->function != b->function || a->table != b->table || a->table_size != b->table_size)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -1278,10 +1278,17 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    case AIR_PTR_SCRATCH:
       res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
-   case AIR_PTR_CONSTANT_DATA:
-      res = nir_load_constant(&c->b, comps, bits, off, .base = 0, .range = c->nir->constant_data_size,
-                              .align_mul = align);
+   case AIR_PTR_CONSTANT_DATA: {
+      /* S10 port, round 179: the bytes of its own table and no others'. A read at a computed place becomes a choice of all
+       * the places it may look at (b2l_const_table.h), and those were all the tables of the module together. */
+      const unsigned from = ptr.table_size ? ptr.table : 0;
+      nir_def *in_it = nir_src_is_const(nir_src_for_ssa(off)) ?
+                       nir_imm_int(&c->b, (int)((uint32_t)nir_src_as_uint(nir_src_for_ssa(off)) - from)) :
+                       nir_iadd_imm(&c->b, off, -(int64_t)from);
+      res = nir_load_constant(&c->b, comps, bits, in_it, .base = from,
+                              .range = ptr.table_size ? ptr.table_size : c->nir->constant_data_size, .align_mul = align);
       break;
+   }
    case AIR_PTR_FUNCTION_CONSTANT: {
       /* its value is known at pipeline creation, so the load is that value */
       const struct air_constant_value *v = NULL;
@@ -4292,6 +4299,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             nir_def *oa = pa->ptr.offset ? pa->ptr.offset : nir_imm_int(&c->b, 0);
             nir_def *ob = pb->ptr.offset ? pb->ptr.offset : nir_imm_int(&c->b, 0);
             chosen.offset = nir_bcsel(&c->b, pc, oa, ob);
+            if (pa->ptr.table != pb->ptr.table || pa->ptr.table_size != pb->ptr.table_size)
+               chosen.table = chosen.table_size = 0;
             air_set(c, &in->base, air_val_ptr(c, chosen));
             return true;
          }
@@ -8351,6 +8360,7 @@ plan_globals(struct air_ctx *c)
          c->nir->constant_data_size = at + size;
          pl->class = AIR_PTR_CONSTANT_DATA;
          pl->offset = at;
+         pl->size = size;
          pl->has_offset = true;
       } else {
          /* a program-scope variable: private to the invocation, written by
@@ -8391,6 +8401,8 @@ materialise_globals(struct air_ctx *c)
          .class = pl->class,
          .binding = pl->binding,
          .offset = pl->has_offset ? nir_imm_int(&c->b, pl->offset) : NULL,
+         .table = pl->class == AIR_PTR_CONSTANT_DATA ? pl->offset : 0,
+         .table_size = pl->class == AIR_PTR_CONSTANT_DATA ? pl->size : 0,
       };
       air_set(c, &g->base, air_val_ptr(c, p));
    }

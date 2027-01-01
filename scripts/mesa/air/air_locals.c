@@ -102,6 +102,7 @@ place_of(struct air_ctx *c, uint64_t at, const struct air_ptr *p, bool early)
    }
    k->place[k->num] = *p;
    k->place[k->num].offset = NULL;   /* of this translation, which is thrown away */
+   k->place[k->num].table = k->place[k->num].table_size = 0;   /* the next that is into the same data may be in another table */
    l->again |= !early;
    return k->num++;
 }

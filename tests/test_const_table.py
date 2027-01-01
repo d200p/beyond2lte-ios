@@ -9,6 +9,10 @@ of parts, base and alignment; that a place known beforehand becomes plain values
 that a table too large, or a read of nothing, is left and counted. The real NIR and Panfrost's compiler run the same in the
 Mesa workflow (b2l_pass_check.c, check_tables).
 
+Round 179: several tables one after another, each read in its own only, at places made of an index times a struct's size and
+what lies in front of it: the values, how few places are looked at, and an index that has gone round the end of its bits. The
+variants in which one of those is left out have to be noticed.
+
 And patch_bi_unhandled.py: what it looks for has to be there once, it changes nothing the second time, and the operation the
 compiler does not know gives a value in every case.
 """
@@ -27,14 +31,15 @@ NIR = r"""
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
 #define DIV_ROUND_UP(a, b) (((a) + (b) - 1) / (b))
 typedef struct nir_def { unsigned bit_size, num_components; int op; uint64_t v; struct nir_def *s[16]; } nir_def;
-enum { IMM, PLACE, IADD, USHR, ULT, SEL, VEC };
+enum { IMM, PLACE, IADD, USHR, ULT, SEL, VEC, ADD, MUL, SHL, CUT, WIDE };
 typedef struct { nir_def *ssa; } nir_src;
 typedef struct { bool gone; } nir_instr;
 enum { nir_intrinsic_load_constant, nir_intrinsic_load_ubo, nir_metadata_control_flow };
-typedef struct { nir_instr instr; int intrinsic; nir_def def; nir_src src[1]; unsigned base, mul, off; nir_def *now; } nir_intrinsic_instr;
+typedef struct { nir_instr instr; int intrinsic; nir_def def; nir_src src[1]; unsigned base, range, mul, off; nir_def *now; } nir_intrinsic_instr;
 typedef struct { void *constant_data; unsigned constant_data_size; nir_intrinsic_instr *in; unsigned n; } nir_shader;
 typedef struct { nir_shader *shader; int cursor; } nir_builder;
 static inline unsigned nir_intrinsic_base(nir_intrinsic_instr *i) { return i->base; }
+static inline unsigned nir_intrinsic_range(nir_intrinsic_instr *i) { return i->range; }
 static inline unsigned nir_intrinsic_align_mul(nir_intrinsic_instr *i) { return i->mul; }
 static inline unsigned nir_intrinsic_align_offset(nir_intrinsic_instr *i) { return i->off; }
 static inline bool nir_src_is_const(nir_src s) { return s.ssa->op == IMM; }
@@ -51,6 +56,18 @@ static inline nir_def *nir_ushr_imm(nir_builder *b, nir_def *x, unsigned y) { (v
 static inline nir_def *nir_ult(nir_builder *b, nir_def *x, nir_def *y) { (void)b; assert(x->bit_size == y->bit_size); nir_def *d = mk(ULT, 1, 1); d->s[0] = x; d->s[1] = y; return d; }
 static inline nir_def *nir_bcsel(nir_builder *b, nir_def *c, nir_def *x, nir_def *y) { (void)b; assert(c->bit_size == 1 && x->bit_size == y->bit_size); selects++; nir_def *d = mk(SEL, x->bit_size, 1); d->s[0] = c; d->s[1] = x; d->s[2] = y; return d; }
 static inline nir_def *nir_vec(nir_builder *b, nir_def **p, unsigned n) { (void)b; nir_def *d = mk(VEC, p[0]->bit_size, n); for (unsigned i = 0; i < n; i++) { assert(p[i]->bit_size == d->bit_size); d->s[i] = p[i]; } return d; }
+/* the numbers a place is made of */
+typedef struct { nir_def *def; unsigned comp; } nir_scalar;
+enum { nir_op_none, nir_op_iadd, nir_op_imul, nir_op_ishl, nir_op_u2u32, nir_op_i2i32, nir_op_u2u64, nir_op_i2i64 };
+static inline nir_scalar nir_get_scalar(nir_def *d, unsigned c) { return (nir_scalar){ d, c }; }
+static inline bool nir_scalar_is_const(nir_scalar s) { return s.def->op == IMM; }
+static inline uint64_t nir_scalar_as_uint(nir_scalar s) { return s.def->v; }
+static inline int64_t nir_scalar_as_int(nir_scalar s) { const unsigned up = 64 - s.def->bit_size; return (int64_t)(s.def->v << up) >> up; }
+static inline bool nir_scalar_is_alu(nir_scalar s) { return s.def->op >= ADD; }
+static inline int nir_scalar_alu_op(nir_scalar s) { return s.def->op == ADD ? nir_op_iadd : s.def->op == MUL ? nir_op_imul : s.def->op == SHL ? nir_op_ishl : s.def->op == WIDE ? nir_op_u2u32 : nir_op_none; }
+static inline nir_scalar nir_scalar_chase_alu_src(nir_scalar s, unsigned i) { return (nir_scalar){ s.def->s[i], 0 }; }
+static inline nir_def *op2(int op, nir_def *x, nir_def *y) { nir_def *d = mk(op, x->bit_size, 1); d->s[0] = x; d->s[1] = y; return d; }
+static inline nir_def *op1(int op, nir_def *x, unsigned bits) { nir_def *d = mk(op, bits, 1); d->s[0] = x; return d; }
 static nir_intrinsic_instr *current;
 static inline void nir_def_rewrite_uses(nir_def *a, nir_def *b) { assert(a == &current->def && a->bit_size == b->bit_size && a->num_components == b->num_components); current->now = b; }
 static inline bool nir_shader_intrinsics_pass(nir_shader *s, bool (*f)(nir_builder *, nir_intrinsic_instr *, void *), int m, void *data) {
@@ -69,6 +86,11 @@ static uint64_t value(const nir_def *d, uint32_t place) {
  case USHR: return (uint32_t)value(d->s[0], place) >> d->v;
  case ULT: steps++; return value(d->s[0], place) < value(d->s[1], place);
  case SEL: return value(d->s[0], place) ? value(d->s[1], place) : value(d->s[2], place);
+ case ADD: return (uint32_t)(value(d->s[0], place) + value(d->s[1], place));
+ case MUL: return (uint32_t)(value(d->s[0], place) * value(d->s[1], place));
+ case SHL: return (uint32_t)(value(d->s[0], place) << value(d->s[1], place));
+ case CUT: return value(d->s[0], place) & 0xff;
+ case WIDE: return value(d->s[0], place);
  }
  assert(!"a vector"); return 0;
 }
@@ -80,6 +102,7 @@ static nir_shader shader(unsigned size, unsigned n, bool flat) {
  for (unsigned i = 0; i < size; i++) ((uint8_t *)s.constant_data)[i] = flat ? 7 : (uint8_t)rnd(256);
  return s;
 }
+static nir_def *in_now(const nir_shader *s) { return s->in[0].now->s[0]; }
 int main(void) {
  for (unsigned k = 0; k < 3000; k++) {
   const unsigned bits = 8u << rnd(4), per = bits / 8, comps = 1 + rnd(4), apart = 1u << rnd(6), size = per * comps + rnd(400);
@@ -92,7 +115,7 @@ int main(void) {
   used = selects = 0;
   const struct b2l_const_tables t = b2l_const_tables(&s);
   assert(t.reads == 1 && !t.left && in->instr.gone && in->now->op == VEC && !s.constant_data && !s.constant_data_size);
-  assert(known || t.places == (size + apart - 1) / apart);
+  assert(known || t.places == (size - base + apart - 1) / apart);
   if (known || flat) assert(known ? !selects : selects <= 2 * 8 * comps);          /* all the same but the bytes past the end */
   for (unsigned i = 0; i <= last; i++) {
    if (known && i * apart != fixed.v) continue;
@@ -108,6 +131,41 @@ int main(void) {
  { nir_shader s = shader(88, 1, false); used = selects = 0;
    s.in[0] = (nir_intrinsic_instr){ .intrinsic = nir_intrinsic_load_constant, .def = { .bit_size = 16, .num_components = 3 }, .src = { { &place_ } }, .mul = 8 };
    const struct b2l_const_tables t = b2l_const_tables(&s); assert(t.reads == 1 && t.places == 11 && selects <= 30); free(s.in); }
+ /* round 179: three tables in one; each is read at [(index + before) * struct + field] of its own alone */
+ for (unsigned k = 0; k < 4000; k++) {
+  const unsigned per = 1u << rnd(4), one = per * (1 + rnd(9)), n = 2 + rnd(30), lead = 8 * rnd(20), tail = 8 * rnd(20);
+  const unsigned table = one * n, field = per * rnd(one / per), before = rnd(3);
+  nir_shader s = shader(lead + table + tail, 1, false); uint8_t *copy = malloc(s.constant_data_size + 8); memcpy(copy, s.constant_data, s.constant_data_size);
+  used = selects = 0;
+  nir_builder b = { &s, 0 };
+  nir_def *minus = nir_imm_intN_t(&b, (uint32_t)-(int)(before * one), 32), *less = nir_imm_intN_t(&b, (uint32_t)-(int)before, 32);
+  nir_def *size = nir_imm_intN_t(&b, one, 32), *in_it = nir_imm_intN_t(&b, field, 32), *at;
+  const unsigned how = rnd(4);
+  /* (i - before) * one + field; i * one + field - before * one; the same from a smaller index; i * 3 in 8 bits that go round */
+  if (how == 0) at = op2(ADD, op2(MUL, op2(ADD, &place_, less), size), in_it);
+  else if (how == 1) at = op2(ADD, op2(ADD, op2(MUL, size, &place_), in_it), minus);
+  else if (how == 2) at = op2(ADD, op2(MUL, op1(WIDE, op1(CUT, &place_, 8), 32), size), in_it);
+  else at = op2(ADD, op2(MUL, op1(WIDE, op1(CUT, op2(MUL, &place_, nir_imm_intN_t(&b, 3, 32)), 8), 32), size), in_it);
+  s.in[0] = (nir_intrinsic_instr){ .intrinsic = nir_intrinsic_load_constant, .def = { .bit_size = 8 * per, .num_components = 1 },
+   .src = { { at } }, .base = lead, .range = table, .mul = rnd(2) ? per : 1 };
+  const struct b2l_const_tables t = b2l_const_tables(&s);
+  assert(t.reads == 1 && !t.left);
+  if (per > 1) assert(t.places <= n);                                              /* one place a struct */
+  else assert(t.places <= table);
+  for (unsigned i = 0; i < 256; i++) {
+   const uint64_t where = value(at, i); if (where >= table) continue;
+   uint64_t want = 0; for (unsigned j = 0; j < per; j++) want |= (uint64_t)copy[lead + where + j] << (8 * j);
+   assert(value(in_now(&s), i) == want);
+  }
+  free(copy); free(s.in);
+ }
+ /* the index times three goes round in its own 32 bits: nothing but the struct's four bytes may be made of it */
+ { nir_shader s = shader(40, 1, false); uint8_t copy[40]; memcpy(copy, s.constant_data, 40); used = selects = 0; nir_builder b = { &s, 0 };
+   nir_def *at = op2(SHL, op2(MUL, &place_, nir_imm_intN_t(&b, 3, 32)), nir_imm_intN_t(&b, 2, 32));
+   s.in[0] = (nir_intrinsic_instr){ .intrinsic = nir_intrinsic_load_constant, .def = { .bit_size = 32, .num_components = 1 }, .src = { { at } }, .mul = 4, .range = 40 };
+   (void)b2l_const_tables(&s);
+   const uint32_t round = 0x55555556u; assert(value(at, round) == 8);
+   uint32_t want; memcpy(&want, copy + 8, 4); assert(value(in_now(&s), round) == want); free(s.in); }
  /* another operation is not touched; no data, and a table too large, are left and counted, the data too */
  { nir_shader s = shader(16, 2, false); s.in[0] = (nir_intrinsic_instr){ .intrinsic = nir_intrinsic_load_ubo };
    s.in[1] = (nir_intrinsic_instr){ .intrinsic = nir_intrinsic_load_constant, .def = { .bit_size = 32, .num_components = 1 }, .src = { { &place_ } }, .mul = 4 };
@@ -125,9 +183,25 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / "compiler/nir/nir.h").write_text(NIR)
     (tmp / "compiler/nir/nir_builder.h").write_text('#include "nir.h"\n')
     (tmp / "t.c").write_text(TEST)
-    subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(tmp),
-                    "-I", str(ROOT / "scripts/mesa/b2l-target"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
-    print(subprocess.run([str(tmp / "t")], check=True, capture_output=True, text=True).stdout.strip())
+    header = (ROOT / "scripts/mesa/b2l-target/b2l_const_table.h").read_text(encoding="utf-8")
+
+    def run(text):
+        (tmp / "b2l_const_table.h").write_text(text, encoding="utf-8")
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(tmp),
+                        str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+        return subprocess.run([str(tmp / "t")], capture_output=True, text=True)
+
+    done = run(header)
+    assert done.returncode == 0, done.stderr
+    print(done.stdout.strip())
+    for good, bad in (("range != 0 && range < size - base ? range : size - base", "range > size ? 0 : size - base"),       # the next tables too
+                      ("nir_intrinsic_range(in);", "nir_intrinsic_range(in) - 1;"),
+                      ("size, base + first +", "size, first +"),                                       # another table's values
+                      ("apart &= 0u - apart;\n\t\t*first = a * times;", "*first = a * times;"),        # an index gone round
+                      ("((from % apart) + apart) % apart", "from"),                                    # less than nothing in front
+                      ("(uint64_t)i * apart + c", "(uint64_t)i * aligned + c")):                         # one struct's values
+        assert header.count(good) == 1, good
+        assert run(header.replace(good, bad)).returncode != 0, f"not noticed: {bad}"
 
 sys.path.insert(0, str(ROOT / "scripts/mesa/b2l-drm"))
 import patch_bi_unhandled as p
@@ -168,5 +242,5 @@ assert "! -name patch_bi_unhandled.py" in build        # the shaders the phone h
 # binding alone, and it lies inside the zeros
 air = (ROOT / "scripts/mesa/air/air_to_nir.c").read_text(encoding="utf-8")
 assert mtl.count("buffer_size = AIR_NO_BUFFER_BYTES") == 1 and "== AIR_NO_BUFFER_BYTES) {" in mtl
-assert "AIR_NO_BUFFER_BYTES)" in air and "tests/air/*.ll" in build and len(list((ROOT / "tests/air").glob("*.ll"))) == 13
+assert "AIR_NO_BUFFER_BYTES)" in air and "tests/air/*.ll" in build and len(list((ROOT / "tests/air").glob("*.ll"))) == 16
 print("test_const_table: the compiler's patch and the sources ok")

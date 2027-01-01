@@ -74,6 +74,8 @@ struct air_ptr {
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
    const struct air_function *function;   /* AIR_PTR_FUNCTION */
    unsigned beside;                  /* S10 port: a local in memory whose pointers are in slot `beside` - 1; 0: none */
+   unsigned table, table_size;       /* S10 port, round 179: constant data: the one global it is into, its first byte and how
+                                      * many it has; no size: more than one, or not known */
 };
 
 enum air_val_kind {
