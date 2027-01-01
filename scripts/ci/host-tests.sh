@@ -358,6 +358,7 @@ python3 tests/test_function_constants.py
 python3 tests/test_metal_wait.py
 python3 tests/test_metal_left.py
 python3 tests/test_metal_answers.py
+python3 tests/test_sampler_levels.py
 python3 tests/test_shared_buffer.py
 python3 tests/test_visibility.py
 python3 tests/test_air_lod.py

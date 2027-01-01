@@ -793,6 +793,20 @@ object_non_volatile(id self, SEL _cmd, unsigned long state)
 	return 2;                       /* MTLPurgeableStateNonVolatile */
 }
 
+/*
+ * Round 179: whose memory it is (WebKit's GPU process, of every texture of a web page: the page's own process is to be charged with
+ * it). Our kernel's objects belong to the process that made them and cannot be given to another. ANGLE logs the refusal and
+ * goes on; zero, which the missing method answered, says it was done.
+ */
+static int
+object_owner_with_identity(id self, SEL _cmd, unsigned identity)
+{
+	(void)self;
+	(void)_cmd;
+	(void)identity;
+	return KERN_NOT_SUPPORTED;
+}
+
 static uint64_t
 object_resource_id(id self, SEL _cmd)
 {
@@ -1900,10 +1914,24 @@ device_new_texture_nocopy(id self, SEL _cmd, void *bytes, unsigned long length, 
 
 /* ---- samplers and depth-stencil states ---- */
 
+/*
+ * Round 179: an encoder may be given a sampler with other levels to stay between (setFragmentSamplerState:lodMinClamp:lodMaxClamp:
+ * atIndex:). Every WebGL page's textures come that way (ANGLE), and it was not made: they were drawn with no sampler of their own,
+ * whatever filter and edge the page had chosen. Mali's sampler holds the levels, so each pair is a sampler more, and the last few
+ * are kept with the one they were made of.
+ */
+#define SAMPLER_CLAMPED 4
 struct sampler_state {
 	struct base b;
 	struct b2l_mtl_sampler *ms;
+	struct b2l_mtl_sampler_desc desc;
+	struct {
+		struct b2l_mtl_sampler *ms;
+		float lod_min, lod_max;
+	} clamped[SAMPLER_CLAMPED];                     /* under sampler_lock */
+	unsigned next;
 };
+static pthread_mutex_t sampler_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void
 sampler_free(void *p)
@@ -1912,6 +1940,39 @@ sampler_free(void *p)
 	if (s->ms != NULL) {
 		mtl->sampler_release(s->ms);
 	}
+	for (unsigned i = 0; i < SAMPLER_CLAMPED; i++) {
+		if (s->clamped[i].ms != NULL) {
+			mtl->sampler_release(s->clamped[i].ms);
+		}
+	}
+}
+
+/* Under sampler_lock, until the command buffer has its own reference. NULL: none can be made. */
+static struct b2l_mtl_sampler *
+sampler_clamped(struct sampler_state *s, float lod_min, float lod_max)
+{
+	if (lod_min == s->desc.lod_min && lod_max == s->desc.lod_max) {
+		return s->ms;
+	}
+	for (unsigned i = 0; i < SAMPLER_CLAMPED; i++) {
+		if (s->clamped[i].ms != NULL && s->clamped[i].lod_min == lod_min && s->clamped[i].lod_max == lod_max) {
+			return s->clamped[i].ms;
+		}
+	}
+	struct b2l_mtl_sampler_desc desc = s->desc;
+	desc.lod_min = lod_min;
+	desc.lod_max = lod_max;
+	struct b2l_mtl_sampler *ms = mtl->sampler_new(mdev, &desc);
+	if (ms != NULL) {
+		const unsigned i = s->next++ % SAMPLER_CLAMPED;
+		if (s->clamped[i].ms != NULL) {
+			mtl->sampler_release(s->clamped[i].ms);
+		}
+		s->clamped[i].ms = ms;
+		s->clamped[i].lod_min = lod_min;
+		s->clamped[i].lod_max = lod_max;
+	}
+	return ms;
 }
 
 static uint64_t
@@ -1961,6 +2022,7 @@ device_new_sampler(id self, SEL _cmd, id d)
 		return nil;
 	}
 	s->ms = ms;
+	s->desc = desc;
 	return make_object(gSamplerClass, s);
 }
 
@@ -6322,6 +6384,70 @@ set_sampler(id self, SEL _cmd, uint32_t stage, id sampler, unsigned long index)
 	mtl->cmdbuf_set_sampler(mc, stage, (uint32_t)index, ms);
 }
 
+/* Round 179: with other levels than the sampler was made with (sampler_clamped) */
+static void
+set_sampler_clamped(id self, SEL _cmd, uint32_t stage, id sampler, float lod_min, float lod_max, unsigned long index)
+{
+	struct b2l_mtl_cmdbuf *mc = recording(self);
+	if (mc == NULL || mesa_sampler(sampler) == NULL) {
+		set_sampler(self, _cmd, stage, sampler, index);
+		return;
+	}
+	pthread_mutex_lock(&sampler_lock);
+	struct b2l_mtl_sampler *ms = sampler_clamped(state_of(sampler), lod_min, lod_max);
+	mtl->cmdbuf_set_sampler(mc, stage, (uint32_t)index, ms != NULL ? ms : mesa_sampler(sampler));
+	pthread_mutex_unlock(&sampler_lock);
+	static bool said;
+	if (ms == NULL && !__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) {
+		say("%s: no sampler for levels %.2f to %.2f: the one it was made from", sel_getName(_cmd), (double)lod_min, (double)lod_max);
+	}
+}
+
+static void
+set_samplers_clamped(id self, SEL _cmd, uint32_t stage, const id *samplers, const float *lod_min, const float *lod_max,
+    CFRange range)
+{
+	for (CFIndex i = 0; samplers != NULL && lod_min != NULL && lod_max != NULL && i < range.length; i++) {
+		set_sampler_clamped(self, _cmd, stage, samplers[i], lod_min[i], lod_max[i], (unsigned long)(range.location + i));
+	}
+}
+
+static void
+render_vertex_sampler_clamped(id self, SEL _cmd, id sampler, float lod_min, float lod_max, unsigned long index)
+{
+	set_sampler_clamped(self, _cmd, B2L_MTL_VERTEX, sampler, lod_min, lod_max, index);
+}
+
+static void
+render_fragment_sampler_clamped(id self, SEL _cmd, id sampler, float lod_min, float lod_max, unsigned long index)
+{
+	set_sampler_clamped(self, _cmd, B2L_MTL_FRAGMENT, sampler, lod_min, lod_max, index);
+}
+
+static void
+compute_sampler_clamped(id self, SEL _cmd, id sampler, float lod_min, float lod_max, unsigned long index)
+{
+	set_sampler_clamped(self, _cmd, B2L_MTL_COMPUTE, sampler, lod_min, lod_max, index);
+}
+
+static void
+render_vertex_samplers_clamped(id self, SEL _cmd, const id *samplers, const float *lod_min, const float *lod_max, CFRange range)
+{
+	set_samplers_clamped(self, _cmd, B2L_MTL_VERTEX, samplers, lod_min, lod_max, range);
+}
+
+static void
+render_fragment_samplers_clamped(id self, SEL _cmd, const id *samplers, const float *lod_min, const float *lod_max, CFRange range)
+{
+	set_samplers_clamped(self, _cmd, B2L_MTL_FRAGMENT, samplers, lod_min, lod_max, range);
+}
+
+static void
+compute_samplers_clamped(id self, SEL _cmd, const id *samplers, const float *lod_min, const float *lod_max, CFRange range)
+{
+	set_samplers_clamped(self, _cmd, B2L_MTL_COMPUTE, samplers, lod_min, lod_max, range);
+}
+
 static void
 render_vertex_texture(id self, SEL _cmd, id texture, unsigned long index)
 {
@@ -7455,6 +7581,7 @@ register_object_classes(Class device)
 		    (IMP)buffer_new_linear_texture, "@@:@QQQ");
 		class_addMethod(c, S("newTextureWithDescriptor:offset:bytesPerRow:"), (IMP)buffer_new_texture, "@@:@QQ");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
+		class_addMethod(c, S("setOwnerWithIdentity:"), (IMP)object_owner_with_identity, "i@:I");
 		class_addMethod(c, S("isAliasable"), (IMP)object_no, "B@:");
 		class_addMethod(c, S("makeAliasable"), (IMP)resource_make_aliasable, "v@:");
 		class_addMethod(c, S("heap"), (IMP)object_nil, "@@:");
@@ -7506,6 +7633,7 @@ register_object_classes(Class device)
 		class_addMethod(c, S("gpuResourceID"), (IMP)texture_resource_id, "{?=Q}@:");
 		class_replaceMethod(c, S("setLabel:"), (IMP)texture_set_label, "v@:@");
 		class_addMethod(c, S("setPurgeableState:"), (IMP)object_non_volatile, "Q@:Q");
+		class_addMethod(c, S("setOwnerWithIdentity:"), (IMP)object_owner_with_identity, "i@:I");
 		class_addMethod(c, S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), (IMP)texture_replace,
 		    "v@:" REGION "Qr^vQ");
 		class_addMethod(c, S("replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:"),
@@ -7651,6 +7779,12 @@ register_object_classes(Class device)
 		    "v@:r^@{_NSRange=QQ}");
 		class_addMethod(c, S("setVertexSamplerState:atIndex:"), (IMP)render_vertex_sampler, "v@:@Q");
 		class_addMethod(c, S("setFragmentSamplerState:atIndex:"), (IMP)render_fragment_sampler, "v@:@Q");
+		class_addMethod(c, S("setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:"), (IMP)render_vertex_sampler_clamped, "v@:@ffQ");
+		class_addMethod(c, S("setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:"), (IMP)render_fragment_sampler_clamped, "v@:@ffQ");
+		class_addMethod(c, S("setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange:"), (IMP)render_vertex_samplers_clamped,
+		    "v@:r^@r^fr^f{_NSRange=QQ}");
+		class_addMethod(c, S("setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange:"), (IMP)render_fragment_samplers_clamped,
+		    "v@:r^@r^fr^f{_NSRange=QQ}");
 		class_addMethod(c, S("setVertexSamplerStates:withRange:"), (IMP)render_vertex_samplers,
 		    "v@:r^@{_NSRange=QQ}");
 		class_addMethod(c, S("setFragmentSamplerStates:withRange:"), (IMP)render_fragment_samplers,
@@ -7747,6 +7881,9 @@ register_object_classes(Class device)
 		class_addMethod(c, S("setTextures:withRange:"), (IMP)compute_textures, "v@:r^@{_NSRange=QQ}");
 		class_addMethod(c, S("setSamplerState:atIndex:"), (IMP)compute_sampler, "v@:@Q");
 		class_addMethod(c, S("setSamplerStates:withRange:"), (IMP)compute_samplers, "v@:r^@{_NSRange=QQ}");
+		class_addMethod(c, S("setSamplerState:lodMinClamp:lodMaxClamp:atIndex:"), (IMP)compute_sampler_clamped, "v@:@ffQ");
+		class_addMethod(c, S("setSamplerStates:lodMinClamps:lodMaxClamps:withRange:"), (IMP)compute_samplers_clamped,
+		    "v@:r^@r^fr^f{_NSRange=QQ}");
 		class_addMethod(c, S("setThreadgroupMemoryLength:atIndex:"), (IMP)compute_threadgroup_memory, "v@:QQ");
 		class_addMethod(c, S("dispatchThreadgroups:threadsPerThreadgroup:"), (IMP)compute_dispatch_groups,
 		    "v@:" SIZE SIZE);

@@ -2507,3 +2507,17 @@ out: `b2l_bindless=0` among the boot arguments**; the pipelines are refused then
 `tests/test_bindless.py` computes 20,000 made-up offsets both ways; `tests/air/bindless.ll` is such a shader of ours, run by the Mesa workflow. Apple's own
 pair was drawn on a computer with a driver that only writes down what is bound: each of nine draws had its mesh's three buffers and its texture. It has not
 been seen on the phone: whether the city's data arrives is another question.
+
+### Round 179: a web page's samplers, and whose memory a texture is
+
+Two messages the logs up to boot 196 show asked of our classes and not made, both by WebKit's GPU process, never by Maps:
+
+- `-setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:` (and its kin for a vertex function, for a kernel and for several at once). ANGLE, which
+  draws WebGL, sends every texture's sampler this way and no other. It was answered with nothing, so a page's textures were read with the
+  default sampler whatever filter and edge the page had set. Mali's sampler holds the levels itself: one is made for each pair of them, the last
+  four are kept with the sampler they came from (`sampler_clamped()`, `tests/test_sampler_levels.py`).
+- `-setOwnerWithIdentity:`, by which the memory of a page's textures is charged to the page's process. Our kernel's objects stay with the process that
+  made them, so it is refused (`KERN_NOT_SUPPORTED`): zero, the answer until now, means done. ANGLE logs the refusal (`setOwnerWithIdentity failed with`)
+  and goes on, WebGPU does not look at it. What a page holds in the GPU is counted against WebKit's GPU process, as before.
+
+`-bitCodeHash` is there since round 172.
