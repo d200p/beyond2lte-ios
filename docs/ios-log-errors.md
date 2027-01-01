@@ -56,8 +56,13 @@ is made again when it is needed.)
   bursts for want of an activation (9), PerfPowerServices (8). Nothing was changed.
 - `com.apple.intelligenceflow.toolbox.update` starts every five or six minutes for as long as the phone is on (49 times in boot 190), says "Device ineligible" and is
   given back unfinished: about a second and a half of a processor each time. Apple Intelligence is for Apple's phones; left.
-- The voices (`SiriAUSP`, `MauiAUSP`, `KonaSynthesizer`, `MacinTalkAUSP`): some 25 ends by launchd in the first 75 s of a start (namespace 7, code 3). They have
-  a few seconds to say that they are there, and the phone is still starting. iOS asks again, and from then on they stay (26 hours in boot 197).
+- The voices (`SiriAUSP`, `MauiAUSP`, `KonaSynthesizer`, `MacinTalkAUSP`), ended by launchd (namespace 7, code 3) 25 times in the first 76 s of boot 197: too slow, not
+  refused. launchd gives an extension 5 s to open its door (`ExtensionWatchdog` in its own settings), and all 25 were ended 5.03 to 7.34 s after they were
+  launched, none sooner. axassetsd asks for the four of them while everything starts: "Hello, I'm launching" came after 1.9 to 4.9 s there, and after 0.14 to
+  0.24 s on a quiet phone (boot 175, 1381 s). It asks again until they stand; from 77 s on they stayed, 26 hours. No line of the kernel (`B2L MISS`, the
+  sandbox) names them. The list of voices is whole at some 108 s: 112 of `KonaSynthesizer`'s, which need no download, and 73 of Siri's; `MauiAUSP`,
+  `MacinTalkAUSP` and `SiriAUSP` bring none. Nobody has heard one of them on this phone yet. Left: launchd knows a longer time for
+  one service (`_LaunchWatchdogTimeOut`), which would have to be written in the system volume.
 
 ## Not followed to the end
 

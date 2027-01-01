@@ -73,7 +73,8 @@ are written whole), and several calls in the same moment sharing one.
   (`B2LSensors.cpp`). To read: no `B2L CRASH: analyticsd`.
 - **`AppleVisionProApp`**, once, when iOS warms it up: RealityKit, which wants functions of Metal that are not there (`-reflectionWithOptions:`).
   It is for who owns that device. Left.
-- **`MauiAUSP`, `KonaSynthesizer`** (LIBXPC 3) and the metrics' extensions (RunningBoard, 15): put away by iOS when they had done. No fault.
+- **`MauiAUSP`, `KonaSynthesizer`** (LIBXPC 3): said here to be put away when they had done. They are not: launchd ends them for being slow to start
+  while the phone starts (round 179, `ios-log-errors.md`). The metrics' extensions (RunningBoard, 15) are put away by iOS when they have done. No fault.
 - **`peakpowermanager`** ends with 1 at every start of its own: it finds none of the hardware by which an iPhone limits its peaks. Left.
 
 ## Boot 175: every application opened once
