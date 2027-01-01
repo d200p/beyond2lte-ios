@@ -146,7 +146,10 @@ def run(tmp, texts, quiet):
     exe = tmp / "driver_test"
     subprocess.run(["cc", *FLAGS, "-I", str(tmp), "-I", str(TESTS), "-I", str(DEV / "mfc"), str(TESTS / "driver_test.c"), str(tmp / "block.c"),
                     str(tmp / "decoder.c"), str(tmp / "encoder.c"), "-o", str(exe)], check=True)
-    return subprocess.run([str(exe)], capture_output=quiet).returncode
+    try:
+        return subprocess.run([str(exe)], capture_output=quiet, timeout=90 if quiet else 600).returncode
+    except subprocess.TimeoutExpired:           # a broken one may wait for ever for what it broke: that is noticed too (the whole one takes seconds)
+        return 1
 
 
 with tempfile.TemporaryDirectory() as tmp:
