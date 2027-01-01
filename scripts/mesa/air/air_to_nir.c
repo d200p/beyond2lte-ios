@@ -3036,18 +3036,12 @@ location_index(struct air_ctx *c, const struct air_md *node, unsigned most, uint
    return PLACE_FOUND;
 }
 
+/* A buffer, a texture or a sampler: its place is declared, and the pointer that names it is OUT; NULL when the node is none of these.
+ * (Round 179: an argument, PARAM, or a variable of the program that Metal binds like one, which has no parameter.) */
 static bool
-translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
+translate_resource(struct air_ctx *c, const struct air_md *node, const struct air_type *t, unsigned param, struct air_val **out)
 {
-   uint64_t param;
-   if (!md_int(node, 0, &param))
-      return air_error(c, "interface: an input without a parameter number");
-   if (param >= c->fn->num_args)
-      return air_error(c, "interface: input for parameter %u of %u", (unsigned)param,
-                       c->fn->num_args);
-   const struct air_type *t = c->fn->args[param].type;
-
-   /* resources */
+   *out = NULL;
    if (md_key(node, "air.buffer") >= 0) {
       uint64_t as = 0, index = 0, size = 0;
       /* AIR before 2.4 (MapKit's Clear::clear_vertex, Metal 2.3 for iOS 14)
@@ -3090,18 +3084,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       }
       if (place == PLACE_FOUND)
          add_resource(c, rk, index, size, read, write, param, node);
-      c->params[param] = air_val_ptr(c, p);
+      *out = air_val_ptr(c, p);
       return true;
-   }
-
-   if (md_key(node, "air.indirect_buffer") >= 0) {
-      /* S10 port (round 122): a set of resources this pipeline does not have
-       * has no members to read, and must not be refused for their kinds. */
-      if (md_gated_off(c, node)) {
-         c->params[param] = absent_val(c, t, 16);
-         return true;
-      }
-      return translate_argument_buffer(c, node, param);
    }
 
    if (md_key(node, "air.texture") >= 0) {
@@ -3125,7 +3109,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       for (unsigned i = 0; place == PLACE_FOUND && i < p.handles; i++)
          add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + i, 0,
                       sample || read, write, param, node);
-      c->params[param] = air_val_ptr(c, p);
+      *out = air_val_ptr(c, p);
       return true;
    }
 
@@ -3138,9 +3122,39 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
                            .handles = location_count(node) };
       for (unsigned i = 0; place == PLACE_FOUND && i < p.handles; i++)
          add_resource(c, AIR_RESOURCE_SAMPLER, index + i, 0, true, false, param, node);
-      c->params[param] = air_val_ptr(c, p);
+      *out = air_val_ptr(c, p);
       return true;
    }
+
+   return true;
+}
+
+static bool
+translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
+{
+   uint64_t param;
+   if (!md_int(node, 0, &param))
+      return air_error(c, "interface: an input without a parameter number");
+   if (param >= c->fn->num_args)
+      return air_error(c, "interface: input for parameter %u of %u", (unsigned)param,
+                       c->fn->num_args);
+   const struct air_type *t = c->fn->args[param].type;
+
+   if (md_key(node, "air.indirect_buffer") >= 0) {
+      /* S10 port (round 122): a set of resources this pipeline does not have
+       * has no members to read, and must not be refused for their kinds. */
+      if (md_gated_off(c, node)) {
+         c->params[param] = absent_val(c, t, 16);
+         return true;
+      }
+      return translate_argument_buffer(c, node, param);
+   }
+
+   /* resources */
+   if (!translate_resource(c, node, t, param, &c->params[param]))
+      return false;
+   if (c->params[param])
+      return true;
 
    /* A TILE SHADER's imageblock. Named here rather than left to the catch-all
     * at the end of this function, because that one printed "interface: input
@@ -8215,11 +8229,79 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
    }
 }
 
+/* S10 port, round 179: A RESOURCE THAT IS A VARIABLE OF THE PROGRAM. Metal lets a shader declare `constant texture2d<half> ramp
+ * [[texture(10)]];' outside of any function, and binds it where an argument of that number would be. iOS 27's wallpapers do so
+ * (Ajisai's and Jurin's textures). The module lists them by name, each with a node that is an argument's but for its number, -1:
+ *
+ *   !air.global_bindings = !{!30, ...}
+ *   !30 = !{!"air.global_binding", ptr addrspace(2) @ramp, !31}
+ *   !31 = !{i32 -1, !"air.texture", !"air.location_index", i32 10, i32 1, !"air.sample", ...}
+ *
+ * The variable holds the handle, so it is a slot with that in it. One that no instruction names is not declared: each function's
+ * module has those of its whole file. False: refused; a variable that is none of these is left without a plan. */
+static bool
+plan_global_binding(struct air_ctx *c, unsigned i, struct air_uses **uses)
+{
+   const struct air_global *g = c->m->globals[i];
+   const struct air_named_md *n = named_md(c->m, "air.global_bindings");
+   const struct air_md *node = NULL;
+   for (unsigned k = 0; k < (n ? n->num_ops : 0) && !node; k++) {
+      const struct air_md *b = n->ops[k];
+      if (b && b->kind == AIR_MD_NODE && b->num_ops > 2 && b->ops[1] && b->ops[1]->kind == AIR_MD_VALUE &&
+          b->ops[1]->value == &g->base && b->ops[2] && b->ops[2]->kind == AIR_MD_NODE)
+         node = b->ops[2];
+   }
+   if (!node)
+      return true;
+   struct air_global_plan *pl = &c->global_plan[i];
+   if (!*uses)
+      *uses = uses_of_module(c->mem_ctx, c->m);
+   if (*uses && (*uses)->first[g->base.id] == (*uses)->first[g->base.id + 1]) {
+      pl->skip = true;
+      return true;
+   }
+   const struct air_type *t = g->value_type;
+   while (t && t->kind == AIR_TYPE_STRUCT && t->num_members)
+      t = t->members[0];
+   struct air_val *v = NULL;
+   struct air_shader_info *info = c->info;
+   const unsigned had = info->num_resources;
+   if (t && t->kind == AIR_TYPE_POINTER && !translate_resource(c, node, t, ~0u, &v))
+      return false;
+   /* two files of one program that declare the same one have a variable each */
+   for (unsigned k = 0; k < had && info->num_resources == had + 1; k++) {
+      struct air_resource *a = &info->resources[k], *b = &info->resources[had];
+      if (a->kind != b->kind || a->index != b->index || a->argbuf_set != ~0u)
+         continue;
+      a->read |= b->read;
+      a->write |= b->write;
+      info->num_resources = had;
+   }
+   if (!v || v->ptr.class == AIR_PTR_SHARED)
+      return air_error(c, "interface: %s, a variable of the program that the pipeline binds, is no buffer, texture or sampler",
+                       g->base.name ? g->base.name : "a global");
+   pl->class = AIR_PTR_SLOT;
+   pl->binding = new_slot(c, g->value_type, NULL);
+   struct air_val **cell = slot_cell(c, pl->binding, 0, NULL);
+   if (!cell)
+      return air_error(c, "interface: %s, a variable of the program that the pipeline binds, holds no pointer",
+                       g->base.name ? g->base.name : "a global");
+   *cell = v;
+   return true;
+}
+
 static void
 plan_globals(struct air_ctx *c)
 {
    c->global_plan = rzalloc_array(c->mem_ctx, struct air_global_plan,
                                   MAX2(c->m->num_globals, 1));
+   /* before the samplers the shader declares itself, whose places come after those the pipeline binds */
+   struct air_uses *of_bindings = NULL;
+   for (unsigned i = 0; i < c->m->num_globals; i++) {
+      if (c->m->globals[i]->externally_initialized && !plan_global_binding(c, i, &of_bindings))
+         return;
+   }
+   ralloc_free(of_bindings);
    for (unsigned i = 0; i < c->m->num_globals; i++) {
       struct air_global_plan *pl = &c->global_plan[i];
       const struct air_global *g = c->m->globals[i];
@@ -8233,6 +8315,8 @@ plan_globals(struct air_ctx *c)
          continue;
       }
 
+      if (pl->skip || pl->class != AIR_PTR_NONE)
+         continue;      /* plan_global_binding */
       if (g->externally_initialized) {
          int idx = function_constant_index(c, g);
          if (idx < 0) {
