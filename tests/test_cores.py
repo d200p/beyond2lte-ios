@@ -149,7 +149,8 @@ static void xnu()
 	running = 0;
 }
 static bool scheduler_stuck;
-static void IOSleep(unsigned ms) { now += ms * 1000000ull; if (!scheduler_stuck) xnu(); }
+static bool busy;      /* the governor has work for them as soon as they are gone */
+static void IOSleep(unsigned ms) { now += ms * 1000000ull; if (!scheduler_stuck) xnu(); if (busy && ms == 1000) { b2l_cores_want(false); xnu(); } }
 
 static void header()
 {
@@ -193,7 +194,9 @@ int main()
 	pristine = false; assert(!b2l_cores_trial() && asks == 0); pristine = true;
 	power = 0x0f; assert(!b2l_cores_trial() && asks == 0); power = 0xff;
 	late = 3000; log_n = 0;
-	assert(b2l_cores_trial() && asks == 6 && online == 0xff && power == 0xff && said("gone and back three times") && said("power while they were down: 0xf\n"));
+	assert(b2l_cores_trial() && asks == 6 && online == 0xff && power == 0xff && said("gone and back three times") && said("power while they were down: 0xf, seen 3 times of 3\n"));
+	/* work that wants them back before the look: nothing is said of their power (boot 202 said "NOT TAKEN AWAY" of processors that ran) */
+	busy = true; log_n = 0; asks = 0; assert(b2l_cores_trial() && asks == 6 && said("down: 0x0, seen 0 times of 3 (work had them back") && !said("NOT TAKEN")); busy = false;
 	assert(cores_kept_power == 0 && cores_gone == 0 && regs[0x15870200] == 0);
 	/* the same thing asked for twice is asked of XNU once; the boot processor and the little ones never go */
 	asks = 0; b2l_cores_want(true); b2l_cores_want(true); assert(asks == 1); xnu(); assert(online == 0x0f && power == 0x0f && cores_gone == 0xf0);
@@ -256,6 +259,7 @@ BROKEN = [
     ("again", "the monitor asked once", "== -4 || result == -5", "== -400 || result == -500"),
     ("again", "what it reads not written out", " || !b2l_prepare_cpu_start(target)", ""),
     ("state", "down without a trial", "    if (!__atomic_load_n(&cores_allowed, __ATOMIC_ACQUIRE)) return;\n", ""),
+    ("state", "looked at when they run again", "if (__atomic_load_n(&cores_gone, __ATOMIC_ACQUIRE) == (B2L_CORES_ALL & ~B2L_CORES_DARK)) {", "if (true) {"),
     ("state", "a trial on another chip's registers", "    if (power != B2L_CORES_ALL) return false;", "    if (power == 1) return false;"),
 ]
 for where, what, old, new in BROKEN:

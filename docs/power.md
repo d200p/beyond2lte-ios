@@ -702,3 +702,18 @@ app, backboardd and the GPU's queue run beside each other, and losing three core
 the very thing the guard is for, and this phone's cell, worn to 2250 of 3300 mAh, already fell to 2995 mV at 2.9 A and went dark on 29 December. A guard that
 does not work shows as nothing until the phone goes off. So the large cluster stays at 2080 MHz, and there is no `b2l_cpu_2730`. The next step, if ever: read
 the block's registers with the cluster awake, see whether the boot chain left the warning on, and only then write.
+
+## Round 183: six hours in the dark with build 169, and what the panel was worth
+
+Boot 202, no cable from about 15:03 to 20:51 on 2 January 2027, the display lit four times for a few minutes: 100 to 81 %, 3.3 % an hour of a cell that
+holds 2449 of its 3273 mAh. In eleven stretches of half an hour **308 mW** on average (297 to 333). Build 166 drew 305 over 22 hours.
+
+- **The panel without power is worth nothing that the gauge sees.** It works (tried three ways, back as it was), and the sum is what it was with the
+  panel only asleep. The fall seen on boot 200 (513 to 423 mW) was Spotlight coming to the end of its work at the same time.
+- **The programs are not the matter either.** The processors were busy 134 ms a second (build 166: 160), for some 45 of the 308 mW by the
+  difference between the mean (74 mA) and the lowest reading of each stretch (61 to 64 mA). The other 260 are there with nothing running.
+- **Writes** in the dark fell from 305 to 190 MB an hour: akd 56, the kernel 42, cfprefsd 30, launchd 13.
+- "NOT TAKEN AWAY: they only wait" (`B2L CORES`) was no fault of the processors: work had called them back before the trial looked. The row says now
+  how many of its three looks found them gone. The running count, "power still on when wanted back: 0x0", is the one that proves it.
+
+So the next step in the dark is the phone's own sleep (`sleep 60`, above), not one more block.

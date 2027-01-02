@@ -236,6 +236,7 @@ extern "C" bool b2l_cores_trial(void)
     }
     if (!coresMap()) return false;
     uint32_t power = 0, after = 0;
+    unsigned looked = 0;
     for (unsigned i = 0; i < MAX_CPUS; ++i) power |= (uint32_t)b2l_core_has_power(&cores_io, i) << i;
     b2l_diag_record("B2L CORES: processors with power: 0x%x (all eight run); the four larger ones go down for a second, three times\n", power);
     if (power != B2L_CORES_ALL) return false;       /* not the words this thinks they are */
@@ -246,7 +247,11 @@ extern "C" bool b2l_cores_trial(void)
         IOSleep(1000);
         power = 0;
         for (unsigned c = 0; c < MAX_CPUS; ++c) power |= (uint32_t)b2l_core_has_power(&cores_io, c) << c;
-        after |= power;
+        /* Work that came meanwhile has them back (b2l_cores_want from the governor): then there is nothing to look at (round 183). */
+        if (__atomic_load_n(&cores_gone, __ATOMIC_ACQUIRE) == (B2L_CORES_ALL & ~B2L_CORES_DARK)) {
+            after |= power;
+            looked++;
+        }
         const uint64_t before = mach_absolute_time();
         b2l_cores_want(false);
         const bool up = coresAre(0, 3000);
@@ -261,8 +266,9 @@ extern "C" bool b2l_cores_trial(void)
         }
         IOSleep(500);
     }
-    b2l_diag_record("B2L CORES: gone and back three times, back in %llu us at most; power while they were down: 0x%x%s\n",
-        cores_slowest / 1000, after, (after & ~B2L_CORES_DARK) != 0 ? " (NOT TAKEN AWAY: they only wait)" : "");
+    b2l_diag_record("B2L CORES: gone and back three times, back in %llu us at most; power while they were down: 0x%x, seen %u times of 3%s\n",
+        cores_slowest / 1000, after, looked, (after & ~B2L_CORES_DARK) != 0 ? " (NOT TAKEN AWAY: they only wait)" :
+        looked == 0 ? " (work had them back each time before the look)" : "");
     return true;
 }
 
