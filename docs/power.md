@@ -623,7 +623,7 @@ Programs that stay stopped while the kernel goes on: after 100 s the note is wri
     B2L SLEEP: a day: asleep 21000 s of 30000 in the dark on the battery, 96 times (80 to the end, 14 the network); iOS had nothing against it for 29800; 190 mW asleep, 320 awake in the dark
     B2L SLEEP: SWITCHED OFF: ...                                                  and why
 
-(The numbers are made up: it has not run yet.) The gauge is read every 20 s, for the whole phone: a sleep below 20 s may have no reading in it. `before` is the mean of
+(The numbers are made up.) The gauge is read every 20 s, for the whole phone: a sleep below 20 s may have no reading in it. `before` is the mean of
 the last three in the dark, `after` the first one 10 to 30 s after the wake. Sixty of these lines a day at most; the sum once in 24 h, and on the console at
 any time. It is kept with the sleep off as well: "iOS had nothing against it for" is how long powerd let the phone go to sleep.
 
@@ -717,3 +717,8 @@ holds 2449 of its 3273 mAh. In eleven stretches of half an hour **308 mW** on av
   how many of its three looks found them gone. The running count, "power still on when wanted back: 0x0", is the one that proves it.
 
 So the next step in the dark is the phone's own sleep (`sleep 60`, above), not one more block.
+
+**The first one** (boot 203, build 169, `sleep 60`): the root domain stopped the programs 711 s after the start and the platform waited 22 s, because iOS
+had an alarm in 24. They went on by themselves, Wi-Fi as it was, nobody ended, and the display came on at the next key. iOS had nothing against a sleep
+for 882 of the 1002 s in the dark. What it saves is not known from it: one reading, with the phone still at its work after the start. Stopping the programs
+can take away the 45 mW that they cost and no more; the rest needs the chip asleep with them (`sleep 60 chip`), which has not run yet.
