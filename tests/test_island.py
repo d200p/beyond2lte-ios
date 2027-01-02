@@ -95,7 +95,7 @@ static id r_view(id s, SEL c) { (void)c; return s->one; }
 static struct island_rect u_rect(id s, SEL c) { (void)c; return (struct island_rect){ s->v[0], s->v[1], s->v[2], s->v[3] }; } static double u_alpha(id s, SEL c) { (void)c; return s->alpha; } static void u_fade(id s, SEL c, double a) { (void)c; s->alpha = a; }
 static int within, animated, still; static void u_dirty(id s, SEL c) { (void)c; s->dirty++; } static void u_lay(id s, SEL c) { (void)c; s->laid++; animated += within == 1; still += within == 2; }
 static id b_region(id s, SEL c, id n) { (void)c; NEED(CFEqual(n, CFSTR("trailing"))); return s->one; }
-static struct island_rect avoided; static int avoids; static id avoid_settings; static unsigned long avoid_options; static id patch, a_shape, switcher, drawn_on; static struct island_rect s_handle(id o, SEL c, long role, id layout) { (void)o; (void)c; NEED(role == 1 && layout == a_shape); return (struct island_rect){ 158.5, 0, 76, 54 }; } static struct island_drawn drawn; static void g_drawn(id o, SEL c, struct island_drawn how) { (void)c; drawn_on = o; drawn = how; }
+static struct island_rect avoided; static int avoids; static id avoid_settings; static unsigned long avoid_options; static id patch, a_shape, switcher, drawn_on; static struct island_rect s_handle(id o, SEL c, long role, id layout) { (void)o; (void)c; NEED(role == 1 && layout == a_shape); return (struct island_rect){ 158.5, 0, 76, 54 }; } static struct island_drawn drawn; static bool painted(void) { NEED(drawn.style >= 0 && drawn.style <= 3); return drawn.style != 1 || drawn.flag || drawn.cloning != 0; } static void g_drawn(id o, SEL c, struct island_drawn how) { (void)c; drawn_on = o; drawn = how; }
 static void b_avoid(id s, SEL c, struct island_rect f, id st, unsigned long o) { (void)s; (void)c; avoided = f; avoid_settings = st; avoid_options = o; avoids++; }
 static void a_try(id s, SEL c, id st, bool cur, island_block b, id done) { (void)s; (void)c; NEED(st && cur && !done); within = 1; b(); within = 0; } static void u_without(id s, SEL c, island_block b) { (void)s; (void)c; within = 2; b(); within = 0; }
 #define PLACE "{CGRect={CGPoint=dd}{CGSize=dd}}"
@@ -183,8 +183,8 @@ int main(void)
 	avoid(121.5, TOP, 150, SH, spring, 0); bar->v[2] = 852; avoid(700, 100, SH, 150, spring, 0); NEED(region->c[0] == 0 && avoided.x == 700 && avoided.width == SH); bar->v[2] = 393;        /* on its side */
 	/* the black patch in the middle is never drawn; the shapes are, as iOS says */
 	{ const struct island_drawn black = { 2, 1, true }; island_curtain_fn draw = CALL(island_curtain_fn, patch, "setRenderingConfiguration:");
-	  draw(patch, "setRenderingConfiguration:", black); NEED(drawn_on == patch && drawn.style == 0 && drawn.cloning == 0 && !drawn.flag); draw(a_shape, "setRenderingConfiguration:", black); NEED(drawn_on == a_shape && drawn.style == 2 && drawn.cloning == 1 && drawn.flag);
-	  words[0] = 0; clock_ns += 1100000000ull; draw(patch, "setRenderingConfiguration:", black); NEED(drawn_on == patch && drawn.style == 2 && drawn.flag); words[0] = 1; clock_ns += 1100000000ull; draw(patch, "setRenderingConfiguration:", black); NEED(drawn.style == 0); asked = 1; }
+	  draw(patch, "setRenderingConfiguration:", black); NEED(drawn_on == patch && !painted()); draw(a_shape, "setRenderingConfiguration:", black); NEED(drawn_on == a_shape && drawn.style == 2 && drawn.cloning == 1 && drawn.flag);
+	  words[0] = 0; clock_ns += 1100000000ull; draw(patch, "setRenderingConfiguration:", black); NEED(drawn_on == patch && drawn.style == 2 && drawn.flag); words[0] = 1; clock_ns += 1100000000ull; draw(patch, "setRenderingConfiguration:", black); NEED(!painted()); asked = 1; }
 	/* over an app no room for an iPad's handle: nothing at all, which put together with the island leaves the island */
 	{ island_handle_fn handle = CALL(island_handle_fn, switcher, "statusBarAvoidanceFrameForLayoutRole:layoutState:"); struct island_rect h = handle(switcher, "s", 1, a_shape); NEED(h.x > 1e300 && h.y > 1e300 && h.width == 0 && h.height == 0);
 	  words[0] = 0; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.x == 158.5 && h.width == 76 && h.height == 54); words[0] = 1; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.width == 0); asked = 1; }
@@ -245,7 +245,8 @@ for old, new in [
     ('object_getClass(self) == island_curtain_class && island_now()->on', 'false'),
     ('object_getClass(self) == island_curtain_class && ', ''),
     ('island_curtain_class && island_now()->on', 'island_curtain_class'),
-    ('how = (struct island_drawn){ 0, 0, false };', 'how.style = 1;'),
+    ('how = (struct island_drawn){ 1, 0, false };', 'how.style = 1;'),
+    ('how = (struct island_drawn){ 1, 0, false };', 'how = (struct island_drawn){ 0, 0, false };'),
     ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return false ? (struct island_rect){ __builtin_inf()'),
     ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return true ? (struct island_rect){ __builtin_inf()'),
 ]:

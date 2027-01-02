@@ -2251,7 +2251,7 @@ static unsigned wifi_rx_ready;                  /* mode 22: the firmware took re
  */
 static struct b2l_cell wifi_cell;
 static int wifi_cell_on;
-static unsigned wifi_cell_sent, wifi_cell_not_sent;
+static unsigned wifi_cell_sent, wifi_cell_not_sent, wifi_cell_last;    /* what the firmware says of our frames; the last word that was not 0 */
 
 static int
 wifi_cell_event(uint32_t type, uint32_t status, const uint8_t *packet, unsigned length)
@@ -2261,7 +2261,10 @@ wifi_cell_event(uint32_t type, uint32_t status, const uint8_t *packet, unsigned 
         return 1;
     }
     if (type == 60) {                           /* WLC_E_ACTION_FRAME_COMPLETE */
-        if (status) wifi_cell_not_sent++;
+        if (status) {                           /* 2: nobody acknowledged it, which nobody does with a frame to everybody */
+            wifi_cell_not_sent++;
+            wifi_cell_last = status;
+        }
         else wifi_cell_sent++;
         return 1;
     }
@@ -4839,7 +4842,7 @@ wifi_cell_trial(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_
     memset(&wifi_cell, 0, sizeof(wifi_cell));
     memcpy(wifi_cell.self, spa, 6);
     wifi_cell.channel = channel;
-    wifi_cell_sent = wifi_cell_not_sent = 0;
+    wifi_cell_sent = wifi_cell_not_sent = wifi_cell_last = 0;
     j.rx_read = last->d2h_write[2] < wifi_rings[4].items ? last->d2h_write[2] : 0;      /* as a join begins (wifi_host_join) */
     j.tx_seen = last->d2h_write[1] < wifi_rings[3].items ? last->d2h_write[1] : 0;
     wifi_cpl_skip(0, j.tx_seen);
@@ -4929,8 +4932,8 @@ wifi_cell_trial(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_
         if (us / 5000000u > said) {
             said = (unsigned)(us / 5000000u);
             wlog("airdrop: %u s: heard %u action frames: %u short, %u long, %u not Apple's, %u not read; %u stations; of ours %u taken, %u "
-                "sent, %u not, %u refused; %u data frames\n", said * 5, wifi_cell.action, wifi_cell.psf, wifi_cell.mif, wifi_cell.others,
-                wifi_cell.malformed, wifi_cell.peers, taken, wifi_cell_sent, wifi_cell_not_sent, refused, j.rx_cmplt);
+                "sent, %u not (%u), %u refused; %u data frames\n", said * 5, wifi_cell.action, wifi_cell.psf, wifi_cell.mif, wifi_cell.others,
+                wifi_cell.malformed, wifi_cell.peers, taken, wifi_cell_sent, wifi_cell_not_sent, wifi_cell_last, refused, j.rx_cmplt);
         }
         delay_for_interval(3, NSEC_PER_MSEC);
     }

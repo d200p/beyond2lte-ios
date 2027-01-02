@@ -69,7 +69,9 @@ python3 tests/test_wifi_gen1.py #105
 python3 tests/test_mfc_session.py #140
 python3 tests/test_apfs_rw.py #300
 python3 tests/test_apfs_rw.py broken #150
-python3 tests/test_mfc_driver.py #200
+python3 tests/test_mfc_driver.py 1/3 #200
+python3 tests/test_mfc_driver.py 2/3 #200
+python3 tests/test_mfc_driver.py 3/3 #200
 python3 tests/test_apfs_volume.py #133
 python3 tests/test_grow_volume.py
 python3 tests/test_shub.py #250

@@ -119,7 +119,10 @@ typedef void (*island_containers_fn)(id self, SEL cmd, id preferences, id contro
 typedef void (*island_provided_fn)(id self, SEL cmd, id view, id around, struct island_rect frame, bool animated);
 typedef void (*island_avoid_fn)(id self, SEL cmd, struct island_rect frame, id settings, unsigned long options);
 typedef id (*island_region_fn)(id self, SEL cmd, id name);
-struct island_drawn { long style, cloning; bool flag; };        /* SBSystemApertureContainerRenderingConfiguration; all 0: nothing is drawn */
+/* SBSystemApertureContainerRenderingConfiguration, as -[_SBSystemApertureGainMapView setRenderingConfiguration:] takes it: style 0 is the plain
+ * black shape ("gainBorderRenderFill"), 1 no layer of its own ("none") and a black view only with the flag, 2 and 3 more of them. So nothing
+ * is drawn with 1, 0, false, which is what iOS gives a view it puts away; all 0 is black (build 169: a black patch for ever). */
+struct island_drawn { long style, cloning; bool flag; };
 typedef void (*island_curtain_fn)(id self, SEL cmd, struct island_drawn how);
 typedef struct island_rect (*island_handle_fn)(id self, SEL cmd, long role, id layout);
 
@@ -340,7 +343,7 @@ static void
 island_curtain(id self, SEL cmd, struct island_drawn how)
 {
 	if (object_getClass(self) == island_curtain_class && island_now()->on) {
-		how = (struct island_drawn){ 0, 0, false };
+		how = (struct island_drawn){ 1, 0, false };
 	}
 	island_curtain_original(self, cmd, how);
 }

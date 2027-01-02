@@ -27,7 +27,9 @@ Round 182, from the user's pictures of boot 200 on a white page. iOS covers an i
 something; here it lay over the Wi-Fi and battery icons. And over every app iOS leaves room for the handle an iPad's windows have: with an
 iPhone's slot in the middle it makes no difference, with ours the two together were 54 points high and 76 wide at least. So an island at rest
 looked like a small one (the icons stood 33 points to the left in every app, always) and a small one like one that opens (they moved by three
-quarters of the way, and the battery was half under the pill). The sensor's width must not be changed on the running phone: iOS keeps what it
+quarters of the way, and the battery was half under the pill). In build 169
+the patch was there for ever instead: a rendering configuration of zeroes is the plain black shape, and nothing at all is style 1 without its
+flag (round 183; read in `-[_SBSystemApertureGainMapView setRenderingConfiguration:]`, and seen where iOS puts a view away). The sensor's width must not be changed on the running phone: iOS keeps what it
 was told, and a black shape stays behind until it is put back.
 
 The numbers come from the kernel (`kern.b2l_island`, `bsd/dev/b2l_home_screen.c`), so that the eye can judge on the running phone:

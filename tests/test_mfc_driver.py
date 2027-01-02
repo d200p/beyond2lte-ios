@@ -8,7 +8,7 @@ call. Then the driver is broken on purpose, one line at a time: each broken one 
 """
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-import re, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DEV = ROOT / "xnu-overlay/bsd/dev"
 TESTS = ROOT / "tests/mfc"
@@ -167,7 +167,11 @@ with tempfile.TemporaryDirectory() as tmp:
         place = tmp / f"m{n}"
         shutil.copytree(tmp / "sys", place / "sys")
         return None if run(place, texts, True) != 0 else what
+    # "n/of" (or B2L_MFC_PART): one variant in so many (on GitHub's Macs all of them did not end in a quarter of an hour, builds 168 and 169)
+    part, parts = (int(x) for x in (sys.argv[1:] or [os.environ.get("B2L_MFC_PART", "1/1")])[0].split("/"))
+    assert 1 <= part <= parts
+    some = range(part - 1, len(MUTANTS), parts)
     with ThreadPoolExecutor(max_workers=4) as pool:         # each in a folder of its own: they do not depend on each other
-        missed = [what for what in pool.map(broken, range(len(MUTANTS))) if what is not None]
+        missed = [what for what in pool.map(broken, some) if what is not None]
     assert not missed, f"not caught: {missed}"
-print(f"video driver: whole against a made-up phone, and {len(MUTANTS)} variants broken on purpose caught: PASS")
+print(f"video driver: whole against a made-up phone, and {len(some)} variants of {len(MUTANTS)} broken on purpose caught: PASS")

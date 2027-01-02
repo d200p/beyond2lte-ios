@@ -107,6 +107,7 @@ def test_kernel():
 #include <string.h>
 #include "b2l_wifi_crypto.h"
 #include "b2l_wifi_chanspec.h"
+#include "b2l_wifi_cell.h"
 #include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_doze.h"
 #include "b2l_wifi_beacons.h"
