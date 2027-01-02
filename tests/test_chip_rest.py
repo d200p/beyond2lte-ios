@@ -19,7 +19,7 @@ PATCH = (ROOT / "patches/0117-b2l-consumi.patch").read_text(encoding="utf-8")
 rest = DRIVER[DRIVER.index('extern "C" bool b2l_chip_rest(bool on)'):DRIVER.index("static void xcall_proof")]
 assert rest.count("idle_cpus[0].allowed = 1;") == 1 and rest.index("idle_cpus[0].allowed = 0;") < rest.index("chip.armed = false;")
 assert DRIVER.count("idle_cpus[0].allowed") == 2
-assert rest.index("__atomic_store_n(&chip.armed, true") > rest.index("coresAre(0, 3000)")
+assert rest.index("coresAre(0, 3000)") < rest.index("__atomic_store_n(&cores_stay, no == nullptr") < rest.index("__atomic_store_n(&chip.armed, no == nullptr") < rest.index("b2l_cores_want(true)")
 assert '__asm__("x1") = cores_ask[id];' in DRIVER and "b2l_cpu_off(cores_ask[id])" in DRIVER
 assert SLEEP.index("b2l_try_begin(B2L_CHIP_MARK_PATH)") < SLEEP.index("rests = b2l_chip_rest(true)") < SLEEP.index("b2l_try_end(B2L_CHIP_MARK_PATH)")
 assert "(chipProved || marked) && b2l_audio_memory(false)" in SLEEP

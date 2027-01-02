@@ -63,6 +63,7 @@ extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" void b2l_light_thread(thread_t);
 
 extern "C" void b2l_cores_want(bool less);            /* B2LCPU.cpp; nothing before its trial */
+extern "C" bool b2l_cores_big_away(void);             /* the same: their block has no power */
 extern "C" void b2l_bus_rests(void);
 extern "C" unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned slots);
 
@@ -1982,7 +1983,7 @@ B2LMali::clusterBoost()
 					want = b2l_cpu_clusters[i].standby_khz;
 				}
 			}
-			if (want != rates[i]) {
+			if (want != rates[i] && !(i == B2L_CPU_CLUSTERS - 1 && b2l_cores_big_away())) {
 				if (!setCluster(i, want)) {
 					if (!acpmReady) {
 						return;         /* eight lost in a row: nobody is there */

@@ -129,6 +129,11 @@ static uint32_t cores_ask[MAX_CPUS];            /* what each is to ask the monit
 static bool cores_stayed[MAX_CPUS];             /* the monitor returned to it */
 static bool cores_big_off;                      /* the big ones' shared part went with the last of them */
 static volatile uint32_t *cores_big_clocks;     /* a word of that part, lost with its power */
+/* Round 183: boot 203 stopped here. The governor wanted them back while that part was on its way out; the monitor took the start and it never ended. */
+static bool cores_deep;                         /* that part goes with them, or went: until the first of the two runs again */
+static bool cores_stay;                         /* the chip rests: nobody has them back before b2l_chip_rest(false) */
+static bool cores_owed;                         /* and somebody wanted them meanwhile */
+static uint32_t cores_lost;                     /* left alone until the next start: their shared part never went off */
 extern "C" uint32_t b2l_wake_pins_open(void);   /* B2LWakePins.h: those that somebody waits for */
 extern "C" bool b2l_ufs_transport_asleep(void); /* the three that go to the memory by themselves: at rest */
 extern "C" bool b2l_wifi_chip_asleep(void);
@@ -152,6 +157,7 @@ static void coresTell(unsigned id, bool going, bool off)
             *cores_big_clocks = 0xffffffffu;
             cores_big_off = false;
         }
+        if (id >= 6) __atomic_store_n(&cores_deep, false, __ATOMIC_RELEASE);
         b2l_chip_back(&cores_io, &chip, id, cores_stayed[id], now);
         b2l_core_back(&cores_io, id);
     }
@@ -172,18 +178,48 @@ static int32_t b2l_cpu_off(uint32_t what)
     return (int32_t)x0;
 }
 
+/*
+ * The two big ones may be started again only once their shared part is off. It goes by itself after the last of them; waited for
+ * here. One that never goes: they are left where they are, and the phone goes on with the other six. Under cores_want_lock.
+ */
+static void coresBigSettle(void)
+{
+    if (!__atomic_load_n(&cores_deep, __ATOMIC_ACQUIRE) || cores_lost != 0) return;
+    for (unsigned ms = 0; ms < 200; ++ms) {
+        if ((__atomic_load_n(&cores_gone, __ATOMIC_ACQUIRE) & B2L_CHIP_BIG) == B2L_CHIP_BIG &&
+            !(coresRead(nullptr, B2L_CORES_PMU + B2L_CLUSTER_BIG_STATE) & 1u)) return;
+        IOSleep(1);
+    }
+    static const uint16_t at[] = { 0x1504, 0x1584, 0x1600, B2L_CLUSTER_BIG_STATE, 0x1608, 0x1640, 0x1644, 0x1c8c, B2L_CORE_HINT + 24, B2L_CORE_HINT + 28,
+        B2L_CHIP_SEQUENCER };
+    uint32_t w[sizeof(at) / sizeof(at[0])];
+    for (unsigned i = 0; i < sizeof(at) / sizeof(at[0]); ++i) w[i] = coresRead(nullptr, B2L_CORES_PMU + at[i]);
+    __atomic_store_n(&cores_lost, B2L_CHIP_BIG, __ATOMIC_RELEASE);
+    b2l_diag_record("B2L CORES: THE BIG ONES' SHARED PART KEEPS ITS POWER (gone 0x%x; each 0x%x 0x%x; it 0x%x 0x%x 0x%x, 0x%x 0x%x, 0x%x; told %u %u; 0x%x): "
+        "the two are left alone until the next start, the other six go on\n", __atomic_load_n(&cores_gone, __ATOMIC_RELAXED), w[0], w[1], w[2], w[3], w[4],
+        w[5], w[6], w[7], w[8], w[9], w[10]);
+}
+
+static uint64_t coresMask(bool less)
+{
+    return less ? B2L_CORES_DARK : B2L_CORES_ALL & ~__atomic_load_n(&cores_lost, __ATOMIC_ACQUIRE);
+}
+
 /* Fewer or all of them, from now on. May wait for a lock; returns before the processors have gone or come. */
 extern "C" void b2l_cores_want(bool less)
 {
     if (!__atomic_load_n(&cores_allowed, __ATOMIC_ACQUIRE)) return;
     if (less && __atomic_load_n(&cores_held, __ATOMIC_ACQUIRE)) return;
-    const uint64_t mask = less ? B2L_CORES_DARK : B2L_CORES_ALL;
-    if (__atomic_load_n(&cores_wanted, __ATOMIC_ACQUIRE) == mask) return;       /* nearly every look ends here */
+    if (__atomic_load_n(&cores_wanted, __ATOMIC_ACQUIRE) == coresMask(less)) return;    /* nearly every look ends here */
     IOLockLock(cores_want_lock);
-    if (less && cores_held) {
+    if (less ? __atomic_load_n(&cores_held, __ATOMIC_ACQUIRE) : __atomic_load_n(&cores_stay, __ATOMIC_ACQUIRE)) {
+        cores_owed = cores_owed || !less;
         IOLockUnlock(cores_want_lock);
         return;
     }
+    if (!less) coresBigSettle();
+    else if (chip.armed) __atomic_store_n(&cores_deep, true, __ATOMIC_RELEASE);
+    const uint64_t mask = coresMask(less);
     if (mask != cores_wanted) {
         __atomic_store_n(&cores_wanted, mask, __ATOMIC_RELEASE);
         const uint64_t now = mach_absolute_time();
@@ -200,6 +236,30 @@ extern "C" void b2l_cores_want(bool less)
         sched_perfcontrol_update_powered_cores(mask, REASON_CLPC_SYSTEM, 0);
     }
     IOLockUnlock(cores_want_lock);
+}
+
+/*
+ * For whoever reads or writes the block of the two big ones from outside. 1: it keeps its power until b2l_cores_big_block_end().
+ * 0: it has none or is about to lose it, and the access would never end; later. -1: not before the next start. On one of the
+ * battery's threads, as coresMap().
+ */
+extern "C" int b2l_cores_big_block(void)
+{
+    if (cores_want_lock == nullptr) return 1;
+    IOLockLock(cores_want_lock);
+    if (!__atomic_load_n(&cores_deep, __ATOMIC_ACQUIRE)) return 1;
+    const int when = cores_lost != 0 ? -1 : 0;
+    IOLockUnlock(cores_want_lock);
+    return when;
+}
+extern "C" void b2l_cores_big_block_end(void)
+{
+    if (cores_want_lock != nullptr) IOLockUnlock(cores_want_lock);
+}
+/* Their clock is not asked for meanwhile, as the stock kernel does not. */
+extern "C" bool b2l_cores_big_away(void)
+{
+    return __atomic_load_n(&cores_deep, __ATOMIC_ACQUIRE);
 }
 
 static bool coresAre(uint32_t gone, unsigned ms)
@@ -492,28 +552,37 @@ extern "C" bool b2l_chip_rest(bool on)
         chip.armed = false;
         __atomic_store_n(&cores_lock, 0, __ATOMIC_RELEASE);
         ml_set_interrupts_enabled(were);
+        __atomic_store_n(&cores_stay, false, __ATOMIC_RELEASE);
+        if (cores_owed) b2l_cores_want(false);
+        cores_owed = false;
         return true;
     }
     const char *no = nullptr;
     if (!__atomic_load_n(&cores_allowed, __ATOMIC_ACQUIRE) || idle_mct == 0 || !idle_cpus[1].allowed || !idle_cpus[2].allowed || !idle_cpus[3].allowed)
         no = "the processors do not all go without power";
+    else if (cores_lost != 0) no = "the two big ones are away until the next start";
     else if (!b2l_idle_ready(0)) no = "the first processor's way back is not there";
     else if (!first_works && !(first_works = idleTimerWorks(0))) no = "the first processor's timer does not work";
     if (no == nullptr && cores_big_clocks == nullptr) cores_big_clocks = (volatile uint32_t *)(ml_io_map(0x1d100000, 0x4000) + 0x104);
-    if (no == nullptr) {
+    if (no == nullptr && __atomic_exchange_n(&cores_held, true, __ATOMIC_ACQ_REL)) no = "the processors are being tried";
+    else if (no == nullptr) {
         b2l_cores_want(false);
         if (!coresAre(0, 3000)) no = "the four larger ones do not come up";
-    }
-    if (no == nullptr) {
         chip.times = chip.cut_short = chip.busy = chip.soon = 0;
         chip.ticks = 0;
-        __atomic_store_n(&chip.armed, true, __ATOMIC_RELEASE);
+        /* Before anybody may have them go: the governor looks four times a second, and had them back in the middle of it (boot 203) */
+        cores_owed = false;
+        __atomic_store_n(&cores_stay, no == nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&chip.armed, no == nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&cores_held, false, __ATOMIC_RELEASE);
+    }
+    if (no == nullptr) {
         b2l_cores_want(true);
         if (!coresAre(B2L_CORES_ALL & ~B2L_CORES_DARK, 3000)) no = "the four larger ones do not go";
-    }
-    for (unsigned ms = 0; no == nullptr && (coresRead(nullptr, B2L_CORES_PMU + B2L_CLUSTER_BIG_STATE) & 1u); ms++) {
-        if (ms >= 50) no = "the big ones' shared part keeps its power";
-        IOSleep(1);
+        IOLockLock(cores_want_lock);
+        coresBigSettle();
+        IOLockUnlock(cores_want_lock);
+        if (no == nullptr && cores_lost != 0) no = "the big ones' shared part keeps its power";
     }
     if (no != nullptr) {
         (void)b2l_chip_rest(false);

@@ -21,6 +21,7 @@ CODE = {
     "start": part("kern_return_t B2LCPU::startCPU(", "\n/* One that XNU put down"),
     "again": part("kern_return_t B2LCPU::startAgain(", "\nvoid B2LCPU::signalCPU("),
     "quiesce": part("void B2LCPU::quiesceCPU(void)", "\nvoid B2LCPU::haltCPU"),
+    "rest": part('extern "C" bool b2l_chip_rest(bool on)', "/* Of the last of them"),
 }
 PRE = r'''
 #include <cassert>
@@ -74,6 +75,8 @@ static struct registers {
 	void clear() { n = 0; } unsigned size() const { return n; }
 } regs; static uint32_t power = 0xff, keeps, late; static uint64_t off_at[8];
 static uint32_t told_off[8];
+static bool part_told, part_keeps; static uint64_t part_off_at; static uint32_t part_late = 2500000;
+static bool part_on() { return !part_told || part_keeps || now < part_off_at + part_late; }
 static uint64_t secondary_page_words[64]; static volatile unsigned long long *secondary_page = (volatile unsigned long long *)secondary_page_words;
 static uint64_t secondary_pa = 0x90850000; static bool pristine = true;
 static uint32_t chipRead(uint32_t at)
@@ -82,6 +85,7 @@ static uint32_t chipRead(uint32_t at)
 		const bool on = (power >> c & 1) || (keeps >> c & 1) || now < off_at[c] + late;
 		return 0x10u | on;
 	}
+	if (at == 0x15861604) return 0x10u | part_on();
 	return regs[at];
 }
 static void chipWrite(uint32_t at, uint32_t v)
@@ -113,11 +117,16 @@ static int32_t b2l_cpu_on(uint64_t id, uint64_t entry, uint64_t)
 	assert(entry == secondary_pa && (prepared >> c & 1));
 	if (refuse_on) return refuse_on;
 	if (now < off_at[c] + late / 2) return -4;                      /* still on its way out */
+	assert(!(c >= 6 && part_told && part_on()));                    /* "cpu 6 failed to come online": boot 203 */
+	if (c >= 6) part_told = false;
 	assert(!(power >> c & 1)); power |= 1u << c; prepared &= ~(1u << c);
 	return 0;
 }
 static void sched_perfcontrol_update_powered_cores(uint64_t mask, int reason, uint32_t flags);
 static void IOSleep(unsigned ms);
+typedef int boolean_t; enum { FALSE, TRUE };
+static boolean_t ml_set_interrupts_enabled(boolean_t) { return TRUE; }
+static vm_offset_t idle_mct = 1; static bool b2l_idle_ready(unsigned) { return true; } static bool idleTimerWorks(unsigned) { return true; }
 class B2LCPU {
 	unsigned id; unsigned cpuInitialized = 0; bool startedBefore = false; kern_return_t startAgain(unsigned, vm_offset_t);
 public:
@@ -150,7 +159,8 @@ static void xnu()
 }
 static bool scheduler_stuck;
 static bool busy;      /* the governor has work for them as soon as they are gone */
-static void IOSleep(unsigned ms) { now += ms * 1000000ull; if (!scheduler_stuck) xnu(); if (busy && ms == 1000) { b2l_cores_want(false); xnu(); } }
+static int governor;   /* what it wants at every look, whoever waits: 1 all of them, -1 fewer */
+static void IOSleep(unsigned ms) { now += ms * 1000000ull; if (!scheduler_stuck) xnu(); if (busy && ms == 1000) { b2l_cores_want(false); xnu(); } if (governor && !lock_held) { b2l_cores_want(governor < 0); xnu(); } }   /* (it waits for the lock) */
 
 static void header()
 {
@@ -216,6 +226,29 @@ int main()
 	b2l_cores_want(true); xnu(); assert(power == 0x0f && (told_off[6] == 0x1010000) + (told_off[7] == 0x1010000) == 1 && told_off[4] == 0x10000 && told_off[5] == 0x10000 && clocks == 0);
 	chip.armed = false; b2l_cores_want(false); xnu(); assert(online == 0xff && clocks == 0xffffffff && !cores_big_off && chip.down == 0);
 	clocks = 0; b2l_cores_want(true); xnu(); assert(told_off[6] == 0x10000 && told_off[7] == 0x10000); b2l_cores_want(false); xnu(); assert(clocks == 0 && online == 0xff);
+	/* round 183: the phone's sleep takes them with their shared part while the governor wants them all, four times a second (boot 203) */
+	idle_cpus[1].allowed = idle_cpus[2].allowed = idle_cpus[3].allowed = 1;
+	for (governor = -1; governor <= 1; governor++) {
+		log_n = 0; log_text[0] = 0;
+		assert(b2l_chip_rest(true));
+		assert(online == 0x0f && !part_on() && cores_deep && b2l_cores_big_away() && idle_cpus[0].allowed && log_n == 0);
+		assert(b2l_cores_big_block() == 0 && !lock_held);
+		b2l_cores_want(false); xnu(); assert(online == 0x0f && cores_owed);     /* the panel, a moment before the sleep is over */
+		(void)b2l_chip_rest(false); xnu();
+		assert(online == 0xff && !cores_deep && !idle_cpus[0].allowed && !chip.armed && !cores_lost && !cores_held && !cores_stay);
+		assert(b2l_cores_big_block() == 1 && lock_held); b2l_cores_big_block_end(); assert(!lock_held);
+	}
+	governor = 0;
+	/* nobody wanted them: they stay where they are, and who wants them later has them, the shared part off or still on its way */
+	assert(b2l_chip_rest(true)); (void)b2l_chip_rest(false); xnu(); assert(online == 0x0f && cores_deep); b2l_cores_want(false); xnu(); assert(online == 0xff && !cores_deep);
+	chip.armed = true; b2l_cores_want(true); xnu(); assert(part_on()); b2l_cores_want(false); xnu(); assert(online == 0xff); chip.armed = false;
+	/* the processors are being tried meanwhile: left alone */
+	cores_held = true; asks = 0; log_n = 0; assert(!b2l_chip_rest(true) && asks == 0 && cores_held && said("being tried")); cores_held = false;
+	/* it never goes: the two are left where they are, the phone goes on with six, and is not asked again */
+	part_keeps = true; log_n = 0; governor = 1; assert(!b2l_chip_rest(true)); xnu();
+	assert(online == 0x3f && cores_lost == 0xc0 && said("THE BIG ONES' SHARED PART KEEPS ITS POWER (gone 0xf0;") && said("the chip stays awake: the big ones' shared part keeps its power"));
+	governor = 0; b2l_cores_want(true); xnu(); assert(online == 0x0f); b2l_cores_want(false); xnu(); assert(online == 0x3f && b2l_cores_big_block() == -1 && !lock_held);
+	log_n = 0; asks = 0; assert(!b2l_chip_rest(true) && asks == 0 && said("away until the next start"));
 	puts("processors down and up: ok");
 }
 '''
@@ -226,7 +259,7 @@ def run(code):
     # the monitor's two calls and the registers are the model's
     off = text.index("static int32_t b2l_cpu_off(uint32_t what)")
     text = text[:off] + ("static int32_t b2l_cpu_off(uint32_t what) { told_off[running] = what; if (refuse_off) return refuse_off; assert((power >> running & 1) && token == 1u << running); "
-                         "power &= ~(1u << running); off_at[running] = now; leave(GONE); }\n") + text[text.index("\n}\n", off) + 3:]
+                         "power &= ~(1u << running); off_at[running] = now; if (what == 0x1010000) { assert(!(power & 0xc0)); part_told = true; part_off_at = now; } leave(GONE); }\n") + text[text.index("\n}\n", off) + 3:]
     read = text.index("static uint32_t coresRead(")
     text = text[:read] + ("static uint32_t coresRead(void *, uint32_t at) { return chipRead(at); }\n"
                           "static void coresWrite(void *, uint32_t at, uint32_t v) { chipWrite(at, v); }\n") + text[text.index("static const struct b2l_cores_io cores_io", read):]
@@ -236,7 +269,8 @@ def run(code):
                          ("bool b2l_wifi_chip_asleep(void)", "true"), ("bool b2l_bt_asleep(void)", "true")):
         assert text.count(name + ";") == 1
         text = text.replace(name + ";", name + " { return " + answer + "; }")
-    rest = "".join(code[k] for k in ("init", "again", "quiesce")) + "kern_return_t B2LCPU::startCPU(vm_offset_t start, vm_offset_t arg)\n" + code["start"].split("\n", 1)[1]
+    rest = "".join(code[k] for k in ("rest", "init", "again", "quiesce")) + "kern_return_t B2LCPU::startCPU(vm_offset_t start, vm_offset_t arg)\n" + code["start"].split("\n", 1)[1]
+    rest = rest.replace('__asm__ volatile("yield")', "assert(!\"the lock is held\")")
     rest = re.sub(r'__builtin_arm_rsr64\("\w+"\)', "0", rest)
     rest = rest.replace('__asm__ volatile("msr CNTV_CTL_EL0, xzr\\n\\tisb");', "").replace('__asm__ volatile("dsb sy":::"memory");', "")
     with tempfile.TemporaryDirectory() as d:
@@ -260,6 +294,16 @@ BROKEN = [
     ("again", "what it reads not written out", " || !b2l_prepare_cpu_start(target)", ""),
     ("state", "down without a trial", "    if (!__atomic_load_n(&cores_allowed, __ATOMIC_ACQUIRE)) return;\n", ""),
     ("state", "looked at when they run again", "if (__atomic_load_n(&cores_gone, __ATOMIC_ACQUIRE) == (B2L_CORES_ALL & ~B2L_CORES_DARK)) {", "if (true) {"),
+    ("state", "had back by the governor while the phone sleeps", "__atomic_load_n(&cores_held, __ATOMIC_ACQUIRE) : __atomic_load_n(&cores_stay, __ATOMIC_ACQUIRE)) {", "__atomic_load_n(&cores_held, __ATOMIC_ACQUIRE) : false) {"),
+    ("state", "started with their shared part on its way out", "    if (!less) coresBigSettle();\n    else if (chip.armed)", "    if (less && chip.armed)"),
+    ("state", "wanted back although it never went off", "B2L_CORES_ALL & ~__atomic_load_n(&cores_lost, __ATOMIC_ACQUIRE)", "B2L_CORES_ALL"),
+    ("state", "whoever wanted them is forgotten", "cores_owed = cores_owed || !less;", "cores_owed = false;"),
+    ("state", "their block lent out without power", "    if (!__atomic_load_n(&cores_deep, __ATOMIC_ACQUIRE)) return 1;", "    if (true) return 1;"),
+    ("state", "without power for good", "        if (id >= 6) __atomic_store_n(&cores_deep, false, __ATOMIC_RELEASE);\n", ""),
+    ("rest", "had back before they are gone", "__atomic_store_n(&cores_stay, no == nullptr, __ATOMIC_RELEASE);", "__atomic_store_n(&cores_stay, false, __ATOMIC_RELEASE);"),
+    ("rest", "kept away for good", "        __atomic_store_n(&cores_stay, false, __ATOMIC_RELEASE);\n", ""),
+    ("rest", "asleep while they are tried", "__atomic_exchange_n(&cores_held, true, __ATOMIC_ACQ_REL)", "false"),
+    ("rest", "asked again though lost", "    else if (cores_lost != 0) no =", "    else if (false) no ="),
     ("state", "a trial on another chip's registers", "    if (power != B2L_CORES_ALL) return false;", "    if (power == 1) return false;"),
 ]
 for where, what, old, new in BROKEN:

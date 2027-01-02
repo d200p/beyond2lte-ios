@@ -655,7 +655,7 @@ units may wake it; after: those words taken back. `b2l_chip_rest.h` has the sequ
 
 In force only during a sleep, and only if the disk's link, the Wi-Fi chip and the Bluetooth chip are asleep at that very moment. The first processor,
 which never went without power until now, may go then too (`patches/0117`, `start.s`). The audio block's hold on the memory is given back first
-(ABOX, offset 0x10, bit 0) and taken again before a program runs. **Never tried on the phone.** The first time has a mark on the disk around it
+(ABOX, offset 0x10, bit 0) and taken again before a program runs. **Tried once, and it stopped the phone (round 183, below).** The first time has a mark on the disk around it
 (`/usr/local/lib/.b2l-chip-rest`): after two that never came back the same build leaves it out.
 
     B2L SLEEP: the chip rested 412 times, 1630.2 s in all (3 cut short); not: 90 times something ran, 41 a timer was near
@@ -721,4 +721,19 @@ So the next step in the dark is the phone's own sleep (`sleep 60`, above), not o
 **The first one** (boot 203, build 169, `sleep 60`): the root domain stopped the programs 711 s after the start and the platform waited 22 s, because iOS
 had an alarm in 24. They went on by themselves, Wi-Fi as it was, nobody ended, and the display came on at the next key. iOS had nothing against a sleep
 for 882 of the 1002 s in the dark. What it saves is not known from it: one reading, with the phone still at its work after the start. Stopping the programs
-can take away the 45 mW that they cost and no more; the rest needs the chip asleep with them (`sleep 60 chip`), which has not run yet.
+can take away the 45 mW that they cost and no more; the rest needs the chip asleep with them (`sleep 60 chip`).
+
+**The first with the chip** (boot 203, build 169, `sleep 60 chip`): it never got as far as the chip. The programs stood, the four larger processors went,
+the last two with their shared part, and that part was still on after 50 ms; so the chip was left awake, as it should be. Then `cpu 6 failed to come online
+..., waited 1 seconds`, all within two seconds of the beginning. What the orders in the code say: the governor looks four times a second and wants all
+eight while there is work, or for 5 to 60 s after it, and a program had kept one processor busy for half a minute just before. Nothing kept it from
+having them back while their shared part was on its way out; the monitor takes such a start, and it never ends. That this is what happened is a
+conclusion, no reading shows it. Changed in round 183 (`B2LCPU.cpp`):
+
+- while the chip rests nobody has the processors back; who wanted them gets them when the sleep is over;
+- the two big ones are started again only once their shared part is off. If it is still on after 200 ms the phone goes on with the other six until the next
+  start, and the log has the power controller's words: `B2L CORES: THE BIG ONES' SHARED PART KEEPS ITS POWER`;
+- while that part has no power nobody reads or writes the big processors' block: the clocks that stop by themselves are set once after every start, in the
+  dark, and in boot 203 that fell into the first sleep. Nor is their clock asked for.
+
+`tests/test_cores.py` plays it: a governor that wants them at every look, a shared part that takes its time or never goes, a start in between.

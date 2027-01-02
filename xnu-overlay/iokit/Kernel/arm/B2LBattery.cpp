@@ -833,12 +833,15 @@ extern "C" bool b2l_try_begin(const char *path);        /* bsd/dev/b2l_try.c */
 extern "C" void b2l_guard_start(void);                  /* B2LGuard.cpp */
 extern "C" void b2l_try_end(const char *path);
 extern "C" void b2l_try_refuse(const char *path);
+extern "C" void b2l_try_forget(const char *path);
 extern "C" bool b2l_try_done(const char *path);
 extern "C" bool b2l_try_known(const char *path);
 extern "C" uint32_t b2l_power_now(uint32_t *disk);      /* B2LSensors.cpp */
 extern "C" int b2l_dark_drew_lately(void);              /* B2LMali.cpp */
 extern "C" void b2l_bus_rests(void);
 extern "C" bool b2l_cores_trial(void);                  /* B2LCPU.cpp */
+extern "C" int b2l_cores_big_block(void);
+extern "C" void b2l_cores_big_block_end(void);
 extern "C" bool b2l_idle_trial(void);
 extern "C" int b2l_ufs_transport_rest(void);            /* bsd/dev/b2l_ufs_queue.h */
 extern "C" volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;      /* osfmk/arm64/b2l_wifi_diag.c, b2l_wifi_sleep.h */
@@ -1086,16 +1089,26 @@ B2LBattery::darkMain(void *owner, wait_result_t result __unused)
 		done = true;
 	} else if (m == B2L_DARK_GATES && b2l_try_begin(B2L_GATES_MARK_PATH)) {
 		const struct b2l_gates_io io = { NULL, gateRead, gateWrite };
-		const uint32_t on = b2l_domains_read((const volatile uint8_t *)self->pmu);
-		char awake[128];
-		const unsigned units = b2l_clock_units_awake(&io, on, awake, sizeof(awake));
-		b2l_diag_record("B2L REST: %u clock units do not stop by themselves:%s\n", units, awake);
-		const struct b2l_gates_end end = b2l_gates_apply(&io, on);
-		b2l_diag_record("B2L REST: of %u gates %u were as wanted, %u are now, %u did not take it (the first at 0x%x), %u in blocks "
-		    "without power\n", B2L_GATES_COUNT, end.had, end.set, end.refused, end.first_refused, end.dark);
-		IOSleep(B2L_DARK_TRIAL_MS);
-		b2l_try_end(B2L_GATES_MARK_PATH);
-		done = true;
+		int may;
+		while ((may = b2l_cores_big_block()) == 0) {    /* the phone sleeps, and the big processors' block with it */
+			IOSleep(2000);
+		}
+		if (may < 0) {
+			b2l_diag_record("B2L REST: %s: the big processors' block does not answer: left out until the next start\n", darkOf[m].name);
+			b2l_try_forget(B2L_GATES_MARK_PATH);
+		} else {
+			const uint32_t on = b2l_domains_read((const volatile uint8_t *)self->pmu);
+			char awake[128];
+			const unsigned units = b2l_clock_units_awake(&io, on, awake, sizeof(awake));
+			const struct b2l_gates_end end = b2l_gates_apply(&io, on);
+			b2l_cores_big_block_end();
+			b2l_diag_record("B2L REST: %u clock units do not stop by themselves:%s\n", units, awake);
+			b2l_diag_record("B2L REST: of %u gates %u were as wanted, %u are now, %u did not take it (the first at 0x%x), %u in blocks "
+			    "without power\n", B2L_GATES_COUNT, end.had, end.set, end.refused, end.first_refused, end.dark);
+			IOSleep(B2L_DARK_TRIAL_MS);
+			b2l_try_end(B2L_GATES_MARK_PATH);
+			done = true;
+		}
 	} else if (m == B2L_DARK_BUS) {
 		b2l_bus_rests();
 		done = true;
