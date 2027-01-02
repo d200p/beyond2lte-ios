@@ -121,3 +121,9 @@ programs, which ask a driver for the link with 35 structures; or a program of ou
 
 There is a key `BrowseAllInterfaces` in Apple's sharing programs (AirDrop over the common network). The other device would need it too, so it is
 of no use with somebody's iPhone; it was not tried.
+
+Boot 202 (build 169), `airdrop cell 44 20`: the firmware made the cell in 110 ms, its link up, with the address asked for. That was the
+trial's greatest doubt: a cell of this chip can carry Apple's fixed address. In twenty seconds no Apple device was heard (none was known to be
+near), and 132 frames of ours were taken and told of as not sent; a frame to everybody is acknowledged by nobody, which may be all there is
+to it (the firmware's number is in the log from round 183 on). `aibss` and listening to everything are refused (-23), `nan` too (-24).
+Still to be seen: whether an iPhone or a Mac nearby, or a phone whose sharing speaks to Apple's, is heard, and whether it follows us.
