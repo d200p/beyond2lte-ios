@@ -16,7 +16,7 @@ right corner of 1440 x 3040: not measured with a ruler). `/product/island-notch-
 | the status bar's room, `-[STUIStatusBar setAvoidanceFrame:animationSettings:options:]` | clock and icons make room | laid out as at rest; Wi-Fi and battery slide left of the pill with the pill's own spring, and back |
 | the black patch over the slot, `_SBSystemApertureMagiciansCurtainView` | drawn while something is shown | never drawn (round 182) |
 | an app's own room in the status bar, `-[SBSwitcherController statusBarAvoidanceFrameForLayoutRole:layoutState:]` | 76 x 54 points in the middle, for an iPad's window handle | none (round 182) |
-| a touch on a black shape, `-[SBSystemApertureContainerView pointInside:withEvent:]` | taken, empty or not: it stretches under the finger | an empty one takes none (round 183) |
+| a touch on a black shape, `-[SBSystemApertureContainerView pointInside:withEvent:]` | taken, empty or not: it stretches under the finger | an empty one takes none; a small one that shows something takes none in its last 44 points, around the hole (round 183) |
 
 iOS's preferences and descriptions are never written to: the views get copies (`copyWithBlock:`), so the reckoning behind them (which goes on
 from the last state) does not see the difference. Between a small and an open island the place is a mixture by height, without a step. The
@@ -32,6 +32,14 @@ quarters of the way, and the battery was half under the pill). In build 169
 the patch was there for ever instead: a rendering configuration of zeroes is the plain black shape, and nothing at all is style 1 without its
 flag (round 183; read in `-[_SBSystemApertureGainMapView setRenderingConfiguration:]`, and seen where iOS puts a view away). The sensor's width must not be changed on the running phone: iOS keeps what it
 was told, and a black shape stays behind until it is put back.
+
+The end around the hole is told by the place of the touch, not by asking which shape has the hole. The shapes stand in a view of the display's size
+(`_containerParent`), and there a small one around the hole ends at the same point however wide it is, and the second one ends before that part begins; so
+"a small shape, and from 328 points on" is the whole rule. It matters that it is the place: what iOS takes for a small shape is larger than the shape
+(`systemApertureContainerView:hitRectForBounds:debugColor:`, more above it and at its sides), and would have gone on to the corner the pull for Control
+Centre starts from. The rest of the pill is touched, held and pulled as iOS says, and an open island everywhere. `pointInside:withEvent:` is asked by the two
+gestures (`_containerViewForTouch:ofGestureRecognizer:initialLocation:`) and for what is under the finger, so nothing else has to change. Not tried on the
+phone yet.
 
 The numbers come from the kernel (`kern.b2l_island`, `bsd/dev/b2l_home_screen.c`), so that the eye can judge on the running phone:
 `island X Y [ACROSS [SENSOR [CLEAR [DOT]]]]` on the USB console, in tenths of a point; `island off` is iOS's own place. They hold until the next

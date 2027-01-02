@@ -16,7 +16,8 @@
  *   the slot hides that it does): none is left. Put together with the island it made a small one look like one that opens, and the icons
  *   stood 33 points to the left in every app, island or not, and half under a small one (round 182, measured on the phone's pictures);
  * - one that shows nothing takes no touch (SBSystemApertureContainerView pointInside:withEvent:). iOS's does, and stretches under the finger; in
- *   the middle of the edge nobody notices, but the pull for Control Centre begins where ours is (round 183, seen by the user);
+ *   the middle of the edge nobody notices, but the pull for Control Centre begins where ours is (round 183, seen by the user). A small one that
+ *   shows something takes none at its end around the hole: nothing of it stands there, and the same pull begins there;
  * - the status bar (STUIStatusBar setAvoidanceFrame:...) is laid out as for an island at rest, and Wi-Fi and battery slide to the left
  *   for as long as a small one is there, with the island's own spring. For that their region is one that may be moved
  *   (STUIStatusBarRegion setOffsetable:, what iOS does on an iPad), from its birth.
@@ -88,6 +89,14 @@ island_place(const struct island_set *s, const struct island_iphone *i, struct i
 	}
 }
 
+/* Whether a place of a shape so high is the end around the hole, where nothing of it stands. Told by where it is and not by which shape it
+ * is: a small one around the hole ends at island_end() however wide it is, and a second one ends before that part begins. */
+static bool
+island_at_hole(const struct island_set *s, const struct island_iphone *i, double height, double x)
+{
+	return island_open(height, i) == 0 && x >= island_end(s, i) - s->sensor / 10.0;
+}
+
 /* How far the icons go to the left for an island as wide and as high as this, and whether there is room for them at all. */
 static double
 island_icons(const struct island_set *s, const struct island_iphone *i, const struct island_size *shown, double icons_from, double icons_to, bool *room)
@@ -128,6 +137,7 @@ struct island_drawn { long style, cloning; bool flag; };
 typedef void (*island_curtain_fn)(id self, SEL cmd, struct island_drawn how);
 typedef struct island_rect (*island_handle_fn)(id self, SEL cmd, long role, id layout);
 typedef bool (*island_touch_fn)(id self, SEL cmd, struct island_point at, id event);
+typedef struct island_point (*island_point_fn)(id self, SEL cmd, struct island_point at, id view);
 
 static island_size_fn island_sensor_original;
 static island_containers_fn island_containers_original;
@@ -359,11 +369,19 @@ island_handle(id self, SEL cmd, long role, id layout)
 	return island_now()->on ? (struct island_rect){ __builtin_inf(), __builtin_inf(), 0, 0 } : island_handle_original(self, cmd, role, layout);
 }
 
-/* pointInside:withEvent:, of a black shape: its two gestures (a pull, a long press) ask it as well. iOS gives it nobody's controller when it is empty. */
+/* pointInside:withEvent:, of a black shape: its two gestures (a pull, a long press) ask it as well. iOS gives it nobody's controller when it is
+ * empty. What iOS takes for a small one is larger than the shape, above it and at its sides, so this looks at the place and not at the shape:
+ * in the view the shapes stand in, which is as large as the display and where island_place() has put them. */
 static bool
 island_touch(id self, SEL cmd, struct island_point at, id event)
 {
-	if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL) {
+	const struct island_set *s = island_now();
+
+	if (s->on && ISLAND_GET(id, self, "elementViewController") == NULL) {
+		return false;
+	}
+	if (s->on && island_known() && island_at_hole(s, &island_iphone, ISLAND_GET(struct island_rect, self, "bounds").height,
+	    ISLAND_ASK(island_point_fn, self, "convertPoint:toView:")(self, sel_registerName("convertPoint:toView:"), at, ISLAND_GET(id, self, "superview")).x)) {
 		return false;
 	}
 	return island_touch_original(self, cmd, at, event);
@@ -478,6 +496,9 @@ island_install(const char *args)
 		{ "SBSAViewDescriptionMutator", "setCenter:", "v32@0:8{CGPoint=dd}16" },
 		{ "SAUIElementView", "trailingTransformView", "@16@0:8" },
 		{ "SBSystemApertureContainerView", "elementViewController", "@16@0:8" },
+		{ "SBSystemApertureContainerView", "superview", "@16@0:8" },
+		{ "SBSystemApertureContainerView", "bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8" },
+		{ "SBSystemApertureContainerView", "convertPoint:toView:", "{CGPoint=dd}40@0:8{CGPoint=dd}16@32" },
 		{ "STUIStatusBarRegion", "setOffsetable:", "v20@0:8B16" },
 		{ "STUIStatusBarRegion", "offsetable", "B16@0:8" },
 		{ "STUIStatusBarRegion", "setOffset:", "v32@0:8{UIOffset=dd}16" },

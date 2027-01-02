@@ -97,6 +97,10 @@ static int within, animated, still; static void u_dirty(id s, SEL c) { (void)c; 
 static id b_region(id s, SEL c, id n) { (void)c; NEED(CFEqual(n, CFSTR("trailing"))); return s->one; }
 static struct island_rect avoided; static int avoids; static id avoid_settings; static unsigned long avoid_options; static id patch, a_shape, switcher, drawn_on; static struct island_rect s_handle(id o, SEL c, long role, id layout) { (void)o; (void)c; NEED(role == 1 && layout == a_shape); return (struct island_rect){ 158.5, 0, 76, 54 }; } static struct island_drawn drawn; static bool painted(void) { NEED(drawn.style >= 0 && drawn.style <= 3); return drawn.style != 1 || drawn.flag || drawn.cloning != 0; } static void g_drawn(id o, SEL c, struct island_drawn how) { (void)c; drawn_on = o; drawn = how; }
 static bool c_inside(id s, SEL c, struct island_point at, id e) { (void)c; NEED(!e); return at.x >= 0 && at.x < s->v[2] && at.y >= 0 && at.y < s->v[3]; } static id c_shown(id s, SEL c) { (void)c; return s->one; } static id container;
+/* a shape stands with its middle at c in the view around it (two), its own places begin at v[0], v[1]; iOS takes more than the shape: 12 points at its sides, all to the edge above */
+static bool c_wide(id s, SEL c, struct island_point at, id e) { at.x -= s->v[0]; return c_inside(s, c, (struct island_point){ at.x < 0 && at.x >= -12 ? 0 : at.x >= s->v[2] && at.x < s->v[2] + 12 ? s->v[2] - 1 : at.x, at.y < 0 && at.y > -10 ? 0 : at.y }, e); }
+static id u_around(id s, SEL c) { (void)c; return s->two; }
+static struct island_point u_there(id s, SEL c, struct island_point at, id to) { (void)c; NEED(to && to == s->two); return (struct island_point){ at.x - s->v[0] - s->v[2] / 2 + s->c[0], at.y - s->v[1] - s->v[3] / 2 + s->c[1] }; }
 static void b_avoid(id s, SEL c, struct island_rect f, id st, unsigned long o) { (void)s; (void)c; avoided = f; avoid_settings = st; avoid_options = o; avoids++; }
 static void a_try(id s, SEL c, id st, bool cur, island_block b, id done) { (void)s; (void)c; NEED(st && cur && !done); within = 1; b(); within = 0; } static void u_without(id s, SEL c, island_block b) { (void)s; (void)c; within = 2; b(); within = 0; }
 #define PLACE "{CGRect={CGPoint=dd}{CGSize=dd}}"
@@ -112,12 +116,13 @@ static void world(void)
 	Class d = cls("SBSAViewDescription", o); ADD(d, "copyWithBlock:", "@24@0:8@?16", d_copy); ADD(d, "center", "{CGPoint=dd}16@0:8", d_center); ADD(d, "bounds", PLACE "16@0:8", d_bounds); cls("SBSAContainerViewDescription", d);
 	Class dm = cls("SBSAViewDescriptionMutator", o); ADD(dm, "setCenter:", "v32@0:8{CGPoint=dd}16", dm_center); cls("SBSAContainerViewDescriptionMutator", dm);
 	Class u = cls("UIView", o), um = cls("class UIView", o); ADD(u, "bounds", PLACE "16@0:8", u_rect); ADD(u, "frame", PLACE "16@0:8", u_rect); ADD(u, "alpha", "d16@0:8", u_alpha); ADD(u, "setAlpha:", "v24@0:8d16", u_fade); ADD(u, "setNeedsLayout", "v16@0:8", u_dirty); ADD(u, "layoutIfNeeded", "v16@0:8", u_lay); ADD(um, "performWithoutAnimation:", "v24@0:8@?16", u_without);
+	ADD(u, "superview", "@16@0:8", u_around); ADD(u, "convertPoint:toView:", "{CGPoint=dd}40@0:8{CGPoint=dd}16@32", u_there);
 	cls("BSAnimationSettings", o); Class am = cls("class BSAnimationSettings", o); ADD(am, "tryAnimatingWithSettings:fromCurrentState:actions:completion:", "v44@0:8@16B24@?28@?36", a_try);
 	Class e = cls("SAUIElementView", u); ADD(e, "trailingTransformView", "@16@0:8", e_trailing); ADD(e, "_layoutProvidedView:transformView:frame:animated:", "v68@0:8@16@24" PLACE "32B64", e_layout); element = thing(e); element->one = thing(u);
 	Class r = cls("STUIStatusBarRegion", o); ADD(r, "initWithIdentifier:", "@24@0:8@16", r_init); ADD(r, "setOffsetable:", "v20@0:8B16", r_may); ADD(r, "offsetable", "B16@0:8", r_mays); ADD(r, "setOffset:", "v32@0:8{UIOffset=dd}16", r_move); ADD(r, "offset", "{UIOffset=dd}16@0:8", r_moved); ADD(r, "contentView", "@16@0:8", r_view);
 	Class g = cls("_SBSystemApertureGainMapView", u); ADD(g, "setRenderingConfiguration:", "v40@0:8{SBSystemApertureContainerRenderingConfiguration=qqB}16", g_drawn); patch = thing(cls("_SBSystemApertureMagiciansCurtainView", g)); a_shape = thing(g);
 	Class sw = cls("SBSwitcherController", o); ADD(sw, "statusBarAvoidanceFrameForLayoutRole:layoutState:", PLACE "32@0:8q16@24", s_handle); switcher = thing(sw);
-	Class cv = cls("SBSystemApertureContainerView", u); ADD(cv, "pointInside:withEvent:", "B40@0:8{CGPoint=dd}16@32", c_inside); ADD(cv, "elementViewController", "@16@0:8", c_shown); container = thing(cv); container->v[2] = 44; container->v[3] = 36.7;
+	Class cv = cls("SBSystemApertureContainerView", u); ADD(cv, "pointInside:withEvent:", "B40@0:8{CGPoint=dd}16@32", c_inside); ADD(cv, "elementViewController", "@16@0:8", c_shown); container = thing(cv); container->v[2] = 44; container->v[3] = 36.7; container->two = thing(u); container->c[0] = 250; container->c[1] = 24.3;
 	Class b = cls("STUIStatusBar", u); ADD(b, "regionWithIdentifier:", "@24@0:8@16", b_region); ADD(b, "setAvoidanceFrame:animationSettings:options:", "v64@0:8" PLACE "16@48Q56", b_avoid); bar = thing(b); bar->v[2] = 393; bar->v[3] = 54;
 	Method all[5] = { &m->m[0], &v->m[0], &e->m[1], &r->m[0], &b->m[1] }; for (int i = 0; i < 5; i++) { hooked[i] = all[i]; before[i] = *all[i]; }
 }
@@ -143,6 +148,8 @@ int main(void)
 	static const char *const other[] = { "SBUISystemApertureLayoutMetrics", "SBSystemApertureViewController", "SAUIElementView", "STUIStatusBarRegion", "STUIStatusBar", "SBSAPreferences", "SBSAPreferencesMutator", "SBSAViewDescription", "SBSAViewDescriptionMutator" };
 	for (unsigned i = 0; i < 9; i++) { world(); Class c = objc_lookUpClass(other[i]); for (int j = 0; j < c->n; j++) { const char *t = c->m[j].types; c->m[j].types = "v16@0:8"; island_install(""); NEED(untouched() && lines == j + 1 && strstr(said, other[i]) && strstr(said, "not as known")); c->m[j].types = t; }
 		world(); c = objc_lookUpClass(other[i]); c->name = "gone"; island_install(""); NEED(untouched() && lines == 1); }
+	/* what a black shape is asked and has from its parents */
+	for (int i = 0; i < 3; i++) { world(); Method m = class_getInstanceMethod(objc_lookUpClass("UIView"), ((const char *const[]){ "superview", "convertPoint:toView:", "bounds" })[i]); m->types = "v16@0:8"; island_install(""); NEED(untouched() && lines == 1 && strstr(said, "SBSystemApertureContainerView") && strstr(said, m->name)); }
 	world(); no_ivar = true; island_install(""); NEED(untouched() && lines == 1 && strstr(said, "finished")); world(); finished_ivar.type = "i"; island_install(""); NEED(untouched() && lines == 1); world(); finished_ivar.at = 0; island_install(""); NEED(untouched() && lines == 1);
 	world(); island_install(""); NEED(!untouched() && lines == 1 && strstr(said, "around the camera's hole"));
 	/* on the display's pixels, both edges, wherever the hole is said to be */
@@ -192,8 +199,25 @@ int main(void)
 	  words[0] = 0; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.x == 158.5 && h.width == 76 && h.height == 54); words[0] = 1; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.width == 0); asked = 1; }
 	/* an empty one takes no touch (the pull for Control Centre begins there); one that shows something does, as iOS says */
 	{ island_touch_fn in = CALL(island_touch_fn, container, "pointInside:withEvent:"); const struct island_point on_it = { 20, 20 }, beside = { 60, 20 };
-	  NEED(!in(container, "p", on_it, 0) && !in(container, "p", beside, 0)); container->one = a_shape; NEED(in(container, "p", on_it, 0) && !in(container, "p", beside, 0)); container->one = 0;
-	  words[0] = 0; clock_ns += 1100000000ull; NEED(in(container, "p", on_it, 0)); words[0] = 1; clock_ns += 1100000000ull; NEED(!in(container, "p", on_it, 0)); asked = 1; }
+	  NEED(!in(container, "p", on_it, 0) && !in(container, "p", beside, 0)); container->c[0] = 350.3; NEED(!in(container, "p", on_it, 0)); container->c[0] = 250;
+	  words[0] = 0; clock_ns += 1100000000ull; NEED(in(container, "p", on_it, 0)); words[0] = 1; clock_ns += 1100000000ull; NEED(!in(container, "p", on_it, 0));
+	  /* a small one that shows something takes none at its end around the hole, where it stands by now, and all the others as iOS says; the second one at its left all of them */
+	  Method m = class_getInstanceMethod(container->isa, "pointInside:withEvent:"); NEED(m->imp == (IMP)island_touch && island_touch_original == c_inside); island_touch_original = c_wide; container->one = a_shape;
+	  const double from = usual[1] / 10. + SH / 2 - usual[4] / 10.; NEED(from < usual[1] / 10. - usual[3] / 20. && from > usual[1] / 10. - usual[3] / 20. - 12);
+	  for (int own = 0; own < 2; own++) for (double w = 52; w < 250; w += 9.3) for (double high = SH; high < 46; high += 7.3) {
+		id p = PREFS(2, false, { 178, TOP + high / 2, w, high }, { 178 + w / 2 + 8 + SH / 2, TOP + SH / 2, SH, SH }); update(p); int takes = 0, leaves = 0;
+		for (int k = 0; k < 2; k++) { container->c[0] = got[k].x; container->c[1] = got[k].y; container->v[2] = got[k].w; container->v[3] = got[k].h; container->v[0] = own ? 7 : 0;
+			for (double x = -11; x < got[k].w + 11; x += 1.7) for (double y = -9; y < 30; y += 13) { const double there = got[k].x - got[k].w / 2 + x;
+				const bool is = in(container, "p", (struct island_point){ x + container->v[0], y }, 0); NEED(is == (there < from) && (k == 0 || is)); if (is) takes++; else leaves++; } }
+		NEED(takes > 0 && leaves > 0); }
+	  container->v[0] = 0;
+	  /* an open one, below the hole, and one on its way there, all of them; off, all of them */
+	  for (double high = 45; high < 170; high += 9) { container->c[0] = 196.5; container->c[1] = 46 + high / 2; container->v[2] = 371; container->v[3] = high; for (double x = 1; x < 371; x += 10) NEED(in(container, "p", (struct island_point){ x, 20 }, 0)); }
+	  container->c[0] = usual[1] / 10. + SH / 2 - 75; container->c[1] = 24.3; container->v[2] = 150; container->v[3] = SH; NEED(!in(container, "p", (struct island_point){ 140, 20 }, 0) && in(container, "p", (struct island_point){ 90, 20 }, 0));
+	  words[0] = 0; clock_ns += 1100000000ull; NEED(in(container, "p", (struct island_point){ 140, 20 }, 0)); words[0] = 1; clock_ns += 1100000000ull; NEED(!in(container, "p", (struct island_point){ 140, 20 }, 0));
+	  /* iOS's own measures not known yet: as iOS says; asked for now: known */
+	  { const struct island_iphone i = island_iphone; const id its = metrics; memset(&island_iphone, 0, sizeof(island_iphone)); metrics = 0; NEED(in(container, "p", (struct island_point){ 140, 20 }, 0)); metrics = its; NEED(!in(container, "p", (struct island_point){ 140, 20 }, 0)); island_iphone = i; }
+	  island_touch_original = c_inside; container->one = 0; asked = 1; }
 	region->flag = 0; const int m = moves; avoid(121.5, TOP, 150, SH, spring, 0); NEED(moves == m); region->flag = 1; bar->one = 0; avoid(121.5, TOP, 150, SH, spring, 0); NEED(moves == m); bar->one = region;
 	/* the kernel is asked once a second; off, or not to be believed: iOS's own, and the icons back */
 	avoid(121.5, TOP, 150, SH, spring, 0); NEED(region->c[0] < -100 && asked == 1); words[0] = 0; avoid(121.5, TOP, 150, SH, spring, 0); NEED(asked == 1); clock_ns += 1100000000ull; avoid(121.5, TOP, 150, SH, spring, 0); NEED(asked == 2 && region->c[0] == 0 && avoided.x == 121.5 && avoided.width == 150);
@@ -253,9 +277,20 @@ for old, new in [
     ('island_curtain_class && island_now()->on', 'island_curtain_class'),
     ('how = (struct island_drawn){ 1, 0, false };', 'how.style = 1;'),
     ('how = (struct island_drawn){ 1, 0, false };', 'how = (struct island_drawn){ 0, 0, false };'),
-    ('if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (false)'),
-    ('if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (ISLAND_GET(id, self, "elementViewController") == NULL)'),
-    ('if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (island_now()->on)'),
+    ('if (s->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (false)'),
+    ('if (s->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (ISLAND_GET(id, self, "elementViewController") == NULL)'),
+    ('if (s->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (s->on)'),
+    ('if (s->on && island_known() && island_at_hole(', 'if (false && island_at_hole('),
+    ('if (s->on && island_known() && island_at_hole(', 'if (island_known() && island_at_hole('),
+    ('if (s->on && island_known() && island_at_hole(', 'if (s->on && island_at_hole('),
+    ('return island_open(height, i) == 0 && x >=', 'return x >='),
+    ('return island_open(height, i) == 0 && x >=', 'return island_open(height, i) < 1 && x >='),
+    ('x >= island_end(s, i) - s->sensor / 10.0;', 'x >= island_end(s, i) - 2 * s->sensor / 10.0;'),
+    ('x >= island_end(s, i) - s->sensor / 10.0;', 'x >= island_end(s, i);'),
+    ('at, ISLAND_GET(id, self, "superview")).x)', 'at, ISLAND_GET(id, self, "superview")).y)'),
+    ('at, ISLAND_GET(id, self, "superview")).x)', 'at, ISLAND_GET(id, self, "superview")).x * 0 + at.x + 250)'),
+    ('\t\t{ "SBSystemApertureContainerView", "superview", "@16@0:8" },\n', ''),
+    ('\t\t{ "SBSystemApertureContainerView", "convertPoint:toView:", "{CGPoint=dd}40@0:8{CGPoint=dd}16@32" },\n', ''),
     ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return false ? (struct island_rect){ __builtin_inf()'),
     ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return true ? (struct island_rect){ __builtin_inf()'),
 ]:

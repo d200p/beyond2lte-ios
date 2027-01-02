@@ -56,8 +56,13 @@ is made again when it is needed.)
   of 1270, and of photoanalysisd, cloudd, logd, signpost_reporter, amsengagementd and ecosystemanalyticsd none was among the first eight of any of those half minutes. iOS
   keeps that work for the cable by itself, and what it is told of the cable is true. Left on the battery: dasd (18 ms a second), wifid (18), akd in
   bursts for want of an activation (9), PerfPowerServices (8). Nothing was changed.
-- `com.apple.intelligenceflow.toolbox.update` starts every five or six minutes for as long as the phone is on (49 times in boot 190), says "Device ineligible" and is
-  given back unfinished: about a second and a half of a processor each time. Apple Intelligence is for Apple's phones; left.
+- `com.apple.intelligenceflow.toolbox.update` starts every five or six minutes for as long as the phone is on (49 times in boot 190, 67 in the 7 hours of boot 202) and
+  is given back unfinished, about a second each time. Followed to the end in round 183. intelligenceflowd makes two lists in which to look by meaning, of tools and of their
+  values. For the first the network is missing (`com.apple.if.planner.tool_retrieval.base`, which has not come to this phone); for the second it asks mediaanalysisd,
+  which cannot open its own (`md8-text-encoder`, made for Apple's Neural Engine only). Whatever the reason, a job that failed is given back with "again in 300 s", a number in the code
+  (`setTaskExpiredWithRetryAfter:error:`): no answer of "not available" ends it. That the phone is not eligible is said already ("Device ineligible. Not updating toolboxes"), and
+  the job does not ask for it. It asks for one thing only, the feature flag `IntelligenceFlow/Linwood`, Apple's own switch for developers, and with that off
+  the service takes nobody's questions at all. So: numbers made up, or the whole service off, or this. Left.
 - The voices (`SiriAUSP`, `MauiAUSP`, `KonaSynthesizer`, `MacinTalkAUSP`), ended by launchd (namespace 7, code 3) 25 times in the first 76 s of boot 197: too slow, not
   refused. launchd gives an extension 5 s to open its door (`ExtensionWatchdog` in its own settings), and all 25 were ended 5.03 to 7.34 s after they were
   launched, none sooner. axassetsd asks for the four of them while everything starts: "Hello, I'm launching" came after 1.9 to 4.9 s there, and after 0.14 to
@@ -65,6 +70,10 @@ is made again when it is needed.)
   sandbox) names them. The list of voices is whole at some 108 s: 112 of `KonaSynthesizer`'s, which need no download, and 73 of Siri's; `MauiAUSP`,
   `MacinTalkAUSP` and `SiriAUSP` bring none. Nobody has heard one of them on this phone yet. Left: launchd knows a longer time for
   one service (`_LaunchWatchdogTimeOut`), which would have to be written in the system volume.
+
+- MobileSafari, `ExcUserFault` with WEBKIT, code 0 (2 January 2027, build 168): not a crash. WebKit counts for Apple which of Apple's own programs still touch the old
+  `WebView`: `+[WebView initialize]` asks `shouldOSFaultLogForAppleApplicationUsingWebKit1()`, writes "WebView initialized" and a report, and goes on. Safari comes by there when
+  it asks whether an address can be opened (`+[_SFNavigationResult resultOfLoadingRequest:...]`, `_canHandleRequest:`), at most once for each start of it. The same on an iPhone.
 
 ## Not followed to the end
 

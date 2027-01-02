@@ -42,7 +42,7 @@ program saves with `fsync(2)`, `F_FULLFSYNC` or `F_BARRIERFSYNC` is on the flash
 transaction of its own only when the file has other blocks, another length, name or attribute than in the last one: bytes
 written over others in the same blocks (sqlite's log, most of the time) need the flash's cache flushed and no more. Only the
 time of such a write waits for the next transaction. In 13 minutes of boot 169 there were 9799 transactions for 10452 of these
-calls, of some 130 KB each. `b2l_apfs_spare=0`: a transaction each, as before; at the unmount the log says how many were spared. Volumes
+calls, of some 130 KB each ([who asks in the dark](#round-183-who-writes-in-the-dark)). `b2l_apfs_spare=0`: a transaction each, as before; at the unmount the log says how many were spared. Volumes
 are unmounted in order by a normal restart and by the restart into the recovery. The swap file stays on the root
 (`/private/b2l-swapfile`).
 
@@ -374,3 +374,19 @@ Not looked at: the keyboard's library in `/usr/lib`, the Metal and audio bundles
 A volume may have such files, if the owner switches that on: [vault.md](vault.md). What it changes here: each extent says by its `crypto_id` whether it is
 sealed, the superblock has an incompatible bit (`0x2000000000000000`, which earlier kernels refuse) and 256 bytes behind its fields, and a file may have a data stream
 of another number than its own, since it exchanged it with its sealed copy. Without that nothing of it is on the disk.
+
+## Round 183: who writes in the dark
+
+Boot 202, display off and no cable for five and a half hours: 1042 MB, 190 an hour. It is not what the programs have to say, it is how often they want it
+safe. The whole boot had 17,381 transactions of 136 KB each that are the volume's own (bitmaps, trees, the checkpoint; the format wants each of them anew), and
+`B2L WRITERS` puts them down to whoever asked:
+
+- cfprefsd, 30 MB an hour, two of them (19 and 11): some 220 files saved an hour. A program's preferences changed are a new file, `fsync(2)`, and the new name
+  (`_CFPrefsWritePlistToFDThenClose`): a few KB, and a transaction for them. Its log does not name the files. When this boot ended the open ones were
+  `com.apple.bg.system.task` (dasd's list of jobs: some 80 changes of their state an hour, the most likely one), `com.apple.AuthKit` (akd asking again),
+  `com.apple.CloudSubscriptionFeatures.diagnostic` (13 an hour), and those of batteryintelligenced, assetsd, photos, spotlightknowledged. Whose the 11 MB of the
+  second one are (`com.apple.cfprefsd.daemon.system`, one file every 40 s, very regular) was not found out. None of those named is this port's.
+- launchd, 13 MB an hour: nothing of its own. It calls `sync(2)` every 30 s, and what the others have changed by then goes out as its transaction.
+- the kernel, 42 MB an hour: the transaction that is closed 5 s after something changed; the new name of a saved file is one of those.
+
+Nothing was changed: an `fsync(2)` that returns before the bytes are safe would be a lie, and the swap of a small transaction for a large one is the format's.
