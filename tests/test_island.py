@@ -96,6 +96,7 @@ static struct island_rect u_rect(id s, SEL c) { (void)c; return (struct island_r
 static int within, animated, still; static void u_dirty(id s, SEL c) { (void)c; s->dirty++; } static void u_lay(id s, SEL c) { (void)c; s->laid++; animated += within == 1; still += within == 2; }
 static id b_region(id s, SEL c, id n) { (void)c; NEED(CFEqual(n, CFSTR("trailing"))); return s->one; }
 static struct island_rect avoided; static int avoids; static id avoid_settings; static unsigned long avoid_options; static id patch, a_shape, switcher, drawn_on; static struct island_rect s_handle(id o, SEL c, long role, id layout) { (void)o; (void)c; NEED(role == 1 && layout == a_shape); return (struct island_rect){ 158.5, 0, 76, 54 }; } static struct island_drawn drawn; static bool painted(void) { NEED(drawn.style >= 0 && drawn.style <= 3); return drawn.style != 1 || drawn.flag || drawn.cloning != 0; } static void g_drawn(id o, SEL c, struct island_drawn how) { (void)c; drawn_on = o; drawn = how; }
+static bool c_inside(id s, SEL c, struct island_point at, id e) { (void)c; NEED(!e); return at.x >= 0 && at.x < s->v[2] && at.y >= 0 && at.y < s->v[3]; } static id c_shown(id s, SEL c) { (void)c; return s->one; } static id container;
 static void b_avoid(id s, SEL c, struct island_rect f, id st, unsigned long o) { (void)s; (void)c; avoided = f; avoid_settings = st; avoid_options = o; avoids++; }
 static void a_try(id s, SEL c, id st, bool cur, island_block b, id done) { (void)s; (void)c; NEED(st && cur && !done); within = 1; b(); within = 0; } static void u_without(id s, SEL c, island_block b) { (void)s; (void)c; within = 2; b(); within = 0; }
 #define PLACE "{CGRect={CGPoint=dd}{CGSize=dd}}"
@@ -116,6 +117,7 @@ static void world(void)
 	Class r = cls("STUIStatusBarRegion", o); ADD(r, "initWithIdentifier:", "@24@0:8@16", r_init); ADD(r, "setOffsetable:", "v20@0:8B16", r_may); ADD(r, "offsetable", "B16@0:8", r_mays); ADD(r, "setOffset:", "v32@0:8{UIOffset=dd}16", r_move); ADD(r, "offset", "{UIOffset=dd}16@0:8", r_moved); ADD(r, "contentView", "@16@0:8", r_view);
 	Class g = cls("_SBSystemApertureGainMapView", u); ADD(g, "setRenderingConfiguration:", "v40@0:8{SBSystemApertureContainerRenderingConfiguration=qqB}16", g_drawn); patch = thing(cls("_SBSystemApertureMagiciansCurtainView", g)); a_shape = thing(g);
 	Class sw = cls("SBSwitcherController", o); ADD(sw, "statusBarAvoidanceFrameForLayoutRole:layoutState:", PLACE "32@0:8q16@24", s_handle); switcher = thing(sw);
+	Class cv = cls("SBSystemApertureContainerView", u); ADD(cv, "pointInside:withEvent:", "B40@0:8{CGPoint=dd}16@32", c_inside); ADD(cv, "elementViewController", "@16@0:8", c_shown); container = thing(cv); container->v[2] = 44; container->v[3] = 36.7;
 	Class b = cls("STUIStatusBar", u); ADD(b, "regionWithIdentifier:", "@24@0:8@16", b_region); ADD(b, "setAvoidanceFrame:animationSettings:options:", "v64@0:8" PLACE "16@48Q56", b_avoid); bar = thing(b); bar->v[2] = 393; bar->v[3] = 54;
 	Method all[5] = { &m->m[0], &v->m[0], &e->m[1], &r->m[0], &b->m[1] }; for (int i = 0; i < 5; i++) { hooked[i] = all[i]; before[i] = *all[i]; }
 }
@@ -188,6 +190,10 @@ int main(void)
 	/* over an app no room for an iPad's handle: nothing at all, which put together with the island leaves the island */
 	{ island_handle_fn handle = CALL(island_handle_fn, switcher, "statusBarAvoidanceFrameForLayoutRole:layoutState:"); struct island_rect h = handle(switcher, "s", 1, a_shape); NEED(h.x > 1e300 && h.y > 1e300 && h.width == 0 && h.height == 0);
 	  words[0] = 0; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.x == 158.5 && h.width == 76 && h.height == 54); words[0] = 1; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.width == 0); asked = 1; }
+	/* an empty one takes no touch (the pull for Control Centre begins there); one that shows something does, as iOS says */
+	{ island_touch_fn in = CALL(island_touch_fn, container, "pointInside:withEvent:"); const struct island_point on_it = { 20, 20 }, beside = { 60, 20 };
+	  NEED(!in(container, "p", on_it, 0) && !in(container, "p", beside, 0)); container->one = a_shape; NEED(in(container, "p", on_it, 0) && !in(container, "p", beside, 0)); container->one = 0;
+	  words[0] = 0; clock_ns += 1100000000ull; NEED(in(container, "p", on_it, 0)); words[0] = 1; clock_ns += 1100000000ull; NEED(!in(container, "p", on_it, 0)); asked = 1; }
 	region->flag = 0; const int m = moves; avoid(121.5, TOP, 150, SH, spring, 0); NEED(moves == m); region->flag = 1; bar->one = 0; avoid(121.5, TOP, 150, SH, spring, 0); NEED(moves == m); bar->one = region;
 	/* the kernel is asked once a second; off, or not to be believed: iOS's own, and the icons back */
 	avoid(121.5, TOP, 150, SH, spring, 0); NEED(region->c[0] < -100 && asked == 1); words[0] = 0; avoid(121.5, TOP, 150, SH, spring, 0); NEED(asked == 1); clock_ns += 1100000000ull; avoid(121.5, TOP, 150, SH, spring, 0); NEED(asked == 2 && region->c[0] == 0 && avoided.x == 121.5 && avoided.width == 150);
@@ -247,6 +253,9 @@ for old, new in [
     ('island_curtain_class && island_now()->on', 'island_curtain_class'),
     ('how = (struct island_drawn){ 1, 0, false };', 'how.style = 1;'),
     ('how = (struct island_drawn){ 1, 0, false };', 'how = (struct island_drawn){ 0, 0, false };'),
+    ('if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (false)'),
+    ('if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (ISLAND_GET(id, self, "elementViewController") == NULL)'),
+    ('if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL)', 'if (island_now()->on)'),
     ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return false ? (struct island_rect){ __builtin_inf()'),
     ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return true ? (struct island_rect){ __builtin_inf()'),
 ]:

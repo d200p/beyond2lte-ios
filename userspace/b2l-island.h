@@ -3,7 +3,7 @@
  * Round 177: the Dynamic Island around the camera this phone has: a hole at the right end of the status bar, not a slot in its middle.
  *
  * The device tree says there is an island (/product's island-notch-location, uefi/XnuLoader/DeviceTree.c) and everything else is
- * iOS's own: what is shown, when, the springs, the touches. Six of its answers are changed, in SpringBoard alone:
+ * iOS's own: what is shown, when, the springs, the touches. Seven of its answers are changed, in SpringBoard alone:
  *
  * - how wide the part without glass is (SBUISystemApertureLayoutMetrics sensorRegionSize): 126 points there, a hole here;
  * - where the black shapes go (SBSystemApertureViewController, as it takes the next layout): a small one ends at the right around the
@@ -15,6 +15,8 @@
  * - over an app the status bar leaves room for an iPad's window handle (SBNubView: 76 x 54 points in the middle, on an iPhone too, where
  *   the slot hides that it does): none is left. Put together with the island it made a small one look like one that opens, and the icons
  *   stood 33 points to the left in every app, island or not, and half under a small one (round 182, measured on the phone's pictures);
+ * - one that shows nothing takes no touch (SBSystemApertureContainerView pointInside:withEvent:). iOS's does, and stretches under the finger; in
+ *   the middle of the edge nobody notices, but the pull for Control Centre begins where ours is (round 183, seen by the user);
  * - the status bar (STUIStatusBar setAvoidanceFrame:...) is laid out as for an island at rest, and Wi-Fi and battery slide to the left
  *   for as long as a small one is there, with the island's own spring. For that their region is one that may be moved
  *   (STUIStatusBarRegion setOffsetable:, what iOS does on an iPad), from its birth.
@@ -125,6 +127,7 @@ typedef id (*island_region_fn)(id self, SEL cmd, id name);
 struct island_drawn { long style, cloning; bool flag; };
 typedef void (*island_curtain_fn)(id self, SEL cmd, struct island_drawn how);
 typedef struct island_rect (*island_handle_fn)(id self, SEL cmd, long role, id layout);
+typedef bool (*island_touch_fn)(id self, SEL cmd, struct island_point at, id event);
 
 static island_size_fn island_sensor_original;
 static island_containers_fn island_containers_original;
@@ -133,6 +136,7 @@ static island_avoid_fn island_avoid_original;
 static island_region_fn island_region_original;
 static island_curtain_fn island_curtain_original;
 static island_handle_fn island_handle_original;
+static island_touch_fn island_touch_original;
 static Class island_curtain_class;              /* the patch: the method is its parent's, which the island itself is drawn by too */
 static struct island_iphone island_iphone;      /* as iOS says it for the model this phone is to it */
 static ptrdiff_t island_finished;               /* in SBSAPreferences: that nothing of them changes any more (island_preferences()) */
@@ -355,6 +359,16 @@ island_handle(id self, SEL cmd, long role, id layout)
 	return island_now()->on ? (struct island_rect){ __builtin_inf(), __builtin_inf(), 0, 0 } : island_handle_original(self, cmd, role, layout);
 }
 
+/* pointInside:withEvent:, of a black shape: its two gestures (a pull, a long press) ask it as well. iOS gives it nobody's controller when it is empty. */
+static bool
+island_touch(id self, SEL cmd, struct island_point at, id event)
+{
+	if (island_now()->on && ISLAND_GET(id, self, "elementViewController") == NULL) {
+		return false;
+	}
+	return island_touch_original(self, cmd, at, event);
+}
+
 /* initWithIdentifier: */
 static id
 island_region(id self, SEL cmd, id name)
@@ -447,6 +461,7 @@ island_install(const char *args)
 		  (IMP)island_curtain, &island_curtain_original },
 		{ "SBSwitcherController", "statusBarAvoidanceFrameForLayoutRole:layoutState:", "{CGRect={CGPoint=dd}{CGSize=dd}}32@0:8q16@24",
 		  (IMP)island_handle, &island_handle_original },
+		{ "SBSystemApertureContainerView", "pointInside:withEvent:", "B40@0:8{CGPoint=dd}16@32", (IMP)island_touch, &island_touch_original },
 	};
 	/* what these ask of others: as they were read, or nothing is changed at all */
 	static const struct { const char *of, *method, *types; } asked[] = {
@@ -462,6 +477,7 @@ island_install(const char *args)
 		{ "SBSAViewDescription", "bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8" },
 		{ "SBSAViewDescriptionMutator", "setCenter:", "v32@0:8{CGPoint=dd}16" },
 		{ "SAUIElementView", "trailingTransformView", "@16@0:8" },
+		{ "SBSystemApertureContainerView", "elementViewController", "@16@0:8" },
 		{ "STUIStatusBarRegion", "setOffsetable:", "v20@0:8B16" },
 		{ "STUIStatusBarRegion", "offsetable", "B16@0:8" },
 		{ "STUIStatusBarRegion", "setOffset:", "v32@0:8{UIOffset=dd}16" },

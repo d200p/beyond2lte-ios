@@ -6,7 +6,7 @@ The model this phone is to iOS has a slot in the middle of the status bar, 126 x
 hole at the right, its middle at about point 354, 24 of 393 x 852 and 32.5 points wide (from Samsung's own cutout, 203 x 149 pixels at the
 right corner of 1440 x 3040: not measured with a ruler). `/product/island-notch-location` in the device tree is what MobileGestalt's
 `DeviceSupportsDynamicIsland` looks for; with it SpringBoard shows what an iPhone shows there. Everything of the island is iOS's own;
-`userspace/b2l-island.h`, in SpringBoard only, changes six answers on their way:
+`userspace/b2l-island.h`, in SpringBoard only, changes seven answers on their way:
 
 | what | iOS | here |
 |---|---|---|
@@ -16,6 +16,7 @@ right corner of 1440 x 3040: not measured with a ruler). `/product/island-notch-
 | the status bar's room, `-[STUIStatusBar setAvoidanceFrame:animationSettings:options:]` | clock and icons make room | laid out as at rest; Wi-Fi and battery slide left of the pill with the pill's own spring, and back |
 | the black patch over the slot, `_SBSystemApertureMagiciansCurtainView` | drawn while something is shown | never drawn (round 182) |
 | an app's own room in the status bar, `-[SBSwitcherController statusBarAvoidanceFrameForLayoutRole:layoutState:]` | 76 x 54 points in the middle, for an iPad's window handle | none (round 182) |
+| a touch on a black shape, `-[SBSystemApertureContainerView pointInside:withEvent:]` | taken, empty or not: it stretches under the finger | an empty one takes none (round 183) |
 
 iOS's preferences and descriptions are never written to: the views get copies (`copyWithBlock:`), so the reckoning behind them (which goes on
 from the last state) does not see the difference. Between a small and an open island the place is a mixture by height, without a step. The
