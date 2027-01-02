@@ -44,6 +44,7 @@ PROGRAM = r'''
 /* XNU's errno values (bsd/sys/errno.h), as the radio passes them */
 #define ENOENT 2
 #define EIO 5
+#define EBUSY 16
 #define ENXIO 6
 #define EINVAL 22
 #define EOPNOTSUPP 45
@@ -726,6 +727,42 @@ int main(void) {
         /* a half record is no record: a name without a passphrase asks for nothing either */
         assert(!b2l_wifi_sta_start(mac, (const uint8_t *)"HomeNet", 7, NULL, 0) && standing_asks == asks);
         assert(!b2l_wifi_sta_start(mac, NULL, 0, (const uint8_t *)"secret passphrase", 17) && standing_asks == asks);
+    }
+    /* ---- round 182: the trial of Apple's direct link, asked on the console ---- */
+    {
+        unsigned channel = 1, seconds = 1;
+        radio_do = NULL;
+        assert(!b2l_wifi_sta_start(mac, (const uint8_t *)"HomeNet", 7, (const uint8_t *)"secret passphrase", 17) && attached == &ops);
+        memset(&j, 0, sizeof(j));
+        memcpy(j.ssid, "HomeNet", 7); j.ssid_length = 7; j.security = HAKIOS_STA_WPA2_PSK;
+        memcpy(j.passphrase, "secret passphrase", 17); j.passphrase_length = 17;
+        radio_do = radio_join_pass;
+        assert(!attached->join(&j) && !b2l_wifi_sta_pending() && !b2l_wifi_sta_cell_wanted() && !b2l_wifi_sta_cell_take(&channel, &seconds));
+        /* asked with a network joined: the service is to end, one trial waits at a time, nothing of iOS's is in the box */
+        const unsigned woken = wakeups, lost = lost_n, asks = standing_asks, out = sleeps_out;
+        assert(!b2l_wifi_sta_cell(10, 44, 30) && wakeups == woken + 1 && b2l_wifi_sta_pending() && b2l_wifi_sta_cell_wanted());
+        assert(b2l_wifi_sta_cell(2, 6, 5) == EBUSY && wakeups == woken + 1 && box_wiped());
+        /* the link counts as lost, and the join that is owed waits for the trial: the radio does not wait either */
+        now_ns += 61 * NSEC_PER_SEC;
+        b2l_wifi_sta_left(ECONNRESET);
+        assert(lost_n == lost + 1 && standing_asks == asks + 1);
+        rejoin_owed = 1;
+        assert(take() == 0 && sleeps_out == out && rejoin_owed && standing_asks == asks + 1);
+        assert(b2l_wifi_sta_cell_take(&channel, &seconds) == 10 && channel == 44 && seconds == 30 && !b2l_wifi_sta_pending() && !b2l_wifi_sta_cell_wanted());
+        assert(take() == 0 && sleeps_out == out + 1 && !rejoin_owed && standing_asks == asks + 2);
+        /* what iOS asks meanwhile is there when the trial is over */
+        assert(!b2l_wifi_sta_cell(1, 6, 5));
+        radio_do = radio_scan;
+        assert(!attached->scan(&sc) && b2l_wifi_sta_cell_wanted());
+        /* the power off, and a radio that has ended: nothing to ask, and what waited is forgotten */
+        b2l_wifi_sta_cell_take(&channel, &seconds);
+        radio_do = NULL;
+        powered = false;
+        assert(b2l_wifi_sta_cell(1, 6, 5) == ENXIO && !b2l_wifi_sta_cell_wanted());
+        powered = true;
+        assert(!b2l_wifi_sta_cell(1, 6, 5));
+        b2l_wifi_sta_gone();
+        assert(!b2l_wifi_sta_cell_wanted() && !b2l_wifi_sta_pending() && b2l_wifi_sta_cell(1, 6, 5) == ENXIO);
     }
     /* ---- round 144: the radio's thread ends (a failed access to the chip) ---- */
     {

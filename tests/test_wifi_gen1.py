@@ -35,6 +35,7 @@ pre = r'''
 #include <string.h>
 #include "b2l_wifi_crypto.h"
 #include "b2l_wifi_chanspec.h"
+#include "b2l_wifi_cell.h"
 #include "b2l_wifi_signal_pace.h"
 #include "b2l_wifi_doze.h"
 #include "b2l_wifi_beacons.h"
@@ -158,6 +159,13 @@ extern volatile uint32_t b2l_wifi_sleep_asked, b2l_wifi_sleep_answer;
 enum { AWAKE164, TOLD164, ASLEEP164, BACK164 };         /* what the chip is: told that the host sleeps, in D3hot, in D0 but not told yet */
 static void time164(void);
 int b2l_bt_linked(void) { return (int)bt164; }
+/* Round 182: the trial of Apple's direct link. cell182: 1 as it should be, 2 the cell is refused, 3 each frame of ours is, 4 a Bluetooth link
+ * comes meanwhile, 5 the chip gives another address. wanted: asked on the console; on: the radio has taken it. What it set, to be put back. */
+static unsigned cell182, wanted182, channel182, seconds182, on182, open182, sent182, mif182, taken182, mask182, events182, offered182;
+static uint32_t pm182, mpc182, infra182, beacon182; static uint8_t desired182[6];
+char b2l_wifi_country[3] = "IT";
+int b2l_wifi_sta_cell_wanted(void) { return wanted182 != 0; }
+unsigned b2l_wifi_sta_cell_take(unsigned *channel, unsigned *seconds) { const unsigned w = wanted182; *channel = channel182; *seconds = seconds182; wanted182 = 0; on182 = w; taken182++; return w; }
 int b2l_net_address4(uint8_t ip[4]) { ip[0] = 192; ip[1] = 0; ip[2] = 2; ip[3] = 7; return 1; }
 static void frame144(int group);
 static unsigned lit148, pm148, pm148_n;  /* round 148: the display on again; what the radio was told last, how often */
@@ -168,7 +176,7 @@ static void delay_for_interval(unsigned n, unsigned unit) {
         assert(mode >= 11 && n == 360 && !deferred_s && !maps); deferred_s = n; return;
     }
     assert(unit == NSEC_PER_MSEC && (n == 1 || n == 20 || n == 200 ||
-        (mode >= 5 && (n == 9 || n == 100)) || (mode >= 11 && n == 6000) || (mode >= 18 && n == 1000) ||
+        (mode >= 5 && (n == 9 || n == 100)) || (on182 && (n == 3 || n == 10)) || (mode >= 11 && n == 6000) || (mode >= 18 && n == 1000) ||
         (mode >= 25 && (n == 2 || n == 10)) || (mode >= 26 && n == 50 && (r144 == 3 || r144 == 8)))); now_us += n * 1000;
     if (nap164) time164();
 }
@@ -481,6 +489,72 @@ static void scan18_deliver(void) {
         scan18_next++;
     }
 }
+static void event182(unsigned type, unsigned status, unsigned flags, const uint8_t *d, unsigned bytes) {
+    uint8_t packet[72 + 16 + B2L_CELL_FRAME_MOST] = { 0 }, *m = packet + 24;
+    if (!nev18) { assert(0); return; }
+    memcpy(packet, firmware_chip_mac, 6); m[3] = (uint8_t)flags; m[7] = (uint8_t)type; m[11] = (uint8_t)status; m[22] = (uint8_t)(bytes >> 8); m[23] = (uint8_t)bytes;
+    static const uint8_t she[6] = { 6, 1, 2, 3, 4, 5 }; memcpy(m + 24, she, 6); if (bytes) memcpy(packet + 72, d, bytes);
+    const unsigned eid = ev18[--nev18]; memcpy(host_dram + buffer13(eid), packet, 72 + bytes); memset(host_dev + buffer13(eid), 1, 72 + bytes);
+    d2h13((const uint32_t[6]){ 0x0eu, eid, 0x00020000u, 72 + bytes, 0, 0 }); events182++;
+}
+/* what the trial asks of the chip: 0 when it is not the trial's */
+static unsigned cell182_asked(uint32_t cmd, const uint8_t *q, unsigned length, const void **data, unsigned *resp, int *status) {
+    static uint32_t word, form[2]; uint32_t v; const char *name = (const char *)q; const unsigned head = cmd == 262 || cmd == 263 ? (unsigned)strlen(name) + 1 : 0;
+    memcpy(&v, q + head, 4);
+    if (cmd == 262) {
+        if (!strcmp(name, "event_msgs")) return 0;
+        *data = &word; *resp = 4; word = 0;
+        if (!strcmp(name, "mpc")) { assert(length == 32); word = mpc182; return 1; }
+        assert(on182 & B2L_CELL_ASK);
+        if (!strcmp(name, "interface_create")) { assert(length == 40); for (unsigned k = 0; k < 20; k++) assert(!q[head + k]); form[0] = 2; form[1] = 9; *data = form; *resp = 8; return 1; }
+        assert(length == 32 && (!strcmp(name, "actframe_ver") || !strcmp(name, "aibss") || !strcmp(name, "ibss_coalesce_allowed") || !strcmp(name, "mchan") || !strcmp(name, "rsdb_mode") || !strcmp(name, "nan")));
+        if (!strcmp(name, "aibss")) { *resp = 0; *data = NULL; *status = -23; }
+        return 1;
+    }
+    if (cmd == 85) { word = pm182; *data = &word; *resp = 4; return 1; }
+    if (cmd == 19 || cmd == 75 || cmd == 107) { assert((on182 & B2L_CELL_ASK) && length == 4 && !v); word = cmd == 19 ? infra182 : cmd == 75 ? beacon182 : 0; *data = &word; *resp = 4; return 1; }
+    if (cmd == 86) { assert(length == 4); pm182 = v; return 1; }
+    if (cmd == 20) { assert(length == 4 && v < 2 && open182 != 1); infra182 = v; return 1; }
+    if (cmd == 22) { assert(length == 4 && !v && !infra182); return 1; }
+    if (cmd == 76) { assert(length == 4); beacon182 = v; return 1; }
+    if (cmd == 282) { assert(length == 6 && open182 != 1); memcpy(desired182, q, 6); return 1; }
+    if (cmd == 26) {
+        assert((on182 & B2L_CELL_OPEN) && length == 52 && v == 8 && !memcmp(q + 4, "b2l-cell", 8) && !memcmp(q + 36, b2l_cell_bssid, 6) && !memcmp(desired182, b2l_cell_bssid, 6));
+        for (unsigned k = 12; k < 36; k++) assert(!q[k]);
+        assert(q[44] == 1 && !q[45] && !q[46] && !q[47] && (unsigned)(q[48] | q[49] << 8) == b2l_cell_chanspec(channel182) && !infra182 && beacon182 == 10000 && !pm182 && !mpc182);
+        open182 = cell182 == 2 ? 3 : 1; return 1;
+    }
+    if (cmd == 23) { static uint8_t other[6] = { 2, 2, 2, 2, 2, 2 }; assert(length == 6); if (open182 != 1) { *status = -17; return 1; } *data = cell182 == 5 ? other : b2l_cell_bssid; *resp = 6; return 1; }
+    if (cmd == 52) { assert(length == 12 && v == 3 && !memcmp(q + 4, b2l_cell_bssid, 6) && open182); open182 = 2; return 1; }
+    if (cmd == 263 && (!strcmp(name, "wsec") || !strcmp(name, "wpa_auth"))) { assert(!v && !open182); return 1; }
+    if (cmd == 263 && !strcmp(name, "mpc")) { mpc182 = v; return 1; }
+    if (cmd == 263 && !strcmp(name, "event_msgs")) {
+        assert(length == 27);
+        for (unsigned k = 0; k < 16; k++) assert(q[head + k] == (uint8_t)(mask18[k] | (mask182 ? 0 : k == 7 ? 0x18 : k == 8 ? 0x40 : k == 9 ? 0x08 : 0)) || (mask182 && k >= 7 && k <= 9));
+        memcpy(mask18, q + head, 16); mask182++; return 1;
+    }
+    if (cmd == 263 && !strcmp(name, "actframe")) {
+        const uint8_t *h = q + head; const unsigned bytes = length - head - B2L_CELL_ACTION_HEAD; uint8_t want[B2L_CELL_ACTION_HEAD];
+        assert((on182 & B2L_CELL_SEND) && mask182 == 1 && (open182 == 1 || cell182 == 2 || !(on182 & B2L_CELL_OPEN)) && bytes > 200 && bytes <= B2L_CELL_FRAME_MOST);
+        sent182++; b2l_cell_action_head(want, channel182, open182 == 1 ? (cell182 == 3 && sent182 > 1 ? 10 : 0) : 100, sent182, bytes); assert(!memcmp(h, want, sizeof(want)));
+        assert(h[52] == 127 && h[53 + 5 - 1] == 0x10 - 0 && h[52 + 6] == ((sent182 - 1) % 4 ? 0 : 3)); mif182 += h[52 + 6] == 3;
+        if (cell182 == 3) *status = -2;
+        return 1;
+    }
+    printf("the trial asks %u %s\n", cmd, cmd == 262 || cmd == 263 ? name : ""); assert(0); return 0;
+}
+static void cell182_after(uint32_t cmd, const char *input, int status) {
+    if (cmd == 26) { event182(0, cell182 == 2 ? 1 : 0, 0, NULL, 0); if (cell182 != 2) event182(16, 0, 1, NULL, 0); }
+    if (cmd == 52) { event182(16, 0, 0, NULL, 0); on182 |= 0x100; }
+    if (cmd == 263 && !strcmp(input, "mpc") && mask182 == 2) on182 = 0;      /* the last it puts back: iOS's own from here */
+    if (cmd == 263 && !strcmp(input, "actframe") && !status) {
+        uint8_t d[16 + B2L_CELL_FRAME_MOST] = { 0, 1 }; static const uint8_t she[6] = { 6, 1, 2, 3, 4, 5 };
+        d[4] = d[5] = d[6] = 0xff; d[7] = (uint8_t)-61;
+        event182(60, sent182 == 5, 0, NULL, 0);
+        if (sent182 % 2) { const unsigned n = b2l_cell_frame(d + 16, B2L_CELL_FRAME_MOST, she, channel182, now_us, 0, "IT"); event182(75, 0, 0, d, 16 + n); offered182++; }
+        if (cell182 == 4 && sent182 == 7) bt164 = 1;
+    }
+}
 static void iovar15(uint32_t value) {
     const unsigned w = tcm13(0x2f0700), r = tcm13(0x2f0710);
     assert(mode >= 15 && value == (0xff000000u | w) && w != r && w < 64);
@@ -544,7 +618,8 @@ static void iovar15(uint32_t value) {
     const void *data = NULL;
     unsigned resp = 0, answer = 1, start_scan = 0;
     int status = 0;
-    if (cmd == 262 && !strcmp(input, "ver")) {
+    if (on182 && (answer = cell182_asked(cmd, (const uint8_t *)input, length, &data, &resp, &status)) != 0) {
+    } else if (answer = 1, cmd == 262 && !strcmp(input, "ver")) {
         assert(length == 256); data = version; resp = 32; answer = host13_fault != 8;
     } else if (cmd == 262 && !strcmp(input, "cur_etheraddr")) {
         assert(length == 32); data = have16 && host13_fault != 10 ? chip16 : firmware_chip_mac; resp = 6;
@@ -576,8 +651,6 @@ static void iovar15(uint32_t value) {
         for (unsigned k = 0; k < 32; k++) cnt[8 + 4 * k] = (uint8_t)(k * 3);
         cnt[136] = 0x00; cnt[137] = 0x04; cnt[138] = 32;
         assert(mode >= 24 && length == 2048); data = cnt; resp = sizeof(cnt);
-    } else if (cmd == 262 && !strcmp(input, "awdl")) {       /* round 181: a name this firmware does not know */
-        assert(mode >= 21 && length == 32); status = -23;
     } else if (cmd == 217) {
         /* mode 20: WLC_GET_VALID_CHANNELS, a wl_uint32_list_t; in, its room */
         static const uint32_t valid[22] = { 21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
@@ -899,6 +972,7 @@ static void iovar15(uint32_t value) {
         if (start_scan == 1) scan18_next = 0;       /* (2: only its last event is left) */
         scan18_deliver();
     }
+    if (on182) cell182_after(cmd, input, status);
     if (j23_link == 2) { j23_link = 1; ev23(0, 0, 0, 0); ev23(16, 0, 0, 1); }    /* SET_SSID, LINK up */
     if (j23_link == 5) { j23_link = 0; ev23(0, 3, 0, 0); }      /* SET_SSID: no such network */
     if (j23_link == 3) { j23_link = j26_gone == 2 ? 0 : 4; j23_left = 1; ev23(16, 0, 0, 0); }       /* LINK down */
@@ -1361,6 +1435,23 @@ int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, ui
     assert(sta_started && wait_ms && !net_up);
     *flags = 0;
     *ssid_len = *pass_len = 0;
+    on182 = 0;
+    if (cell182) {
+        /* (wanted while nothing is joined: the thread is woken with nothing of iOS's; 2: with its scan, which is done after it) */
+        switch (sta_step++) {
+        case 0: wanted182 = B2L_CELL_OPEN | B2L_CELL_SEND; channel182 = 44; seconds182 = cell182 == 1 ? 10 : 5; return cell182 == 2 ? 1 : 0;
+        case 1:
+            assert(taken182 == 1 && !wanted182 && open182 == 2 && sta_done_n == (cell182 == 2) && !memcmp(desired182, "\xff\xff\xff\xff\xff\xff", 6));
+            assert(infra182 == 1 && beacon182 == 100 && pm182 == 1 && mpc182 == 1 && mask182 == 2 && mask18[7] == 0 && mask18[8] == 0x20 && mask18[9] == 0);
+            mask182 = open182 = sent182 = mif182 = 0;
+            if (cell182 == 4) { bt164 = 1; wanted182 = B2L_CELL_OPEN; return 0; }
+            wanted182 = cell182 == 1 ? B2L_CELL_LISTEN | B2L_CELL_SEND : B2L_CELL_ASK; channel182 = 6; return 0;
+        case 2:
+            assert(taken182 == 2 && !open182 && (cell182 == 1 ? mask182 == 2 && sent182 > 40 : !mask182 && !sent182) && infra182 == 1 && beacon182 == 100 && pm182 == 1 && mpc182 == 1);
+            return 1;                                   /* and iOS's scan is heard as ever */
+        default: assert(!sta_done_err[sta_done_n - 1]); return -1;
+        }
+    }
     if (r134 == 1) {
         /* lists the chip takes: one that hears the networks (believed from then on), one that hears nothing */
         switch (sta_step++) {
@@ -2232,6 +2323,7 @@ static void reset(unsigned which, unsigned failure) {
     on135_asked = on135_listed = 0;
     plan134_told = plan134_refused_told = plan134_again = plan134_networks = plan134_now_silent = 0;
     gives134 = gives134_asked = deaf134 = 0; plan134_believed = 0;
+    wanted182 = on182 = open182 = sent182 = mif182 = taken182 = mask182 = events182 = offered182 = 0; pm182 = mpc182 = infra182 = 1; beacon182 = 100;
     told144 = sent144 = failed144 = heard144 = asked175 = 0; memset(asked144, 0, sizeof(asked144));
     lit148 = pm148 = pm148_n = 0;
     gone144 = step144 = reads144 = writes144 = moves144 = tx_db144 = pair144 = keys144 = quick144 = mark144 = 0;
@@ -3127,7 +3219,7 @@ int main(void) {
         }
         assert(strstr(logs, "private join record verified (a network to join; its name and password are never logged)\n"));
         assert(strstr(logs, "private join record: the name has only ASCII, no space at either end\n"));
-        assert(strstr(logs, "mode 21: Apple's direct link (awdl, status -23): this firmware does not have it\n"));
+        assert(!strstr(logs, "awdl"));          /* round 182: asked at each start until then; -23, and nothing else to learn */
         /* boot 95: each new network against the record's name, verdicts only */
         assert(strstr(logs, fault == 4 || fault == 5 ?
             "mode 23: network 1 (channel 1, RSSI -40 dBm, hidden) against the record's name: another length, not equal "
@@ -3374,6 +3466,31 @@ int main(void) {
     }
     slow135 = refused135 = 0; host13_fault = 0;
     puts("Firmware bring-up, mode 26, round 135: a first scan the firmware refuses, the radio given to iOS all the same: passed");
+    /* Round 182: the trial of Apple's direct link, with nothing joined; then once more, another way; then iOS's own scan */
+    static const char *const what182[] = { "a cell, then none", "the cell is refused", "each frame is refused", "a Bluetooth link comes", "another address" };
+    for (unsigned c = 0; c < 5; c++) {
+        reset(8, 0); firmware_fixture_nvram(good, sizeof(good)); nvram_fixture_bytes = sizeof(good);
+        firmware_fixture_clm();
+        firmware_fixture_join("ModelNet", "model passphrase");
+        host13_fault = 0; firmware_mac_mode = 2; j23_fault = 0; cell182 = c + 1;
+        b2l_wifi_diag_start();
+        bt164 = 0;
+        verify_quiet();
+        assert(taken182 == 2 && sta_done_n == (c == 1 ? 2u : 1u) && !wifi_cell_on && !wifi_joining && nev18 == 4);
+        assert(strstr(logs, "airdrop: the firmware is to tell of action frames: status 0\n") && strstr(logs, "airdrop: a cell on channel 44 asked for: status 0\n"));
+        assert(!!strstr(logs, "ms: the firmware made it, the link up; the cell's address is THE ONE ASKED FOR (status 0)\n") == (c == 0 || c == 2 || c == 3));
+        assert(!!strstr(logs, "the firmware could not, the link not said; the cell's address is none (status -17)\n") == (c == 1));
+        assert(!!strstr(logs, "the firmware made it, the link up; the cell's address is another (status 0)\n") == (c == 4));
+        assert(!!strstr(logs, "0 ms on the channel: refused, status -2\n") == (c == 2) && !!strstr(logs, "10 ms on the channel: refused, status -2\n") == (c == 2));
+        assert(!!strstr(logs, " frames (0 long), -61 dBm, here in 16 slots of 16, metric 1000, follows another\n") == (c != 2));
+        assert(!!strstr(logs, "airdrop: over: 1 stations heard, 0 frames of others\n") == (c != 2) && !!strstr(logs, "airdrop: over: 0 stations heard") == (c == 2));
+        assert(!!strstr(logs, "airdrop: 5 s: heard ") == (c == 0));
+        assert(!!strstr(logs, "airdrop: not now: a Bluetooth link\n") == (c == 3));
+        assert(!!strstr(logs, "airdrop: aibss: its own ad-hoc mode: refused (-23)\n") == (c != 0 && c != 3) && !!strstr(logs, "airdrop: interface_create: more than one station, and the form to ask for one: 0x2 0x9 (8 bytes)\n") == (c != 0 && c != 3));
+        assert(strstr(logs, "airdrop: the radio is iOS's again\n") && !strstr(logs, "00:25") && !strstr(logs, "06:01"));
+        printf("Firmware scan, mode 26, round 182, the trial of the direct link: %s: passed\n", what182[c]);
+    }
+    cell182 = 0;
     /* Round 115: one join each, with what went wrong in boot 114 */
     static const char *const what115[] = { "every completion", "no completion for data frames", "the firmware takes no more",
         "not found at first", "let go before the handshake", "an item never whole" };

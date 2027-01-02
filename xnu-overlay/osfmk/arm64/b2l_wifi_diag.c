@@ -82,6 +82,7 @@
 #include <vm/vm_kern_xnu.h>
 #include <arm64/b2l_wifi_crypto.h>
 #include <arm64/b2l_wifi_chanspec.h>
+#include <arm64/b2l_wifi_cell.h>
 #include <arm64/b2l_wifi_signal_pace.h>
 #include <arm64/b2l_wifi_doze.h>
 #include <arm64/b2l_wifi_beacons.h>
@@ -245,6 +246,9 @@ extern int b2l_wifi_sta_start(const uint8_t address[6], const uint8_t *ssid, uns
 extern int b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_t pass[64],
     unsigned *pass_len, unsigned *flags);
 extern int b2l_wifi_sta_pending(void);
+extern int b2l_wifi_sta_cell_wanted(void);      /* round 182: the trial of Apple's direct link is asked for (b2l_wifi_cell.h) */
+extern unsigned b2l_wifi_sta_cell_take(unsigned *channel, unsigned *seconds);
+extern char b2l_wifi_country[3];                /* b2l_wifi_sta.c: the network's, zeroes until one said it */
 extern void b2l_wifi_sta_done(int error);
 extern void b2l_wifi_sta_country(const char country[2]);
 extern void b2l_wifi_sta_heard_reset(void);
@@ -2241,6 +2245,29 @@ struct wifi_join_state {
 /* wifi_joining (declared above): while set, completions read elsewhere reach it */
 static unsigned wifi_rx_ready;                  /* mode 22: the firmware took receive buffers */
 
+/*
+ * Round 182: the trial of Apple's direct link (b2l_wifi_cell.h), while it runs. What is heard, and of what we sent: taken by the
+ * firmware, its word that it was sent (event 60) or not.
+ */
+static struct b2l_cell wifi_cell;
+static int wifi_cell_on;
+static unsigned wifi_cell_sent, wifi_cell_not_sent;
+
+static int
+wifi_cell_event(uint32_t type, uint32_t status, const uint8_t *packet, unsigned length)
+{
+    if (type == 75) {                           /* WLC_E_ACTION_FRAME_RX */
+        (void)b2l_cell_event(&wifi_cell, packet, length);
+        return 1;
+    }
+    if (type == 60) {                           /* WLC_E_ACTION_FRAME_COMPLETE */
+        if (status) wifi_cell_not_sent++;
+        else wifi_cell_sent++;
+        return 1;
+    }
+    return type == 70;                          /* WLC_E_ACTION_FRAME_OFF_CHAN_COMPLETE */
+}
+
 static void
 wifi_join_event(struct wifi_join_state *j, const uint8_t *packet, unsigned length)
 {
@@ -2253,6 +2280,7 @@ wifi_join_event(struct wifi_join_state *j, const uint8_t *packet, unsigned lengt
         return;
     }
     j->events++;
+    if (wifi_cell_on && wifi_cell_event(type, status, packet, length)) return;
     if (type == 0) j->set_ssid = (int)status + 1;               /* WLC_E_SET_SSID: 1 is success */
     else if (type == 16) j->link = (flags & 1u) ? 1 : -1;       /* WLC_E_LINK */
     else if (type == 5 || type == 6 || type == 11 || type == 12) {
@@ -4142,7 +4170,8 @@ wifi_service(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb,
     }
     wifi_serving = 0;
     b2l_net_link(0);
-    if (wifi_sta_mode) wifi_sta_lost = asked ? 0 : r ? WIFI_EIO : WIFI_ECONNRESET;
+    /* (left for the trial of Apple's direct link: iOS did not ask, and is told that the link was lost) */
+    if (wifi_sta_mode) wifi_sta_lost = asked && !b2l_wifi_sta_cell_wanted() ? 0 : r ? WIFI_EIO : WIFI_ECONNRESET;
     if (r)
         wlog("mode 25: the service stopped after about %u s: a ring access failed\n", ms / 1000);
     else if (asked)
@@ -4734,6 +4763,219 @@ wifi_sta_heard_any(struct wifi_region *regions, const uint32_t *info, uint32_t d
     return r < 0 ? -1 : 0;
 }
 
+/* ---- round 182: the trial of Apple's direct link (b2l_wifi_cell.h; "airdrop" on the USB console) ---- */
+
+static int
+wifi_cell_get(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last, unsigned *next,
+    unsigned cmd, const char *name, const uint8_t *value, unsigned value_bytes, unsigned length, const uint8_t **answer, unsigned *bytes,
+    int *status)
+{
+    int r = wifi_host_repost(regions, info, last, *next, 11);
+    if (r < 0) return -1;
+    *next += (unsigned)r;
+    *answer = NULL;
+    *bytes = 0;
+    *status = 0;
+    return wifi_host_var(regions, info, d2h_mb, last, "the trial", (*next)++, cmd, name, value, value_bytes, length,
+        WIFI_HOST_IOVAR_IN + 0x400u, answer, bytes, status);
+}
+
+/* What the firmware says it can do. Questions alone: nothing is changed by one (the stock driver asks "interface_create" so for its version). */
+static int
+wifi_cell_ask(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last, unsigned *next)
+{
+    static const struct { uint16_t cmd, zeroes, length; const char *name, *of; } asks[] = {
+        { 262, 0, 32, "actframe_ver", "the form of an action frame to send (1, 6, 2: the one known here)" },
+        { 262, 0, 32, "aibss", "its own ad-hoc mode" }, { 262, 0, 32, "ibss_coalesce_allowed", "ad-hoc cells of one name becoming one" },
+        { 262, 20, 40, "interface_create", "more than one station, and the form to ask for one" }, { 262, 0, 32, "mchan", "two channels by turns" },
+        { 262, 0, 32, "rsdb_mode", "two radios at a time" }, { 262, 0, 32, "mpc", "off when nothing is joined" }, { 262, 0, 32, "nan", "Wi-Fi Aware" },
+        { 19, 4, 4, "WLC_GET_INFRA", "1: networks, 0: ad-hoc" }, { 75, 4, 4, "WLC_GET_BCNPRD", "from one beacon to the next" },
+        { 107, 4, 4, "WLC_GET_MONITOR", "hears everything" },
+    };
+    static const uint8_t zero[20];
+    for (unsigned i = 0; i < sizeof(asks) / sizeof(asks[0]); i++) {
+        const uint8_t *answer;
+        unsigned bytes;
+        int status, r = wifi_cell_get(regions, info, d2h_mb, last, next, asks[i].cmd, asks[i].name, asks[i].zeroes ? zero : NULL,
+            asks[i].zeroes, asks[i].length, &answer, &bytes, &status);
+        if (r < 0) return -1;
+        if (r || status || !answer) wlog("airdrop: %s: %s: %s (%d)\n", asks[i].name, asks[i].of, r ? "no answer" : "refused", status);
+        else wlog("airdrop: %s: %s: %#x %#x (%u bytes)\n", asks[i].name, asks[i].of, bytes >= 4 ? wifi_le32(answer) : 0,
+            bytes >= 8 ? wifi_le32(answer + 4) : 0, bytes);
+    }
+    return 0;
+}
+
+/*
+ * The trial. An ad-hoc cell of our own on the link's fixed address, on one channel, for some seconds: what is heard of Apple's frames is
+ * counted, and nine times a second we say who we are, as its master. Or (B2L_CELL_LISTEN) no cell: only our frames, each staying on the
+ * channel for a tenth of a second, in case a cell is refused and the firmware passes on what it hears meanwhile. At the end
+ * everything set here is as it was. Nothing is joined when it starts (the service has ended); a Bluetooth link, which may be a car's, ends it
+ * at once. 0: go on, whatever came of it; -1: a failed access.
+ */
+static int
+wifi_cell_trial(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_mb, struct wifi_host_view *last, unsigned *next)
+{
+    static struct wifi_join_state j;
+    static const char name[] = "b2l-cell";
+    const uint8_t *answer;
+    uint8_t v[4], mask[16], had[16], spa[6], join[52], frame[B2L_CELL_ACTION_HEAD + B2L_CELL_FRAME_MOST];
+    unsigned channel = 0, seconds = 0, bytes, opened = 0, masked = 0, dwell = 100, refused = 0, frames = 0, taken = 0, said = 0;
+    uint32_t pm = 0, mpc = 0;
+    int status = 0, r, pm_had, mpc_had = 1;             /* 0: known, and put back at the end */
+    const unsigned what = b2l_wifi_sta_cell_take(&channel, &seconds);
+
+    if (!what || !wifi_chosen_mac(spa) || b2l_bt_linked()) {
+        wlog("airdrop: not now%s\n", what ? ": a Bluetooth link" : "");
+        return 0;
+    }
+    wifi_quick = 1;
+    r = what & B2L_CELL_ASK ? wifi_cell_ask(regions, info, d2h_mb, last, next) : 0;
+    if (r || !(what & (B2L_CELL_OPEN | B2L_CELL_LISTEN)) || !b2l_cell_chanspec(channel)) {
+        wifi_quick = wifi_quick_base;
+        return r;
+    }
+    memset(&j, 0, sizeof(j));
+    memset(&wifi_cell, 0, sizeof(wifi_cell));
+    memcpy(wifi_cell.self, spa, 6);
+    wifi_cell.channel = channel;
+    wifi_cell_sent = wifi_cell_not_sent = 0;
+    j.rx_read = last->d2h_write[2] < wifi_rings[4].items ? last->d2h_write[2] : 0;      /* as a join begins (wifi_host_join) */
+    j.tx_seen = last->d2h_write[1] < wifi_rings[3].items ? last->d2h_write[1] : 0;
+    wifi_cpl_skip(0, j.tx_seen);
+    wifi_cpl_skip(1, j.rx_read);
+    j.rx_next = wifi_rx_posted ? wifi_rx_posted : wifi_rxbufs;
+    wifi_joining = &j;
+    wifi_cell_on = 1;
+    pm_had = wifi_ask(regions, info, d2h_mb, last, next, 85, "WLC_GET_PM", &pm);
+    if (pm_had < 0) { r = -1; goto out; }
+    r = wifi_cell_get(regions, info, d2h_mb, last, next, 262, "mpc", NULL, 0, 32, &answer, &bytes, &status);
+    if (r < 0) goto out;
+    if (!r && !status && bytes >= 4) { mpc = wifi_le32(answer); mpc_had = 0; }
+    r = wifi_cell_get(regions, info, d2h_mb, last, next, 262, "event_msgs", NULL, 0, 32, &answer, &bytes, &status);
+    if (r < 0) goto out;
+    if (!r && !status && bytes >= 16) {
+        static const uint8_t on[4] = { 59, 60, 70, 75 };
+        memcpy(had, answer, 16);
+        memcpy(mask, had, 16);
+        for (unsigned i = 0; i < 4; i++) mask[on[i] / 8] |= (uint8_t)(1u << on[i] % 8);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "event_msgs", mask, 16, 0x400u, &status);
+        masked = !r;
+        if (r) goto out;
+        wlog("airdrop: the firmware is to tell of action frames: status %d\n", status);
+    }
+    static const struct { uint16_t cmd; const char *name; uint32_t value; int cell; } sets[] = {
+        { 86, "WLC_SET_PM", 0, 0 }, { 263, "mpc", 0, 0 }, { 20, "WLC_SET_INFRA", 0, 1 }, { 22, "WLC_SET_AUTH", 0, 1 }, { 263, "wsec", 0, 1 },
+        { 263, "wpa_auth", 0, 1 }, { 76, "WLC_SET_BCNPRD", 10000, 1 },
+    };
+    for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); i++) {
+        if (sets[i].cell && !(what & B2L_CELL_OPEN)) continue;
+        wifi_put(v, sets[i].value, 4);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, sets[i].cmd, sets[i].name, v, 4, 0x400u, &status);
+        if (r) goto out;
+        if (status) wlog("airdrop: %s %u: refused, status %d\n", sets[i].name, sets[i].value, status);
+    }
+    if (what & B2L_CELL_OPEN) {
+        opened = 1;
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 282, "WLC_SET_DESIRED_BSSID", b2l_cell_bssid, 6, 0x400u, &status);
+        if (r) goto out;
+        wlog("airdrop: the cell's address asked for: status %d\n", status);
+        memset(join, 0, sizeof(join));
+        wifi_put(join, sizeof(name) - 1, 4);
+        memcpy(join + 4, name, sizeof(name) - 1);
+        memcpy(join + 36, b2l_cell_bssid, 6);
+        wifi_put(join + 44, 1, 4);
+        wifi_put(join + 48, b2l_cell_chanspec(channel), 2);
+        r = wifi_join_set(regions, info, d2h_mb, last, next, 26, "WLC_SET_SSID", join, sizeof(join), 0x600u, &status);
+        if (r) goto out;
+        wlog("airdrop: a cell on channel %u asked for: status %d\n", channel, status);
+        unsigned waited = 0;
+        for (; !status && waited < 6000 && !(j.set_ssid && j.link) && j.set_ssid < 2; waited += 10) {
+            r = wifi_join_look(regions, info, d2h_mb, last, next, &j);
+            if (r) goto out;
+            delay_for_interval(10, NSEC_PER_MSEC);
+        }
+        r = wifi_cell_get(regions, info, d2h_mb, last, next, 23, "WLC_GET_BSSID", NULL, 0, 6, &answer, &bytes, &status);
+        if (r < 0) goto out;
+        const int in = !r && !status && bytes >= 6, ours = in && !memcmp(answer, b2l_cell_bssid, 6);
+        wlog("airdrop: after %u ms: the firmware %s, the link %s; the cell's address is %s (status %d)\n", waited, j.set_ssid == 1 ?
+            "made it" : j.set_ssid ? "could not" : "said nothing", j.link == 1 ? "up" : j.link ? "down" : "not said", ours ?
+            "THE ONE ASKED FOR" : in ? "another" : "none", status);
+        if (in) dwell = 0;                      /* the radio is on the channel by itself; without a cell each frame keeps it there */
+    }
+    const uint64_t began = mach_absolute_time();
+    uint64_t due = 0;
+    for (;;) {
+        uint64_t us = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
+        us /= 1000;
+        if (us >= (uint64_t)seconds * 1000000u || b2l_bt_linked()) break;
+        r = wifi_join_look(regions, info, d2h_mb, last, next, &j);
+        if (r) goto out;
+        if ((what & B2L_CELL_SEND) && us >= due && refused < 6) {
+            const unsigned n = b2l_cell_frame(frame + B2L_CELL_ACTION_HEAD, B2L_CELL_FRAME_MOST, spa, channel, us, frames % 4 == 0,
+                b2l_wifi_country);
+            b2l_cell_action_head(frame, channel, dwell, ++frames, n);
+            r = wifi_join_set(regions, info, d2h_mb, last, next, 263, "actframe", frame, B2L_CELL_ACTION_HEAD + n, 0x600u, &status);
+            if (r < 0) goto out;
+            if (r || status) {
+                if (refused++ < 2) wlog("airdrop: a frame of %u bytes, %u ms on the channel: refused, status %d\n", n, dwell, r ? 0 : status);
+                if (!dwell) dwell = 10;
+            } else if (!taken++) {
+                wlog("airdrop: the first frame (%u bytes) is taken\n", n);
+            }
+            due = us + B2L_CELL_EVERY_US;
+        }
+        if (us / 5000000u > said) {
+            said = (unsigned)(us / 5000000u);
+            wlog("airdrop: %u s: heard %u action frames: %u short, %u long, %u not Apple's, %u not read; %u stations; of ours %u taken, %u "
+                "sent, %u not, %u refused; %u data frames\n", said * 5, wifi_cell.action, wifi_cell.psf, wifi_cell.mif, wifi_cell.others,
+                wifi_cell.malformed, wifi_cell.peers, taken, wifi_cell_sent, wifi_cell_not_sent, refused, j.rx_cmplt);
+        }
+        delay_for_interval(3, NSEC_PER_MSEC);
+    }
+    r = 0;
+    for (unsigned k = 0; k < wifi_cell.peers; k++) {
+        const struct b2l_cell_peer *p = &wifi_cell.peer[k];
+        wlog("airdrop: station %u: kind %u (1 Mac, 2 iPhone), version %u.%u, %u frames (%u long), %d dBm, here in %u slots of 16, metric %u, "
+            "%s\n", k + 1, p->device, p->version >> 4, p->version & 15, p->frames, p->mif, p->rssi, p->slots, p->metric,
+            p->follows ? "FOLLOWS US" : "follows another");
+    }
+    wlog("airdrop: over: %u stations heard, %u frames of others\n", wifi_cell.peers, wifi_cell.crowd);
+out:
+    if (r >= 0) {
+        /* everything as it was; what does not answer is left */
+        static const uint8_t all[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+        int e = 0;
+        if (opened) {
+            uint8_t scb[12];
+            memset(scb, 0, sizeof(scb));
+            wifi_put(scb, 3, 4);
+            memcpy(scb + 4, b2l_cell_bssid, 6);
+            e = wifi_join_set(regions, info, d2h_mb, last, next, 52, "WLC_DISASSOC", scb, sizeof(scb), 0x400u, &status);
+            if (e >= 0) e = wifi_join_set(regions, info, d2h_mb, last, next, 282, "WLC_SET_DESIRED_BSSID", all, 6, 0x400u, &status);
+            wifi_put(v, 1, 4);
+            if (e >= 0) e = wifi_join_set(regions, info, d2h_mb, last, next, 20, "WLC_SET_INFRA", v, 4, 0x400u, &status);
+            wifi_put(v, 100, 4);
+            if (e >= 0) e = wifi_join_set(regions, info, d2h_mb, last, next, 76, "WLC_SET_BCNPRD", v, 4, 0x400u, &status);
+        }
+        if (e >= 0 && masked) e = wifi_join_set(regions, info, d2h_mb, last, next, 263, "event_msgs", had, 16, 0x400u, &status);
+        wifi_put(v, pm, 4);
+        if (e >= 0 && !pm_had) e = wifi_join_set(regions, info, d2h_mb, last, next, 86, "WLC_SET_PM", v, 4, 0x400u, &status);
+        wifi_put(v, mpc, 4);
+        if (e >= 0 && !mpc_had) e = wifi_join_set(regions, info, d2h_mb, last, next, 263, "mpc", v, 4, 0x400u, &status);
+        if (e >= 0) e = wifi_join_look(regions, info, d2h_mb, last, next, &j);          /* what the cell's end still had to say */
+        if (e < 0) r = -1;
+        wlog("airdrop: the radio is iOS's again%s\n", e ? ", but it did not answer everything" : "");
+    }
+    wifi_cell_on = 0;
+    wifi_joining = NULL;
+    if (j.rx_next) wifi_rx_posted = j.rx_next;
+    memset(&j, 0, sizeof(j));
+    wifi_quick = wifi_quick_base;
+    return r < 0 ? -1 : 0;
+}
+
 /*
  * Mode 26: the radio given to iOS. en0 is made as a Wi-Fi interface with its link down, the station side starts
  * (the private record's network, if any, is the standing one, asked for first) and this thread then does what it
@@ -4782,6 +5024,11 @@ wifi_sta_radio(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
     for (;;) {
         const int kind = b2l_wifi_sta_next(5000, name, &name_len, pass, &pass_len, &flags);
         if (kind < 0) break;                    /* the station side is gone */
+        if (b2l_wifi_sta_cell_wanted()) {       /* (what iOS asked waits for it: 60 s at most) */
+            if (wifi_cell_trial(regions, info, d2h_mb, last, next)) return -1;
+            *at = wifi_d2h_parsed;
+            if (kind == 0) continue;
+        }
         if (kind == 0) continue;
         if (kind == 1) {
             /* A scan: iOS's list is what this one hears. */
@@ -5052,17 +5299,6 @@ wifi_host_scan(struct wifi_region *regions, const uint32_t *info, uint32_t d2h_m
         if (r) return r < 0 ? -1 : 0;
         wlog("mode 21: in-firmware supplicant: %s; sup_wpa (status %d): %u\n", idsup ? "listed (idsup)" : "not listed",
             status, status == 0 && bytes >= 4 ? wifi_le32(answer) : 0);
-        /* Round 181: whether this firmware knows Apple's direct link ("awdl"), which AirDrop goes over (docs/airdrop.md): the
-         * list above names Wi-Fi Aware alone, and only the firmware's answer is the last word. -23: it does not know the name, as
-         * it said of "isup", "sup_wpa" and "cisdump" (the module's OTP, asked here until now and answered so at every start). */
-        r = wifi_host_repost(regions, info, last, *next, 9);
-        if (r < 0) return -1;
-        *next += (unsigned)r;
-        r = wifi_host_var(regions, info, d2h_mb, last, "mode 21", (*next)++, 262, "awdl", NULL, 0, 32,
-            WIFI_HOST_IOVAR_IN + 0x600u, &answer, &bytes, &status);
-        if (r) return r < 0 ? -1 : 0;
-        wlog("mode 21: Apple's direct link (awdl, status %d): %s\n", status, status == -23 ? "this firmware does not have it" :
-            status == 0 ? "this firmware HAS it" : "the firmware knows the name");
     }
     /* wl_escan_params_t (ESCAN_REQ_VERSION 1) or wl_escan_params_v2_t (2):
      * version, action, sync_id, then the scan parameters at 8. Version 1's

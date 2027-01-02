@@ -112,3 +112,8 @@ RFC 5869, SP 800-38D). The place of the chip's number is a fact from Samsung's p
 
 Round 179, files sealed under the code (`docs/vault.md`): no line of others is in it. AES-XTS is written from IEEE 1619 and the processors' manuals; its test
 has that standard's vector 10. The counts of cycles in the document are those that OpenSSL's `aesv8-armx.pl` (Apache-2.0) publishes, nothing copied.
+
+Round 182, `xnu-overlay/osfmk/arm64/b2l_wifi_cell.h`: the layouts of the direct link's action frames are those of Owly's specification
+(`docs/SPEC.md` 3.2 to 3.4, [t4t5/owly](https://github.com/t4t5/owly), MIT), written anew in C; no line of its program is here. What a plain card's ad-hoc
+cell can do for it was learnt there too. OWL and Nexmon (GPL) were not read for it. The forms of `actframe` and of the event before a received
+frame are facts from Samsung's published driver (GPL, nothing copied) and from the firmware file.

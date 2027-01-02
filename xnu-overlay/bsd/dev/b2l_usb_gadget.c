@@ -1285,6 +1285,52 @@ console_island(const char *arg)
 	    v[4], v[5], v[6]);
 }
 
+/*
+ * Round 182: what this phone's Wi-Fi can do for AirDrop, for the kernel's log (osfmk/arm64/b2l_wifi_cell.h; docs/airdrop.md). "ask" asks the
+ * chip; "cell" is on the air, as a station of Apple's direct link, for some seconds on one of its three channels; "listen" the same without
+ * a cell. The network is left for as long as it takes.
+ */
+extern int b2l_wifi_sta_cell(unsigned what, unsigned channel, unsigned seconds);        /* b2l_wifi_sta.c */
+extern int b2l_bt_linked(void);         /* B2LBluetooth.cpp */
+static void
+console_airdrop(const char *arg)
+{
+	static const struct { const char *word; unsigned what; } words[] = { { "ask", 1 }, { "cell", 2 | 8 }, { "listen", 4 | 8 }, { "hear", 2 } };
+	unsigned what = 0, n[2] = { 44, 30 };
+	size_t length = 0;
+
+	for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]) && what == 0; i++) {
+		length = strlen(words[i].word);
+		what = strncmp(arg, words[i].word, length) == 0 && (arg[length] == 0 || arg[length] == ' ') ? words[i].what : 0;
+	}
+	arg += what ? length : 0;
+	for (int i = 0; what != 0 && i < 2; i++) {
+		unsigned v = 0;
+
+		while (*arg == ' ') {
+			arg++;
+		}
+		if (*arg == 0) {
+			break;
+		}
+		while (*arg >= '0' && *arg <= '9' && v < 1000) {
+			v = v * 10 + (unsigned)(*arg++ - '0');
+		}
+		n[i] = v;
+	}
+	if (what == 0 || *arg != 0 || (n[0] != 6 && n[0] != 44 && n[0] != 149) || n[1] < 5 || n[1] > 60) {
+		say("airdrop ask | cell | hear | listen [6 | 44 | 149 [SECONDS, 5 to 60]]: a trial; the network is left meanwhile\n");
+		return;
+	}
+	if (b2l_bt_linked()) {
+		say("airdrop: not with a Bluetooth link, which may be the car's\n");
+		return;
+	}
+	const int error = b2l_wifi_sta_cell(what, n[0], n[1]);
+	say("airdrop: %s (%d)%s\n", error == 0 ? "asked of the radio" : error == EBUSY ? "one waits already" : "the radio is off", error,
+	    error == 0 ? ": what comes of it is in the log" : "");
+}
+
 /* Round 176: a file's clones with its own blocks, as Apple's. On the volume itself it is said: builds before 165 then refuse it */
 extern int apfs_rw_clones(const char *path, int on, uint64_t sum[6]);  /* apfs_rw.c */
 static void
@@ -1845,7 +1891,7 @@ console(char *line)
 	say("> %s%s%s\n", line, *arg ? " " : "", arg);
 	if (strcmp(line, "help") == 0) {
 		say("help, stat, uptime, log (all the log kept, again), ps, stack NAME, memory NAME, sysctl NAME, usb [restart | drop MS | watch on|off], "
-		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], pages [on|off], clones [on|off], launch [on|off|NAME], sleep [on|chip|off|S [chip]], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, vault, shut), recovery (the log synced, then TWRP)\n");
+		    "metal [NAME,... | -NAME | all | off], library [on|off], flip [one|newest|queue], touch [raw|HZ], ease [on|off], island [on|off|X Y ACROSS SENSOR CLEAR DOT], airdrop [ask|cell|hear|listen], pages [on|off], clones [on|off], launch [on|off|NAME], sleep [on|chip|off|S [chip]], open KEY (then tap, swipe, pinch, press, wait, screen, code, send, vault, shut), recovery (the log synced, then TWRP)\n");
 	} else if (strcmp(line, "stat") == 0) {
 		say("%s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %llu overwritten, "
 		    "%llu dropped by the console, %llu events, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets,
@@ -1881,6 +1927,8 @@ console(char *line)
 		console_ease(arg);
 	} else if (strcmp(line, "island") == 0) {
 		console_island(arg);
+	} else if (strcmp(line, "airdrop") == 0) {
+		console_airdrop(arg);
 	} else if (strcmp(line, "pages") == 0) {
 		console_pages(arg);
 	} else if (strcmp(line, "clones") == 0) {

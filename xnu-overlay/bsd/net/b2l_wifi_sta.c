@@ -59,6 +59,10 @@ int b2l_wifi_sta_air_cut(void);
 void b2l_wifi_sta_air_done(int what, unsigned networks);
 /* the link is served no longer and is about to end; b2l_wifi_sta_left says that it has */
 void b2l_wifi_sta_ending(void);
+/* round 182: the trial of Apple's direct link (osfmk/arm64/b2l_wifi_cell.h), asked for on the USB console */
+int b2l_wifi_sta_cell_wanted(void);
+unsigned b2l_wifi_sta_cell_take(unsigned *channel, unsigned *seconds);
+int b2l_wifi_sta_cell(unsigned what, unsigned channel, unsigned seconds);
 /* b2l_net.c: how good the link is, for iOS's scheduler (b2l_wifi_signal_quality; 0: no link) */
 void b2l_net_quality(int quality);
 
@@ -79,6 +83,8 @@ static struct {
 } box;
 static int sta_pending;                         /* read by the radio's service loop without the lock */
 static unsigned box_seq, taken_seq;             /* the request asked last; the one the radio took last */
+static int cell_wanted;                         /* as sta_pending: the trial below waits for the radio */
+static unsigned cell_channel, cell_seconds;
 static int radio_given, radio_gone;             /* round 144: the radio's thread serves this file; it has ended */
 
 /* What the station is doing and has joined. Under b2l_sta_lock. */
@@ -553,7 +559,7 @@ b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_
 		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
 	}
 	lck_mtx_lock(&b2l_sta_lock);
-	while (!(box.busy && !box.done && box.kind != STA_NONE)) {
+	while (!(box.busy && !box.done && box.kind != STA_NONE) && !cell_wanted) {
 		wait_result_t w = wait_ms ? lck_mtx_sleep_deadline(&b2l_sta_lock, LCK_SLEEP_DEFAULT, (event_t)&box.kind,
 		    THREAD_UNINT, deadline) : lck_mtx_sleep(&b2l_sta_lock, LCK_SLEEP_DEFAULT, (event_t)&box.kind, THREAD_UNINT);
 		if (w == THREAD_TIMED_OUT) {
@@ -568,7 +574,7 @@ b2l_wifi_sta_next(unsigned wait_ms, uint8_t ssid[32], unsigned *ssid_len, uint8_
 		*pass_len = box.pass_len;
 		*flags = box.flags;
 		taken_seq = box_seq;
-	} else if (wait_ms != 0 && rejoin_owed && powered && phase == HAKIOS_STA_IDLE && standing.ssid_length != 0) {
+	} else if (wait_ms != 0 && !cell_wanted && rejoin_owed && powered && phase == HAKIOS_STA_IDLE && standing.ssid_length != 0) {
 		/* round 134: nothing was asked of the radio for a whole wait: the ask of ours that was owed */
 		rejoin_owed = 0;
 		owed = 1;
@@ -795,7 +801,54 @@ b2l_wifi_sta_ending(void)
 int
 b2l_wifi_sta_pending(void)
 {
-	return __atomic_load_n(&sta_pending, __ATOMIC_RELAXED);
+	return __atomic_load_n(&sta_pending, __ATOMIC_RELAXED) || __atomic_load_n(&cell_wanted, __ATOMIC_RELAXED);
+}
+
+/*
+ * Round 182. The trial is not a request of the boundary's and does not go through the box: it ends the service as one does, the link counts
+ * as lost (iOS joins again by itself when the radio is back), and what iOS asks for meanwhile waits in the box.
+ */
+int
+b2l_wifi_sta_cell_wanted(void)
+{
+	return __atomic_load_n(&cell_wanted, __ATOMIC_RELAXED);
+}
+
+/* What is to be done (b2l_wifi_cell.h), 0: nothing; the radio has it then, and it is not wanted any more. */
+unsigned
+b2l_wifi_sta_cell_take(unsigned *channel, unsigned *seconds)
+{
+	lck_mtx_lock(&b2l_sta_lock);
+	const unsigned what = (unsigned)cell_wanted;
+	*channel = cell_channel;
+	*seconds = cell_seconds;
+	cell_wanted = 0;
+	lck_mtx_unlock(&b2l_sta_lock);
+	return what;
+}
+
+/* The USB console's: 0: the radio does it as soon as it is free; EBUSY: one waits already; ENXIO: no radio. */
+int
+b2l_wifi_sta_cell(unsigned what, unsigned channel, unsigned seconds)
+{
+	int error = 0;
+
+	lck_mtx_lock(&b2l_sta_lock);
+	if (!radio_given || !powered) {
+		error = ENXIO;
+	} else if (cell_wanted) {
+		error = EBUSY;
+	} else {
+		cell_channel = channel;
+		cell_seconds = seconds;
+		cell_wanted = (int)what;
+	}
+	lck_mtx_unlock(&b2l_sta_lock);
+	if (error == 0) {
+		thread_wakeup((event_t)&box.kind);
+		b2l_wake_pin_kick(7);
+	}
+	return error;
 }
 
 void
@@ -1000,6 +1053,7 @@ b2l_wifi_sta_gone(void)
 	radio_given = 0;
 	radio_gone = 1;
 	rejoin_owed = 0;
+	cell_wanted = 0;
 	if (box.busy && !box.done) {
 		box.error = ENXIO;
 		box.done = 1;

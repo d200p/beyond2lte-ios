@@ -121,6 +121,11 @@ int apfs_rw_clones(const char *path, int on, uint64_t sum[6])
 }
 int b2l_gpu_ease_set(int on, uint32_t *khz);
 static int pages = 0;
+static unsigned cell_n, cell_what, cell_at, cell_for; static int cell_says, bt_links;
+int b2l_wifi_sta_cell(unsigned what, unsigned channel, unsigned seconds);
+int b2l_wifi_sta_cell(unsigned what, unsigned channel, unsigned seconds) { if (cell_says) return cell_says; cell_n++; cell_what = what; cell_at = channel; cell_for = seconds; return 0; }
+int b2l_bt_linked(void);
+int b2l_bt_linked(void) { return bt_links; }
 int b2l_fb_pages_set(int on, uint64_t out[5]);
 int b2l_fb_pages_set(int on, uint64_t out[5]) { for (unsigned i = 0; i < 5; i++) out[i] = 70 + i; if (on >= 0 && pages >= 0) pages = on; return pages; }
 int b2l_gpu_ease_set(int on, uint32_t *khz) { if (on >= 0) ease = on; *khz = 572000; return ease; }
@@ -1134,6 +1139,10 @@ int main(void)
 	type("pages\r"); assert(pages == 0 && said("pages: off; 70 pictures without a copy, 71 copied because one waited, 72 because their memory is in pieces; iOS was told \"busy\" 73 times, and waited in vain 74"));
 	type("pages no\r"); assert(pages == 0 && said("pages [on | off]")); type("pages on\r"); assert(pages == 1 && said("pages: on;")); type("pages off\r"); assert(pages == 0);
 	pages = -1; type("pages on\r"); assert(said("off until the next start")); pages = -2; type("pages\r"); assert(said("never in this start")); pages = 0;
+	type("airdrop\r"); assert(!cell_n && said("airdrop ask | cell | hear | listen [6 | 44 | 149")); type("airdrop ask\r"); assert(cell_n == 1 && cell_what == 1 && said("airdrop: asked of the radio (0): what comes of it is in the log"));
+	type("airdrop cell 149 45\r"); assert(cell_n == 2 && cell_what == 10 && cell_at == 149 && cell_for == 45); type("airdrop listen 6\r"); assert(cell_n == 3 && cell_what == 12 && cell_at == 6 && cell_for == 30); type("airdrop hear\r"); assert(cell_n == 4 && cell_what == 2 && cell_at == 44);
+	type("airdrop cell 36\r"); type("airdrop cell 44 61\r"); type("airdrop cell 44 4\r"); type("airdrop cellar\r"); type("airdrop cell 44 30 x\r"); type("airdrop cell 99999999944 30\r"); assert(cell_n == 4);
+	cell_says = EBUSY; type("airdrop ask\r"); assert(said("one waits already")); cell_says = ENXIO; type("airdrop ask\r"); assert(said("the radio is off")); cell_n = 0; bt_links = 1; type("airdrop cell\r"); assert(!cell_n && said("not with a Bluetooth link")); bt_links = 0;
 	type("island\r"); assert(said("island: around the hole; the hole at 3540,243, 325 wide; 440 for iOS, content 310 away, the dot at 3765"));
 	type("island what\r"); assert(said("island [on | off | X Y")); type("island 3550 250\r"); assert(said("the hole at 3550,250")); type("island off\r"); assert(said("island: iOS's own"));
 	type("clones\r"); assert(!clones_on && said("clones: are copies; since the start 256 shared their blocks (2 MB), 768 were copies (4 MB); 5 MB copied when written, 6 MB shared now"));

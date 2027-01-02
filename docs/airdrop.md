@@ -49,8 +49,7 @@ the time.
   reachable over `awdl0` only, and Wi-Fi Aware is not named. So the last row of the table below is, by what is published, "never" up to 26.3.
   iOS 27 was not in it.
 - Galaxy phones of 2025 and 2026 share with iPhones since One UI 8.5. Which link they use was not found in a source that shows how it knows.
-- The driver now asks the firmware for `awdl` at each start, in the place of a question that was always answered -23 (`mode 21: Apple's direct
-  link (awdl, status ...)`). -23 closes the matter for this firmware.
+- The driver asked the firmware for `awdl` at each start: -23, it does not know the word (boot 200). No longer asked.
 - What needs none of this: files from an Android phone over the common Wi-Fi network, by Quick Share's own way for a network (mDNS and TCP). It
   would be a program of this port's, not AirDrop; not begun.
 
@@ -82,6 +81,43 @@ the time.
 
 So: six rounds at the least, for something whose last step is not in our hands. Before the second row, see with an iPhone and a listener whether
 AirDrop goes over Wi-Fi Aware at all. If it does not, the work is worth only the apps that use Wi-Fi Aware.
+
+## Round 182: another way to be tried
+
+**Wi-Fi Aware is out.** In iOS 27.2.1 `sharingd` binds AirDrop's listening, its search and its sending to `awdl0` alone. `wifip2pd` can carry
+Bonjour's questions over to Wi-Fi Aware, and has that off. So nothing of the table above would bring AirDrop.
+
+**The direct link without a firmware that knows it.** Its stations say when and where they are with action frames, and send data as frames
+of no network at all; both carry one fixed address, 00:25:00:ff:94:73, in the network's place. An ad-hoc cell is the one old thing a plain
+Wi-Fi chip has that sends and takes such frames. [Owly](https://github.com/t4t5/owly) (MIT) speaks with iPhones so on Linux, with cards whose
+firmware is as closed as this one, and its users tell of iOS 27.2.1 too. Here:
+
+- the chip makes its own cell, on that address, on **one** of the link's three channels (6, 44, 149): no hopping, so a station that is elsewhere
+  three quarters of the time is met a quarter of the time;
+- what we say goes out with `actframe`, the firmware's variable for action frames (its form, 52 bytes before the frame, was read in the
+  firmware file); what others say comes as its event 75.
+
+Not known before the trial: whether this firmware still makes a cell at all, whether it takes the address asked for, and whether it gives the
+host vendor action frames that no one there asked for. The estimate is one in four or five.
+
+**The trial** (`xnu-overlay/osfmk/arm64/b2l_wifi_cell.h`, `wifi_cell_trial` in the driver), on the USB console:
+
+| Command | What it does |
+| --- | --- |
+| `airdrop ask` | eleven questions to the firmware, nothing changed |
+| `airdrop cell [6\|44\|149 [seconds]]` | the cell, and nine times a second who we are, as a master of metric 1000 |
+| `airdrop hear [...]` | the cell, and nothing said |
+| `airdrop listen [...]` | no cell: each of our frames keeps the radio on the channel for a tenth of a second |
+
+It answers in the kernel's log with counts: frames heard, stations (by number, no address), what they are (Mac, iPhone), in how many slots of
+16 they are on our channel, and the line that matters, whether one **follows us**: then Apple's side has taken this phone for its master.
+The joined network is left for as long as it takes (5 to 60 s) and iOS joins it again. It is refused with any Bluetooth link, and ends if one
+comes: a car's CarPlay is never touched. At the end everything set is put back. Nothing starts it by itself.
+
+What would come after, if stations are heard and follow: data frames over the cell (one flow ring more), IPv6 on `awdl0`, and then AirDrop's own
+programs, which ask a driver for the link with 35 structures; or a program of ours in their place. Six to ten rounds, each of which may end it.
+
+**If nothing is heard**, the other way stays: files to and from Android phones over the common network, with Quick Share's own way for one.
 
 There is a key `BrowseAllInterfaces` in Apple's sharing programs (AirDrop over the common network). The other device would need it too, so it is
 of no use with somebody's iPhone; it was not tried.

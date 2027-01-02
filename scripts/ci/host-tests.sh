@@ -335,6 +335,7 @@ python3 tests/test_steps.py #15
 python3 tests/test_motion_types.py
 python3 tests/test_product_id.py
 python3 tests/test_wifi_air.py
+python3 tests/test_wifi_cell.py
 python3 tests/test_gnss_slot.py
 python3 tests/test_gnss_service.py
 python3 tests/test_camera_model.py
@@ -371,6 +372,7 @@ python3 tests/test_function_constants.py
 python3 tests/test_metal_wait.py
 python3 tests/test_metal_left.py
 python3 tests/test_metal_answers.py
+python3 tests/test_metal_families.py
 python3 tests/test_sampler_levels.py
 python3 tests/test_indirect.py
 python3 tests/test_shared_buffer.py

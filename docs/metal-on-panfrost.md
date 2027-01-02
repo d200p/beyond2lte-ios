@@ -1406,6 +1406,9 @@ other bindings with the same low bits. A command that writes a buffer makes the 
 with 4 samples, so what they showed was never written. A Gallium blit from 4 samples to 1 does it
 at the end of the pass; depth and stencil take sample 0, Metal's default.
 
+(Round 182: Maps' map, `VectorKit`, hears yes for Apple 2 as well. It asks seven families at once and takes one thing of that one: that ASTC is
+read. Hearing no, it gave a landmark's ASTC texture the format 0, and Maps ended itself near the Colosseum. Nobody else gets that answer.)
+
 **Families.** `supportsFamily:` gives the answer of Metal's own class, and Apple 2 to Metal
 Performance Shaders alone: it aborts the program on a device without it. (Round 122 said no to
 Apple 1 as well, which made everything slower: corrected in round 124.)
