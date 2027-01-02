@@ -95,7 +95,8 @@ static id r_view(id s, SEL c) { (void)c; return s->one; }
 static struct island_rect u_rect(id s, SEL c) { (void)c; return (struct island_rect){ s->v[0], s->v[1], s->v[2], s->v[3] }; } static double u_alpha(id s, SEL c) { (void)c; return s->alpha; } static void u_fade(id s, SEL c, double a) { (void)c; s->alpha = a; }
 static int within, animated, still; static void u_dirty(id s, SEL c) { (void)c; s->dirty++; } static void u_lay(id s, SEL c) { (void)c; s->laid++; animated += within == 1; still += within == 2; }
 static id b_region(id s, SEL c, id n) { (void)c; NEED(CFEqual(n, CFSTR("trailing"))); return s->one; }
-static struct island_rect avoided; static int avoids; static id avoid_settings; static unsigned long avoid_options; static void b_avoid(id s, SEL c, struct island_rect f, id st, unsigned long o) { (void)s; (void)c; avoided = f; avoid_settings = st; avoid_options = o; avoids++; }
+static struct island_rect avoided; static int avoids; static id avoid_settings; static unsigned long avoid_options; static id patch, a_shape, switcher, drawn_on; static struct island_rect s_handle(id o, SEL c, long role, id layout) { (void)o; (void)c; NEED(role == 1 && layout == a_shape); return (struct island_rect){ 158.5, 0, 76, 54 }; } static struct island_drawn drawn; static void g_drawn(id o, SEL c, struct island_drawn how) { (void)c; drawn_on = o; drawn = how; }
+static void b_avoid(id s, SEL c, struct island_rect f, id st, unsigned long o) { (void)s; (void)c; avoided = f; avoid_settings = st; avoid_options = o; avoids++; }
 static void a_try(id s, SEL c, id st, bool cur, island_block b, id done) { (void)s; (void)c; NEED(st && cur && !done); within = 1; b(); within = 0; } static void u_without(id s, SEL c, island_block b) { (void)s; (void)c; within = 2; b(); within = 0; }
 #define PLACE "{CGRect={CGPoint=dd}{CGSize=dd}}"
 static id controller, element, bar, region; static struct meth before[5]; static Method hooked[5];
@@ -113,6 +114,8 @@ static void world(void)
 	cls("BSAnimationSettings", o); Class am = cls("class BSAnimationSettings", o); ADD(am, "tryAnimatingWithSettings:fromCurrentState:actions:completion:", "v44@0:8@16B24@?28@?36", a_try);
 	Class e = cls("SAUIElementView", u); ADD(e, "trailingTransformView", "@16@0:8", e_trailing); ADD(e, "_layoutProvidedView:transformView:frame:animated:", "v68@0:8@16@24" PLACE "32B64", e_layout); element = thing(e); element->one = thing(u);
 	Class r = cls("STUIStatusBarRegion", o); ADD(r, "initWithIdentifier:", "@24@0:8@16", r_init); ADD(r, "setOffsetable:", "v20@0:8B16", r_may); ADD(r, "offsetable", "B16@0:8", r_mays); ADD(r, "setOffset:", "v32@0:8{UIOffset=dd}16", r_move); ADD(r, "offset", "{UIOffset=dd}16@0:8", r_moved); ADD(r, "contentView", "@16@0:8", r_view);
+	Class g = cls("_SBSystemApertureGainMapView", u); ADD(g, "setRenderingConfiguration:", "v40@0:8{SBSystemApertureContainerRenderingConfiguration=qqB}16", g_drawn); patch = thing(cls("_SBSystemApertureMagiciansCurtainView", g)); a_shape = thing(g);
+	Class sw = cls("SBSwitcherController", o); ADD(sw, "statusBarAvoidanceFrameForLayoutRole:layoutState:", PLACE "32@0:8q16@24", s_handle); switcher = thing(sw);
 	Class b = cls("STUIStatusBar", u); ADD(b, "regionWithIdentifier:", "@24@0:8@16", b_region); ADD(b, "setAvoidanceFrame:animationSettings:options:", "v64@0:8" PLACE "16@48Q56", b_avoid); bar = thing(b); bar->v[2] = 393; bar->v[3] = 54;
 	Method all[5] = { &m->m[0], &v->m[0], &e->m[1], &r->m[0], &b->m[1] }; for (int i = 0; i < 5; i++) { hooked[i] = all[i]; before[i] = *all[i]; }
 }
@@ -178,6 +181,13 @@ int main(void)
 	avoid(121.5, TOP, 150, SH, spring, 0); NEED(region->c[0] < -100); avoid(196.5 - rest / 2, TOP, rest, SH, spring, 0); NEED(region->c[0] == 0 && region->one->alpha == 1);       /* gone: back */
 	avoid(121.5, TOP, 150, SH, spring, 0); NEED(region->c[0] < -100); avoid(1e300 * 1e10, 1e300 * 1e10, 0, 0, spring, 0); NEED(region->c[0] == 0 && avoided.width == 0);      /* nothing to avoid: iOS's own word, and back */
 	avoid(121.5, TOP, 150, SH, spring, 0); bar->v[2] = 852; avoid(700, 100, SH, 150, spring, 0); NEED(region->c[0] == 0 && avoided.x == 700 && avoided.width == SH); bar->v[2] = 393;        /* on its side */
+	/* the black patch in the middle is never drawn; the shapes are, as iOS says */
+	{ const struct island_drawn black = { 2, 1, true }; island_curtain_fn draw = CALL(island_curtain_fn, patch, "setRenderingConfiguration:");
+	  draw(patch, "setRenderingConfiguration:", black); NEED(drawn_on == patch && drawn.style == 0 && drawn.cloning == 0 && !drawn.flag); draw(a_shape, "setRenderingConfiguration:", black); NEED(drawn_on == a_shape && drawn.style == 2 && drawn.cloning == 1 && drawn.flag);
+	  words[0] = 0; clock_ns += 1100000000ull; draw(patch, "setRenderingConfiguration:", black); NEED(drawn_on == patch && drawn.style == 2 && drawn.flag); words[0] = 1; clock_ns += 1100000000ull; draw(patch, "setRenderingConfiguration:", black); NEED(drawn.style == 0); asked = 1; }
+	/* over an app no room for an iPad's handle: nothing at all, which put together with the island leaves the island */
+	{ island_handle_fn handle = CALL(island_handle_fn, switcher, "statusBarAvoidanceFrameForLayoutRole:layoutState:"); struct island_rect h = handle(switcher, "s", 1, a_shape); NEED(h.x > 1e300 && h.y > 1e300 && h.width == 0 && h.height == 0);
+	  words[0] = 0; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.x == 158.5 && h.width == 76 && h.height == 54); words[0] = 1; clock_ns += 1100000000ull; h = handle(switcher, "s", 1, a_shape); NEED(h.width == 0); asked = 1; }
 	region->flag = 0; const int m = moves; avoid(121.5, TOP, 150, SH, spring, 0); NEED(moves == m); region->flag = 1; bar->one = 0; avoid(121.5, TOP, 150, SH, spring, 0); NEED(moves == m); bar->one = region;
 	/* the kernel is asked once a second; off, or not to be believed: iOS's own, and the icons back */
 	avoid(121.5, TOP, 150, SH, spring, 0); NEED(region->c[0] < -100 && asked == 1); words[0] = 0; avoid(121.5, TOP, 150, SH, spring, 0); NEED(asked == 1); clock_ns += 1100000000ull; avoid(121.5, TOP, 150, SH, spring, 0); NEED(asked == 2 && region->c[0] == 0 && avoided.x == 121.5 && avoided.width == 150);
@@ -232,6 +242,12 @@ for old, new in [
     ('strcmp(ivar_getTypeEncoding(finished), "B") != 0 || ', ''),
     (' || ivar_getOffset(finished) <= 0', ''),
     ('(edge < 0 ? edge - 0.5 : edge + 0.5)', '(edge)'),
+    ('object_getClass(self) == island_curtain_class && island_now()->on', 'false'),
+    ('object_getClass(self) == island_curtain_class && ', ''),
+    ('island_curtain_class && island_now()->on', 'island_curtain_class'),
+    ('how = (struct island_drawn){ 0, 0, false };', 'how.style = 1;'),
+    ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return false ? (struct island_rect){ __builtin_inf()'),
+    ('return island_now()->on ? (struct island_rect){ __builtin_inf()', 'return true ? (struct island_rect){ __builtin_inf()'),
 ]:
     assert HEADER.count(old) == 1, (HEADER.count(old), old)
     r = run(HEADER.replace(old, new))

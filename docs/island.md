@@ -6,7 +6,7 @@ The model this phone is to iOS has a slot in the middle of the status bar, 126 x
 hole at the right, its middle at about point 354, 24 of 393 x 852 and 32.5 points wide (from Samsung's own cutout, 203 x 149 pixels at the
 right corner of 1440 x 3040: not measured with a ruler). `/product/island-notch-location` in the device tree is what MobileGestalt's
 `DeviceSupportsDynamicIsland` looks for; with it SpringBoard shows what an iPhone shows there. Everything of the island is iOS's own;
-`userspace/b2l-island.h`, in SpringBoard only, changes four answers on their way:
+`userspace/b2l-island.h`, in SpringBoard only, changes six answers on their way:
 
 | what | iOS | here |
 |---|---|---|
@@ -14,12 +14,21 @@ right corner of 1440 x 3040: not measured with a ruler). `/product/island-notch-
 | the places of the black shapes, as `SBSystemApertureViewController` takes them from its preferences | centred; a second one at the right | the pill ends around the hole and grows to the left, the second one at its left; an open one lies below the hole |
 | the content at the pill's right end, `-[SAUIElementView _layoutProvidedView:...]` | beside the edge | 31 points further in, so that the hole is free |
 | the status bar's room, `-[STUIStatusBar setAvoidanceFrame:animationSettings:options:]` | clock and icons make room | laid out as at rest; Wi-Fi and battery slide left of the pill with the pill's own spring, and back |
+| the black patch over the slot, `_SBSystemApertureMagiciansCurtainView` | drawn while something is shown | never drawn (round 182) |
+| an app's own room in the status bar, `-[SBSwitcherController statusBarAvoidanceFrameForLayoutRole:layoutState:]` | 76 x 54 points in the middle, for an iPad's window handle | none (round 182) |
 
 iOS's preferences and descriptions are never written to: the views get copies (`copyWithBlock:`), so the reckoning behind them (which goes on
 from the last state) does not see the difference. Between a small and an open island the place is a mixture by height, without a step. The
 icons can be moved because their region is made "offsetable" at its birth, which is what iOS does with the iPad's status bar. If there is no
 room between clock and pill the icons are left out for as long as it lasts. On its side the display has no status bar beside the hole and nothing
 is moved. A class or a method that is not as it was read: nothing at all is changed, and the log says which.
+
+Round 182, from the user's pictures of boot 200 on a white page. iOS covers an iPhone's slot with a black patch as long as the island shows
+something; here it lay over the Wi-Fi and battery icons. And over every app iOS leaves room for the handle an iPad's windows have: with an
+iPhone's slot in the middle it makes no difference, with ours the two together were 54 points high and 76 wide at least. So an island at rest
+looked like a small one (the icons stood 33 points to the left in every app, always) and a small one like one that opens (they moved by three
+quarters of the way, and the battery was half under the pill). The sensor's width must not be changed on the running phone: iOS keeps what it
+was told, and a black shape stays behind until it is put back.
 
 The numbers come from the kernel (`kern.b2l_island`, `bsd/dev/b2l_home_screen.c`), so that the eye can judge on the running phone:
 `island X Y [ACROSS [SENSOR [CLEAR [DOT]]]]` on the USB console, in tenths of a point; `island off` is iOS's own place. They hold until the next

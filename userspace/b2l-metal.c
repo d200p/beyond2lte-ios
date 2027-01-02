@@ -7518,14 +7518,14 @@ device_max_fragment_samplers(id self, SEL _cmd)
 	return 16;
 }
 
-/* Whether the caller is Metal Performance Shaders. Asked of dyld once for each of
- * the last two callers: boot 123 spent two thirds of backboardd's own time there,
+/* Whether the caller is one of the two to whom Apple2 means no more than this GPU can do: Metal Performance Shaders, and VectorKit, the
+ * drawing part of Maps. Asked of dyld once for each of the last two callers: boot 123 spent two thirds of backboardd's own time there,
  * when every question was looked up. */
 static bool
-called_by_mps(const void *caller)
+apple2_is_enough_for(const void *caller)
 {
-	static const void *_Atomic mps, *_Atomic other;
-	if (caller == mps) {
+	static const void *_Atomic one, *_Atomic other;
+	if (caller == one) {
 		return true;
 	}
 	if (caller == other) {
@@ -7533,9 +7533,9 @@ called_by_mps(const void *caller)
 	}
 	Dl_info info = { 0 };
 	const bool yes = dladdr(caller, &info) != 0 && info.dli_fname != NULL &&
-	    strstr(info.dli_fname, "MetalPerformanceShaders") != NULL;
+	    (strstr(info.dli_fname, "MetalPerformanceShaders") != NULL || strstr(info.dli_fname, "/VectorKit") != NULL);
 	if (yes) {
-		mps = caller;
+		one = caller;
 	} else {
 		other = caller;
 	}
@@ -7549,6 +7549,12 @@ called_by_mps(const void *caller)
  * Apple2 to Apple11, and abort the program without (boot 121: Weather, for its
  * map). Nothing above keeps everyone off the tile shaders and image blocks of
  * Apple4 and later.
+ *
+ * Round 182: so does VectorKit, which takes Apple2 for one thing alone: that ASTC
+ * is read (ggl::Device's constructor; ggl::getPixelFormat then gives the format
+ * and not 0). The Mali reads it and b2l_mtl.c has every one of its formats, but
+ * the no made format 0 of a landmark's texture, and Maps ended itself: "VectorKit
+ * received null texture from Metal" (boot 200, over the Colosseum).
  *
  * Round 122 said no to everyone but MPS here, also to Apple1, and that was the
  * cause of most of what boots 122 and 123 showed. Core Animation takes Apple1 to
@@ -7568,7 +7574,7 @@ device_supports_family(id self, SEL _cmd, long family)
 	struct objc_super up = { self, metals };
 	bool yes = ((bool (*)(struct objc_super *, SEL, long))objc_msgSendSuper)(&up, _cmd, family);
 	if (!yes && family == 1002) {
-		yes = called_by_mps(__builtin_return_address(0));
+		yes = apple2_is_enough_for(__builtin_return_address(0));
 	}
 	/* (round 136: the refusals only, eight a process; 24 answers of each process until then) */
 	static _Atomic unsigned told;
