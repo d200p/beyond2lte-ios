@@ -43,11 +43,14 @@ is for, by the registry's number, and that number was written down here too earl
 had asked for the wrong order. A socket that is refused has a line of its own from here on: `a socket of pid N is for no interface of its own`.
 
 What comes after that step was read in bluetoothd and in configd's published source, and is there: the `BSD Name`, the role (`InterfaceRole`, which makes it
-"Bluetooth PAN" for SystemConfiguration), a network service of its own with DHCP, `SIOCGIFMEDIA`. Not seen working yet.
+"Bluetooth PAN" for SystemConfiguration), a network service of its own with DHCP, `SIOCGIFMEDIA`.
+
+**Seen working in boot 200** (build 168, 2 January 2027): the S25's network, the Wi-Fi off for 44 seconds of it, pages loading; 2094 frames in,
+1633 out, none lost; the link made and ended once, in order. Still to be seen: in the car, beside CarPlay.
 
 The same interface serves the other way round too (the other phone uses this one's network, iOS's own Personal Hotspot), which this phone, without a modem, has nothing to give
 for. Which of the two it is, is up to who calls: **the phone that wants the network has to be the one that connects**, so: tethering on over there, then tap
 the other phone in this one's Bluetooth settings.
 
-Tests: `tests/test_user_ethernet.py` (on a made-up kernel). With round 179's change not tried on the phone yet. To read there: `B2L BT NET: a program may ask`, then with
+Tests: `tests/test_user_ethernet.py` (on a made-up kernel). To read on the phone: `B2L BT NET: a program may ask`, then with
 the other phone linked `en2 is there for a program`, `en2: the link is up`; at the end how many frames went each way.
