@@ -24,16 +24,26 @@ struct b2l_dump_thread {
     int state;
 };
 
-/* The task called NAME, with a reference; TASK_NULL, and said so, when there is none */
+/* The task called NAME, or of that number (round 182: "ps" gives sixteen letters of a name, and this wants it whole), with a reference;
+ * TASK_NULL, and said so, when there is none */
 static task_t
 b2l_task_named(const char *name)
 {
     task_t target = TASK_NULL, task;
+    int number = 0;
+    const char *digit = name;
+
+    for (; *digit >= '0' && *digit <= '9' && number < 10000000; digit++) {
+        number = number * 10 + (*digit - '0');
+    }
+    if (*digit != 0) {
+        number = 0;
+    }
 
     lck_mtx_lock(&tasks_threads_lock);
     queue_iterate(&tasks, task, task_t, tasks) {
         void *proc = get_bsdtask_info(task);
-        if (proc != NULL && strcmp(proc_best_name(proc), name) == 0) {
+        if (proc != NULL && (number != 0 ? task_pid(task) == number : strcmp(proc_best_name(proc), name) == 0)) {
             target = task;
             task_reference(target);
             break;

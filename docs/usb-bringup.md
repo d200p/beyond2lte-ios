@@ -64,7 +64,7 @@ nothing has to be switched.
 - `scripts/usb-console.ps1`: the reader for Windows, which needs no driver
   (usbser.sys).
 
-Console: `help`, `stat`, `uptime`, `log`, `ps`, `stack NAME` (the threads of a
+Console: `help`, `stat`, `uptime`, `log`, `ps`, `stack NAME` (or its number from `ps`; the threads of a
 program), `metal NAME,...` (who else sees the Metal device), `sysctl NAME` (read only),
 `usb [restart | drop MS | watch on|off]`, `library on|off` (our library in the apps that
 start from now on), `flip [one|newest|queue]` and `touch [raw|HZ]` (round 140's

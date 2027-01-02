@@ -868,7 +868,8 @@ BT.2020. Written and tried on the PC; **not seen on a phone** -- but the offer a
   kernel does not offer HDR any more, from cameracaptured's next start on. So also after two graphs that came to nothing (`b2l-lens-8`; round 180 has the rule).
   Reckoned from the phone's logs for eight bits: 12 to 22 ms for the viewfinder's picture and the film's.
 - **The Camera app and Settings** (`b2l-camera-app.h`) are told by a notice's state, `org.hakios.camera.films`. Settings gets CameraUI with the camera's page, long after its start: it is
-  told then, and if the page was quicker, the switch is there the second time the page is opened.
+  told then. The page was quicker (boot 200: no *Record Video* row at all the first time); since round 182 it is told when the page's list is
+  made (`PSListController`'s `init`), which is before it asks.
 
 To read:
 

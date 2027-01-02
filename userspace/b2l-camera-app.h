@@ -403,7 +403,11 @@ camera_app_answers(const char *args, int counts)
 }
 
 /* Settings: CameraUI comes with the camera's page. Looked for after every new image, on the main queue and never in dyld's own call (its locks are
- * held there); what the page has made by then is written too. A page that was quicker than that is right the next time it is opened. */
+ * held there); what the page has made by then is written too. The page is quicker than that (round 182: Record Video was there only the second time
+ * it was opened): so it is looked for as well when a page's list is made (PSListController's init), which is after its bundle has come and before
+ * it has asked anything. Both on the main thread; the first of the two does it, once. */
+typedef id (*camera_page_fn)(id self, SEL cmd);
+static camera_page_fn camera_page_original;
 static char *camera_late_args;
 static int camera_late;                 /* 1: a look is on its way; 2: it has come */
 
@@ -413,6 +417,9 @@ camera_look(void *context)
 	const Class c = objc_lookUpClass("CAMCaptureCapabilities");
 
 	(void)context;
+	if (__atomic_load_n(&camera_late, __ATOMIC_ACQUIRE) == 2) {
+		return;                         /* done: a second time would take our own answers for the originals */
+	}
 	if (c == Nil) {
 		__atomic_store_n(&camera_late, 0, __ATOMIC_RELEASE);
 		return;
@@ -439,11 +446,27 @@ camera_image(const struct mach_header *header, intptr_t slide)
 	}
 }
 
+static id
+camera_page(id self, SEL cmd)
+{
+	if (__atomic_load_n(&camera_late, __ATOMIC_ACQUIRE) != 2 && objc_lookUpClass("CAMCaptureCapabilities") != Nil) {
+		camera_look(NULL);
+	}
+	return camera_page_original(self, cmd);
+}
+
 static void
 camera_app_install(const char *args)
 {
 	if (strcmp(getprogname(), "Preferences") == 0 && objc_lookUpClass("CAMCaptureCapabilities") == Nil) {
 		if ((boot_number(args, "b2l_camera_app", 3) & 1) != 0 && (camera_late_args = strdup(args)) != NULL) {
+			const Class page = objc_lookUpClass("PSListController");
+			const Method made = page != Nil ? class_getInstanceMethod(page, sel_registerName("init")) : NULL;
+
+			if (made != NULL && method_getNumberOfArguments(made) == 2) {
+				camera_page_original = (camera_page_fn)method_getImplementation(made);
+				method_setImplementation(made, (IMP)camera_page);
+			}
 			_dyld_register_func_for_add_image(camera_image);
 		}
 		return;

@@ -93,3 +93,96 @@ with tempfile.TemporaryDirectory() as tmp:
     source.write_text(C.replace('@ROOT@', ROOT.as_posix()), encoding='utf-8')
     subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+# Settings (round 182): the camera's page is told before it asks, the first time it is opened too, and once. On a made-up runtime.
+LATE = r'''
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+typedef struct thing { int of; } *id; typedef const char *SEL; typedef struct thing *Class; typedef struct way { void *does; } *Method; typedef void *IMP;
+typedef id (*camera_init_fn)(id, SEL, long);
+#define Nil ((Class)0)
+struct mach_header { int x; };
+static int failed;
+#define NEED(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); failed = 1; return 1; } } while (0)
+static struct thing camera_class, list_class, page; static int camera_there, list_there = 1, arguments = 2; static long wanted = 3;
+static const char *program = "Preferences";
+static const char *name_now(void) { return program; }
+#define getprogname name_now
+static struct way list_init, caps_way; static int answers, answers_at_init = -1, inits, filled;
+static camera_init_fn camera_init_original;
+static Class objc_lookUpClass(const char *n) { return !strcmp(n, "CAMCaptureCapabilities") && camera_there ? &camera_class : !strcmp(n, "PSListController") && list_there ? &list_class : Nil; }
+static SEL sel_registerName(const char *n) { return n; }
+static Method class_getInstanceMethod(Class c, SEL s) { return c == &list_class && !strcmp(s, "init") ? &list_init : NULL; }
+static Method class_getClassMethod(Class c, SEL s) { (void)s; return c == &camera_class ? &caps_way : NULL; }
+static unsigned method_getNumberOfArguments(Method m) { (void)m; return (unsigned)arguments; }
+static IMP method_getImplementation(Method m) { return m->does; }
+static IMP method_setImplementation(Method m, IMP i) { IMP old = m->does; m->does = i; return old; }
+static id caps(id self, SEL s) { (void)self; (void)s; return &page; }
+#define objc_msgSend caps
+static long boot_number(const char *a, const char *n, long d) { (void)a; (void)n; (void)d; return wanted; }
+static unsigned camera_fill(id made) { filled += made == &page; return 1; }
+static id taken(id self, SEL cmd, long host) { (void)cmd; (void)host; return self; }
+static void camera_app_answers(const char *args, int counts) { if (args != NULL && counts == (strcmp(program, "Preferences") != 0)) answers++; camera_init_original = taken; }
+static void (*added)(const struct mach_header *, intptr_t); static void _dyld_register_func_for_add_image(void (*f)(const struct mach_header *, intptr_t)) { added = f; }
+static void (*queued)(void *); static int queued_n; static void *dispatch_get_main_queue(void) { return NULL; }
+static void dispatch_async_f(void *q, void *c, void (*f)(void *)) { (void)q; (void)c; queued = f; queued_n++; }
+static char kept[64]; static char *copy_of(const char *a) { strcpy(kept, a); return kept; }
+#define strdup copy_of
+@SOURCE@
+static id real_init(id self, SEL cmd) { (void)cmd; inits++; answers_at_init = answers; return self; }
+static id make(void) { return ((id (*)(id, SEL))list_init.does)(&page, "init"); }
+static int run(void) { void (*f)(void *) = queued; queued = NULL; if (f) f(NULL); return f != NULL; }
+int main(void)
+{
+	list_init.does = (void *)real_init;
+	/* not wanted: nothing is changed, in Settings either */
+	wanted = 0; camera_app_install("a"); NEED(!added && list_init.does == (void *)real_init); wanted = 3;
+	/* a list that is made otherwise than was read stays as it is; the old way is left */
+	arguments = 3; camera_app_install("a"); NEED(added && list_init.does == (void *)real_init); arguments = 2; added = NULL;
+	list_there = 0; camera_app_install("a"); NEED(added); list_there = 1; added = NULL;
+	camera_app_install("a"); NEED(added && list_init.does != (void *)real_init && answers == 0);
+	/* pages before the camera's, and images that are not CameraUI */
+	NEED(make() == &page && inits == 1 && answers == 0);
+	added(NULL, 0); added(NULL, 0); NEED(queued_n == 1 && run() && answers == 0);
+	/* the camera's: its bundle comes, and its list is made before the main queue has its turn: told already */
+	added(NULL, 0); NEED(queued_n == 2); camera_there = 1; added(NULL, 0);
+	NEED(make() == &page && answers == 1 && answers_at_init == 1 && filled == 1 && inits == 2);
+	/* the look that was on its way finds it done; so does every page after it, and every image */
+	NEED(run() && answers == 1 && filled == 1); added(NULL, 0); NEED(queued_n == 2 && make() == &page && answers == 1 && filled == 1);
+	/* a page quick or not at all: the queue's look does it alone */
+	camera_late = 0; answers = filled = 0; added(NULL, 0); NEED(run() && answers == 1 && filled == 1 && make() == &page && answers == 1);
+	/* another program: at once, and its starts counted */
+	program = "Camera"; answers = 0; camera_app_install("a"); NEED(answers == 1);
+	puts("Settings' camera page is told before it asks, and once"); return failed;
+}
+'''
+late = header[header.index('typedef id (*camera_page_fn)'):]
+late = late[:late.index('\n#endif')]
+
+
+def told(text):
+    with tempfile.TemporaryDirectory() as tmp:
+        source, exe = Path(tmp) / 'late.c', Path(tmp) / 'late'
+        source.write_text(LATE.replace('@SOURCE@', text), encoding='utf-8')
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-parameter",
+                        "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
+        return subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+
+
+r = told(late)
+assert r.returncode == 0, r.stdout + r.stderr
+print(r.stdout.strip())
+for old, new in [
+    ('if (__atomic_load_n(&camera_late, __ATOMIC_ACQUIRE) == 2) {', 'if (0) {'),
+    ('__atomic_load_n(&camera_late, __ATOMIC_ACQUIRE) != 2 && objc', '0 && objc'),
+    ('!= 2 && objc_lookUpClass("CAMCaptureCapabilities") != Nil) {', '!= 2) { __atomic_store_n(&camera_late, 2, 0);'),
+    ('method_setImplementation(made, (IMP)camera_page);', ''),
+    ('made != NULL && method_getNumberOfArguments(made) == 2', 'made != NULL'),
+    ('	return camera_page_original(self, cmd);', '	return self;'),
+    ('__atomic_store_n(&camera_late, 2, __ATOMIC_RELEASE);', ''),
+    ('_dyld_register_func_for_add_image(camera_image);', ''),
+]:
+    assert late.count(old) == 1, (late.count(old), old)
+    assert told(late.replace(old, new)).returncode != 0, 'not noticed: ' + old
+print('broken in each way that matters: noticed')
