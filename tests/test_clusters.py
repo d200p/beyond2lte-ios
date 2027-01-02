@@ -71,6 +71,7 @@ static int weak; static int b2l_battery_weak() { return weak; } static int cell 
 static bool films; static bool b2l_camera_streams() { return films; }
 static bool gB2LVideoOn, film_is; static bool b2l_mfc_heavy() { return film_is; } static uint32_t b2l_mfc_encoded_ms_ago() { return 5000; }      /* round 177: tests/test_mem_ease.py */
 static void b2l_cores_want(bool) {}
+static bool big_away; static bool b2l_cores_big_away() { return big_away; }         /* round 183: their block has no power */
 static uint32_t b2l_report_apart(uint32_t v) { return v; }
 static uint64_t drawn_at; static uint32_t b2l_fb_still_ms();
 static unsigned b2l_cpu_load_each(uint64_t *busy, uint64_t *idle, unsigned slots);
@@ -123,6 +124,7 @@ bool B2LMali::setCluster(unsigned cluster, uint32_t k)
 	pass_time(t + 180000);
 	if (!acpmReady) { return false; }
 	if (on_the_way && cluster == 2 && k == 520000) { on_the_way = 0; next = { t, 2 }; pass_time(t + 1000); }
+	assert(!(cluster == 2 && big_away));
 	khz[cluster] = k; changes++;
 	if (cluster == 2 && k >= 1378000 && came_at != 0) { answered_after = t - came_at; came_at = 0; }
 	return true;
@@ -168,6 +170,13 @@ static void scenes()
 	at(63360, [] { assert(boots() && answered_after != 0 && answered_after < 1000000 && !gB2LCpusCalm); });
 	at(65000, [] { assert(lowest()); });
 	scene(65100);
+
+	/* the big ones' block without power: their clock is not asked for, the others' are, and theirs is once they are back */
+	fresh();
+	at(500, [] { big_away = true; });
+	at(1500, [] { assert(khz[0] == 442000 && khz[1] == 377000 && khz[2] == 1378000); big_away = false; });
+	at(2200, [] { assert(lowest()); });
+	scene(2300);
 
 	/* it begins while the last clock goes down: seen before the thread sleeps */
 	fresh();
@@ -289,6 +298,7 @@ static void scenes()
 }
 '''
 BROKEN = (
+    (" && !(i == B2L_CPU_CLUSTERS - 1 && b2l_cores_big_away())", ""),
     (" && !b2l_camera_streams();", ";"),
     ("dark, b2l_low_power(), b2l_battery_weak());\n\t\t\t\t}", "dark, 0, b2l_battery_weak());\n\t\t\t\t}"),
     ("dark, b2l_low_power(), b2l_battery_weak());\n\t\t\t\t}", "dark, b2l_low_power(), 0);\n\t\t\t\t}"),
